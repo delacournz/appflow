@@ -253,6 +253,21 @@ export function holderIndex(childIds: readonly string[], boardId: string, holder
     return at === -1 ? rest.length : at + 1;
 }
 
+/**
+ * Unlocks the group holder, boxes and titles. They stay editable on the canvas so a designer can select one title or box on
+ * its own (a locked holder made the whole layer unclickable). The refit puts geometry back, so a stray drag is harmless.
+ * Returns how many layers changed.
+ */
+export function unlockLayers(nodes: ReadonlyArray<{ locked: boolean } | null | undefined>): number {
+    let changed = 0;
+    for (const n of nodes) {
+        if (!n || !n.locked) continue;
+        n.locked = false;
+        changed++;
+    }
+    return changed;
+}
+
 /** `#RRGGBB` as 0-1 channels. Anything else reads as white. */
 export function hexToRgb(hex: string): { r: number; g: number; b: number } {
     const m = /^#([0-9a-fA-F]{6})$/.exec(hex);

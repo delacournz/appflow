@@ -44,6 +44,7 @@ import {
     hexToRgb,
     holderIndex,
     holderName,
+    unlockLayers,
     mergeStyle,
     planAssign,
     planCreateGroup,
@@ -341,7 +342,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
 
     const layer = ensureHolder(board);
     board.node.locked = true;
-    layer.locked = true;
+    unlockLayers([layer]);
     layer.setSharedPluginData(FLOW_NAMESPACE, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
     await snapBadges(screens);
     const { prints, fitted } = await measureBoxes(board, groups, screens);
@@ -359,8 +360,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
             continue;
         }
         const title = await paintGroup(layer, g, fit);
-        g.rect.locked = true;
-        if (g.title) g.title.locked = true;
+        unlockLayers([g.rect, g.title]);
         boxes.push({ id: g.id, name: g.meta.name, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), box: fit.box, title, strokeWeight: g.meta.style.strokeWeight });
         layer.appendChild(g.rect);
         if (g.title) layer.appendChild(g.title);

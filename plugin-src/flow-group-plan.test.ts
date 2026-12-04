@@ -12,6 +12,7 @@ import {
     planUpdateGroup,
     reconcileMembership,
     sameExtras,
+    unlockLayers,
     type GroupRec,
 } from './flow-group-plan';
 
@@ -199,5 +200,18 @@ describe('mergeStyle', () => {
     test('sets padding, title fill and colour; padding may not drop below the clearance', () => {
         expect(mergeStyle(base, { padding: 200, titleFill: '#101010', titleColor: '#EEEEEE' })).toEqual({ ok: true, style: { ...base, padding: 200, titleFill: '#101010', titleColor: '#EEEEEE' } });
         expect(mergeStyle(base, { padding: 10 }).ok).toBe(false);
+    });
+});
+
+describe('unlockLayers', () => {
+    test('unlocks the holder, boxes and titles so each one can be selected on its own', () => {
+        const holder = { locked: true };
+        const rect = { locked: true };
+        const title = { locked: false };
+        expect(unlockLayers([holder, rect, title, null, undefined])).toBe(2);
+        expect([holder.locked, rect.locked, title.locked]).toEqual([false, false, false]);
+    });
+    test('is a no-op on layers that are already unlocked', () => {
+        expect(unlockLayers([{ locked: false }])).toBe(0);
     });
 });
