@@ -11,8 +11,8 @@
  */
 import type { JsonObject, JsonValue } from '../shared/protocol';
 import { applyBanded, applyExtras, applyMoves, applyPitch, arrowScope, gridLookup, isGrouped, layoutOfScreen, newDirty, setPluginDataIfChanged, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeBoardMeta, writeScreen, type Dirty, type GridLookup, type Screen } from './board-ops';
-import { planBlockShifts, planRegrid } from './grid-plan';
-import { resolveOverlaps, type PlaceBox } from './group-place';
+import { planRegrid } from './grid-plan';
+import { planGroupPush } from './group-push';
 import { BOARD_GRID, cellRectIn, migrateToGrouped } from './layout-grid';
 import { basePitchOf, pitchFromNeeds, samePitch, spacingOf } from './pitch';
 import { runSettle } from './settle';
@@ -23,7 +23,6 @@ import {
     TITLE_COLOR,
     TITLE_FILL,
     TITLE_PAD_X,
-    GROUP_CLEAR,
     fitBox,
     groupConflicts,
     memberContentRect,
@@ -622,8 +621,6 @@ async function measureBoxes(board: Board, groups: LoadedGroup[], screens: Screen
     return { prints, fitted };
 }
 
-const MAX_PLACE_PASSES = 8;
-
 /** The grid lookup for a loaded set of groups. */
 export const groupGrids = (board: Board, groups: readonly LoadedGroup[]): GridLookup => gridLookup(board, groups.map((g) => ({ id: g.id, ...(g.meta.layout ? { layout: g.meta.layout } : {}) })));
 
@@ -666,35 +663,32 @@ async function regridBoard(board: Board, groups: LoadedGroup[], screens: Screen[
 
 /**
  * Grouped boards: groups stay where they are, and a box that has grown into a sibling pushes it right or down by the least
- * amount that restores `GROUP_CLEAR` (`resolveOverlaps`), cascading. A push moves the group's own screens and its grid origin;
- * a child group goes with its parent. Repeats because a push can grow a parent box. Returns how many screens moved.
+ * amount that restores `GROUP_CLEAR`, cascading (`planGroupPush`, pure). A push moves the group's own screens and its grid
+ * origin; a child group goes with its parent. Returns the screens and groups that moved.
  */
 async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<{ screenIds: Set<string>; groupIds: Set<string> }> {
     const screenIds = new Set<string>();
     const groupIds = new Set<string>();
-    for (let pass = 0; pass < MAX_PLACE_PASSES; pass++) {
-        const { fitted } = await measureBoxes(board, groups, screens);
-        const boxes: PlaceBox[] = groups.flatMap((g) => {
-            const fit = fitted.get(g.id);
-            const rect = fit ? unionRect([fit.box, fit.title]) : null;
-            return rect ? [{ id: g.id, rect, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}) }] : [];
-        });
-        const moves = resolveOverlaps(boxes, GROUP_CLEAR);
-        if (!moves.length) break;
-        const plan = planBlockShifts(moves, groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), screenIds: g.meta.screenIds, ...(g.meta.layout ? { layout: g.meta.layout } : {}) })));
-        for (const [id, d] of plan.screens) {
-            const s = screens.find((x) => x.node.id === id);
-            if (!s) continue;
-            await shiftScreen(s, d.dx, d.dy);
-            if (d.dx !== 0 || d.dy !== 0) screenIds.add(id);
-        }
-        for (const [id, layout] of plan.layouts) {
-            const g = groups.find((x) => x.id === id);
-            if (!g) continue;
-            g.meta = { ...g.meta, layout };
-            writeGroup(g);
-            groupIds.add(id);
-        }
+    const contents = new Map<string, Rect>();
+    for (const s of screens) contents.set(s.node.id, (await footprintOf(s)).content);
+    const arrows = await internalArrowsOf(board);
+    const plan = planGroupPush(
+        groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), screenIds: g.meta.screenIds, ...(g.meta.layout ? { layout: g.meta.layout } : {}), metrics: metricsOf(g.meta.style) })),
+        contents,
+        arrows,
+    );
+    for (const [id, d] of plan.screens) {
+        const s = screens.find((x) => x.node.id === id);
+        if (!s) continue;
+        await shiftScreen(s, d.dx, d.dy);
+        screenIds.add(id);
+    }
+    for (const [id, layout] of plan.layouts) {
+        const g = groups.find((x) => x.id === id);
+        if (!g) continue;
+        g.meta = { ...g.meta, layout };
+        writeGroup(g);
+        groupIds.add(id);
     }
     return { screenIds, groupIds };
 }
