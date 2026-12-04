@@ -327,7 +327,7 @@ const CORRIDOR_STEPS = 5;
  * Bands outside the start..entry y-span (plus one source row) and drops not strictly between the source's right edge
  * and the target's left edge are dropped, so no candidate ever makes a run go left. Entry bands that cut through a screen in `screens` (every screen rect) are dropped too.
  */
-export function corridorCandidates(source: Rect, target: Rect, groups: readonly Rect[], screens: readonly Rect[]): { bands: number[]; drops: number[]; entryBands: number[] } {
+export function corridorCandidates(source: Rect, target: Rect, groups: readonly Rect[], screens: readonly Rect[], rowGap = DEFAULT_ROW_GAP): { bands: number[]; drops: number[]; entryBands: number[] } {
     const x0 = right(source);
     const x1 = target.x;
     const sy = midY(source);
@@ -345,8 +345,21 @@ export function corridorCandidates(source: Rect, target: Rect, groups: readonly 
             for (const x of [g.x - GROUP_CLEAR - step, right(g) + GROUP_CLEAR + step]) if (x > x0 && x < x1) drops.add(x);
         }
     }
-    const entryBands = bandsFor(target, DEFAULT_ROW_GAP).filter((y) => !screens.some((r) => y > r.y && y < bottom(r) && right(r) > x0 && r.x < x1));
+    const entryBands = bandsFor(target, rowGap).filter((y) => !screens.some((r) => y > r.y && y < bottom(r) && right(r) > x0 && r.x < x1));
     return { bands: [...bands], drops: [...drops], entryBands };
+}
+
+/**
+ * Corridor route for an arrow that merges into a trunk (`routeJoin`): `routeViaCorridor` with its entry leg ending on the
+ * trunk lane at `trunkX`, so the last stretch (trunk down to the entry height, then into the target) is the one every merged
+ * arrow shares. `trunkFrom` is the point where the line reaches the trunk, so labels never sit on the shared part.
+ * Needs `entryBandY`.
+ */
+export function routeJoinViaCorridor(source: Rect, target: Rect, trigger: Rect | null, trunkX: number, opts: Omit<CorridorOptions, 'entryX'>): Route {
+    const r = routeViaCorridor(source, target, trigger, { ...opts, entryX: trunkX });
+    const at = r.points.findIndex((p) => p.x === trunkX && p.y === opts.entryBandY);
+    const onTrunk = r.points.findIndex((p) => p.x === trunkX);
+    return { ...r, trunkFrom: at >= 0 ? at : onTrunk >= 0 ? onTrunk : r.points.length - 1 };
 }
 
 /** How far in front of the target's left edge the shared trunk lane sits. */

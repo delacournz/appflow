@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { assignLanes, bandsFor, clearOfLanes, corridorCandidates, FAN_EDGE, LANE_STEP, routeViaCorridor, triggerDot, fanIndex, gutterKey, laneOffset, leadRoute, routeArrow, routeJoin, startLabelAnchor, TRUNK_GAP, type Pt, type Rect, type Route } from './route';
+import { assignLanes, bandsFor, clearOfLanes, corridorCandidates, FAN_EDGE, LANE_STEP, routeViaCorridor, triggerDot, fanIndex, gutterKey, laneOffset, leadRoute, routeArrow, routeJoin, routeJoinViaCorridor, startLabelAnchor, TRUNK_GAP, type Pt, type Rect, type Route } from './route';
 
 const W = 393;
 const H = 852;
@@ -606,6 +606,48 @@ describe('corridorCandidates', () => {
         expect(entryBands.length).toBeGreaterThan(0);
         const blocker: Rect = { x: 5000, y: entryBands[0] as number - 10, width: 400, height: 20 };
         expect(corridorCandidates(src, tgt, [], [blocker]).entryBands).not.toContain(entryBands[0]);
+    });
+
+    test('entryBands follow the rowGap given', () => {
+        expect(corridorCandidates(src, tgt, [], [], 100).entryBands).toEqual(bandsFor(tgt, 100));
+    });
+});
+
+describe('routeJoinViaCorridor', () => {
+    const source = { x: 0, y: 0, width: W, height: H };
+    const target = { x: 9000, y: 6000, width: W, height: H };
+    const trunkX = target.x - TRUNK_GAP;
+    const opts = { bandY: 2000, dropX: 4000, lane: 0, entryBandY: 5800 };
+
+    test('ends on the trunk: corridor, entry band, trunk down, then into the target', () => {
+        const r = routeJoinViaCorridor(source, target, null, trunkX, opts);
+        const ey = target.y + H / 2;
+        expect(r.points).toEqual([
+            { x: W, y: H / 2 },
+            { x: W + FAN_EDGE, y: H / 2 },
+            { x: W + FAN_EDGE, y: 2000 },
+            { x: 4000, y: 2000 },
+            { x: 4000, y: 5800 },
+            { x: trunkX, y: 5800 },
+            { x: trunkX, y: ey },
+            { x: target.x, y: ey },
+        ]);
+        expect(noLeft(r.points)).toBe(true);
+    });
+
+    test('trunkFrom points at where the line reaches the trunk, so labels stay off the shared part', () => {
+        const r = routeJoinViaCorridor(source, target, null, trunkX, opts);
+        expect(r.trunkFrom).toBe(5);
+        expect(r.points[r.trunkFrom as number]).toEqual({ x: trunkX, y: 5800 });
+        const lead = leadRoute(r, r.labelAnchor);
+        expect(lead.points.at(-1)).toEqual({ x: trunkX, y: 5800 });
+    });
+
+    test('the label stays on the lead-in and a trigger sets the start', () => {
+        const trigger = { x: 100, y: 100, width: 60, height: 60 };
+        const r = routeJoinViaCorridor(source, target, trigger, trunkX, opts);
+        expect(r.points[0]).toEqual(triggerDot(trigger, source));
+        expect(r.labelAnchor.y).toBe(r.points[0]?.y);
     });
 });
 
