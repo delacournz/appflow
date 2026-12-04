@@ -276,6 +276,30 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
     return { r: ((n >> 16) & 255) / 255, g: ((n >> 8) & 255) / 255, b: (n & 255) / 255 };
 }
 
+/**
+ * Box rectangles in the group holder: loose ones (older boards) and ones inside the per-group `Flow group · {name}`
+ * wrappers, nested children included. Title frames are never searched.
+ */
+export function groupRectsIn<T extends { type: string; children?: readonly T[] }>(kids: readonly T[], depth = 3): T[] {
+    const out: T[] = [];
+    for (const k of kids) {
+        if (k.type === 'RECTANGLE') out.push(k);
+        else if (k.type === 'GROUP' && k.children && depth > 0) out.push(...groupRectsIn(k.children, depth - 1));
+    }
+    return out;
+}
+
+/**
+ * Order to build the per-group wrappers in: every child group first (wrapping its own box and title), then each top-level
+ * group wrapping its box, title and its children's wrappers. Keeps the input order within each level.
+ */
+export function wrapPlan(groups: readonly GroupRec[]): { id: string; childIds: string[] }[] {
+    const kids = groups.filter((g) => g.parentId);
+    const tops = groups.filter((g) => !g.parentId);
+    return [...kids.map((k) => ({ id: k.id, childIds: [] })), ...tops.map((t) => ({ id: t.id, childIds: kids.filter((k) => k.parentId === t.id).map((k) => k.id) }))];
+}
+
+export const wrapperName = (name: string): string => `Flow group · ${name}`;
 export const holderName = (boardName: string): string => `Flow groups · ${boardName}`;
 export const rectName = (name: string): string => `Group · ${name}`;
 export const titleName = (name: string): string => `Group title · ${name}`;

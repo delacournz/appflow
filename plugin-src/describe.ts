@@ -6,6 +6,7 @@ import { ARROW_KEY, BOARD_KEY, SCREEN_KEY, parseArrowMeta, parseBoardMeta, parse
 import { findOrphans } from './board-missing';
 import { GROUP_LAYER_KEY, FLOW_NAMESPACE } from './flowmeta';
 import { buildStatusOf } from './screen-status';
+import { groupRectsIn } from './flow-group-plan';
 import { fail, num, ok, str, type Handler } from './types';
 
 const DEFAULT_WIDTH = 16;
@@ -88,7 +89,7 @@ async function missingBoards() {
     const groupBoards: string[] = [];
     for (const n of figma.currentPage.children) {
         const board = n.type === 'FRAME' ? n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) : '';
-        if (board && n.type === 'FRAME') groupBoards.push(...n.children.filter((c) => c.type === 'RECTANGLE').map(() => board));
+        if (board && n.type === 'FRAME') groupBoards.push(...groupRectsIn(n.children).map(() => board));
     }
     const existing = new Set<string>();
     for (const bid of new Set([...screenBoards, ...groupBoards])) if (await sceneById(bid)) existing.add(bid);

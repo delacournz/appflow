@@ -1997,297 +1997,6 @@ ${logs.join(`
     return { kind: "repair", pitch };
   }
 
-  // plugin-src/board-ops.ts
-  var writeScreen = (node, meta) => node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
-  function guardPitch(board, entries) {
-    const screens = entries.flatMap((e) => {
-      const stored = readMeta(e.frame, SCREEN_KEY, parseScreenMeta);
-      if (!stored || stored.boardId !== board.node.id)
-        return [];
-      const r = rectOf(e.frame);
-      return [{ col: stored.col, row: stored.row, x: r.x, y: r.y }];
-    });
-    const verdict = checkPitch(board.meta, screens);
-    if (verdict.kind === "ok")
-      return null;
-    if (verdict.kind === "refuse")
-      throw new Error(verdict.reason);
-    const from = { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight };
-    const base = board.meta.baseColWidth !== undefined && board.meta.baseRowHeight !== undefined && board.meta.baseColWidth <= verdict.pitch.colWidth && board.meta.baseRowHeight <= verdict.pitch.rowHeight;
-    const { baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
-    board.meta = { ...base ? board.meta : rest, colWidth: verdict.pitch.colWidth, rowHeight: verdict.pitch.rowHeight };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-    return { from, to: verdict.pitch };
-  }
-  var isGrouped = (board) => board.meta.spacing === "grouped";
-  function readGroupLayouts(board) {
-    const parent = board.node.parent;
-    if (!parent || !("children" in parent))
-      return [];
-    const holder = parent.children.find((c) => c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
-    if (!holder || !("children" in holder))
-      return [];
-    const out = [];
-    for (const c of holder.children) {
-      if (c.type !== "RECTANGLE")
-        continue;
-      const meta = parseGroupMeta(c.getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY));
-      if (meta && meta.boardId === board.node.id)
-        out.push({ id: c.id, ...meta.layout ? { layout: meta.layout } : {} });
-    }
-    return out;
-  }
-  var gridLookup = (board, layouts) => (layoutId) => gridOfScreen({ id: "", layoutId }, layouts, board.meta);
-  var layoutOfScreen = (meta) => meta.flowGroupId ?? BOARD_GRID;
-  var gridMetaOf = (meta, grid) => {
-    const { colExtra: _c, rowExtra: _r, ...rest } = meta;
-    return { ...rest, originX: grid.originX, originY: grid.originY, colWidth: grid.colWidth, rowHeight: grid.rowHeight };
-  };
-  async function loadScreens(board) {
-    const parent = board.node.parent;
-    if (!parent || !("children" in parent))
-      return { screens: [], stale: [] };
-    const pitchRepaired = guardPitch(board, collectScreens(parent.children));
-    const texts = collectTexts(parent.children).map((t) => ({ id: t.id, name: t.name, rect: rectOf(t) }));
-    const grouped = isGrouped(board);
-    const layouts = grouped ? readGroupLayouts(board) : [];
-    const lookup = gridLookup(board, layouts);
-    const hasGrid = (stored) => !stored.flowGroupId || layouts.some((g) => g.id === stored.flowGroupId && !!g.layout);
-    const screens = [];
-    const stale = [];
-    for (const entry of collectScreens(parent.children)) {
-      const c = entry.frame;
-      const stored = readMeta(c, SCREEN_KEY, parseScreenMeta);
-      if (!stored || stored.boardId !== board.node.id)
-        continue;
-      const groupId = groupIdOf(entry);
-      const anchorId = stored.labelId ?? stored.routeId;
-      const anchor = anchorId ? await sceneById(anchorId) : null;
-      const rect = rectOf(c);
-      const grid = grouped && hasGrid(stored) ? lookup(layoutOfScreen({ ...stored, flowGroupId: stored.flowGroupId ?? null })) : null;
-      const against = !grouped ? board.meta : grid ? gridMetaOf(board.meta, grid) : gridMetaOf(board.meta, { id: BOARD_GRID, originX: rect.x - stored.col * board.meta.colWidth, originY: rect.y - stored.row * board.meta.rowHeight, colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight });
-      const reason = staleReason(against, stored, rect, anchor ? rectOf(anchor) : null, anchorId !== null);
-      if (!reason) {
-        if ((stored.groupId ?? null) === groupId) {
-          screens.push({ node: c, meta: stored });
-        } else {
-          const meta = { ...stored, groupId };
-          writeScreen(c, meta);
-          screens.push({ node: c, meta });
-        }
-        continue;
-      }
-      const cell = grouped && grid ? cellOfIn(grid, rect) : cellOf(rect, board.meta);
-      const meta = { ...stored, ...cell, ...assignScreenTexts(rect, texts), groupId, ...await ownBadge(stored, groupId, rect) };
-      writeScreen(c, meta);
-      stale.push({ id: c.id, name: c.name, reason, fixedTo: cell });
-      screens.push({ node: c, meta });
-    }
-    await healBadges(screens, collectBadges(parent.children));
-    return { screens, stale, ...pitchRepaired ? { pitchRepaired } : {} };
-  }
-  async function healBadges(screens, badgeNodes) {
-    if (!badgeNodes.length)
-      return;
-    const missing = [];
-    const claimed = new Set;
-    for (const s of screens) {
-      const live = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
-      if (live)
-        claimed.add(live.id);
-      else
-        missing.push(s);
-    }
-    if (!missing.length)
-      return;
-    const links = linkBadges(missing.map((s) => ({ id: s.node.id, name: s.node.name, rect: rectOf(s.node) })), badgeNodes.map((n) => ({ id: n.id, name: n.name, rect: rectOf(n) })), claimed);
-    for (const s of missing) {
-      const badgeId = links.get(s.node.id);
-      if (!badgeId)
-        continue;
-      s.meta = { ...s.meta, badgeId };
-      writeScreen(s.node, s.meta);
-    }
-  }
-  async function snapBadges(screens) {
-    let moved = 0;
-    for (const s of screens) {
-      const badge = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
-      if (!badge || !("width" in badge))
-        continue;
-      const frame = rectOf(s.node);
-      const [label, route] = await Promise.all([s.meta.labelId ? sceneById(s.meta.labelId) : null, s.meta.routeId ? sceneById(s.meta.routeId) : null]);
-      const lines = [label, route].flatMap((n) => n ? [rectOf(n)] : []);
-      const delta = badgeSnap(frame, lines, rectOf(badge), badgeFallbackOffset(badge.height));
-      if (!delta)
-        continue;
-      shiftNode(badge, delta.dx, delta.dy);
-      moved++;
-    }
-    return moved;
-  }
-  async function ownBadge(stored, groupId, frame) {
-    const badge = stored.badgeId ? await sceneById(stored.badgeId) : null;
-    const own = badge && (groupId ? badge.parent?.id === groupId : badgeBelongsTo(frame, rectOf(badge)));
-    if (own)
-      return { badgeId: stored.badgeId ?? null, build: stored.build };
-    return { badgeId: null, build: { status: "not-built" } };
-  }
-  var cellsOf = (screens) => screens.map((s) => ({ id: s.node.id, col: s.meta.col, row: s.meta.row }));
-  function shiftNode(node, dx, dy) {
-    if (!node || !("x" in node))
-      return;
-    node.x += dx;
-    node.y += dy;
-  }
-  async function shiftScreen(s, dx, dy) {
-    if (dx === 0 && dy === 0)
-      return;
-    const [label, route, badge] = await Promise.all([
-      s.meta.labelId ? sceneById(s.meta.labelId) : null,
-      s.meta.routeId ? sceneById(s.meta.routeId) : null,
-      s.meta.badgeId ? sceneById(s.meta.badgeId) : null
-    ]);
-    const targets = shiftTargets({
-      frameId: s.node.id,
-      groupId: s.meta.groupId,
-      frameParentId: s.node.parent?.id ?? null,
-      labelId: label?.id ?? null,
-      labelParentId: label?.parent?.id ?? null,
-      routeId: route?.id ?? null,
-      routeParentId: route?.parent?.id ?? null,
-      badgeId: badge?.id ?? null,
-      badgeParentId: badge?.parent?.id ?? null
-    });
-    for (const id of targets)
-      shiftNode(await sceneById(id), dx, dy);
-    await snapBadges([s]);
-  }
-  async function applyMoves(board, screens, moves, grids) {
-    const out = [];
-    for (const m of moves) {
-      const s = screens.find((x) => x.node.id === m.id);
-      if (!s)
-        continue;
-      const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, { width: board.meta.screenW, height: board.meta.screenH }) : cellRect2(board.meta, m.to.col, m.to.row);
-      const have = rectOf(s.node);
-      await shiftScreen(s, want.x - have.x, want.y - have.y);
-      s.meta = { ...s.meta, col: m.to.col, row: m.to.row, ...m.to.layoutId !== undefined ? { layoutId: m.to.layoutId } : {} };
-      writeScreen(s.node, s.meta);
-      out.push({ id: s.node.id, name: s.node.name, from: { ...m.from }, to: { ...m.to } });
-    }
-    return out;
-  }
-  async function resizeBoard(board, screens, shrink, extent = null) {
-    const bg = board.node;
-    const rect = rectOf(bg);
-    if (!("resize" in bg))
-      return { width: rect.width, height: rect.height };
-    const b = isGrouped(board) ? boundsOfRects(board.meta, screens.map((s) => rectOf(s.node))) : boardBounds(board.meta, screens.map((s) => s.meta));
-    const needW = b.x + b.width - rect.x;
-    const needH = b.y + b.height - rect.y;
-    const width = Math.max(1, shrink ? needW : Math.max(rect.width, needW));
-    const height = Math.max(1, shrink ? needH : Math.max(rect.height, needH));
-    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5)
-      bg.resize(width, height);
-    if (!extent)
-      return { width, height };
-    const have = rectOf(bg);
-    const grown = growBounds(have, [extent], board.meta.margin);
-    const [dx, dy] = [grown.x - have.x, grown.y - have.y];
-    if (dx !== 0 || dy !== 0) {
-      bg.x += dx;
-      bg.y += dy;
-      const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
-      if (heading)
-        shiftNode(heading, dx, dy);
-    }
-    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5)
-      bg.resize(grown.width, grown.height);
-    return { width: grown.width, height: grown.height };
-  }
-  function applyExtras(board, extras) {
-    const { colExtra: _c, rowExtra: _r, ...rest } = board.meta;
-    board.meta = { ...rest, ...extras.colExtra.length ? { colExtra: extras.colExtra } : {}, ...extras.rowExtra.length ? { rowExtra: extras.rowExtra } : {} };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-  }
-  function setGapExtra(board, gap) {
-    const { gapExtra: _drop, ...rest } = board.meta;
-    board.meta = { ...rest, ...gap && (gap.colExtra.length || gap.rowExtra.length) ? { gapExtra: gap } : {} };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-  }
-  function applyPitch(board, base, effective, keepBase) {
-    const { colExtra: _c, rowExtra: _r, gapExtra: _g, baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
-    board.meta = keepBase ? { ...rest, ...uniformFields(base, effective) } : { ...rest, colWidth: base.colWidth, rowHeight: base.rowHeight, spacing: "uniform" };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-  }
-  function applyBanded(board) {
-    const { baseColWidth, baseRowHeight, ...rest } = board.meta;
-    const had = baseColWidth !== undefined || baseRowHeight !== undefined || board.meta.spacing !== "banded";
-    board.meta = { ...rest, colWidth: baseColWidth ?? board.meta.colWidth, rowHeight: baseRowHeight ?? board.meta.rowHeight, spacing: "banded" };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-    return had;
-  }
-  function setSpacing(board, mode) {
-    board.meta = { ...board.meta, spacing: mode };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
-  }
-
-  // plugin-src/group-place.ts
-  var MAX_PASSES = 1000;
-  var right = (r) => r.x + r.width;
-  var bottom = (r) => r.y + r.height;
-  function separation(a, b, clear) {
-    const inX = Math.min(right(a), right(b)) - Math.max(a.x, b.x) + clear;
-    const inY = Math.min(bottom(a), bottom(b)) - Math.max(a.y, b.y) + clear;
-    if (inX <= 0 || inY <= 0)
-      return null;
-    const toX = Math.min(right(a) + clear - b.x, right(b) + clear - a.x);
-    const toY = Math.min(bottom(a) + clear - b.y, bottom(b) + clear - a.y);
-    return { x: toX, y: toY };
-  }
-  function resolveOverlaps(boxes, clear) {
-    const sorted = [...boxes].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    const at = new Map(sorted.map((b) => [b.id, { ...b.rect }]));
-    const kidsOf = (id) => sorted.filter((b) => b.parentId === id).flatMap((b) => [b.id, ...kidsOf(b.id)]);
-    const shift = (id, dx, dy) => {
-      for (const k of [id, ...kidsOf(id)]) {
-        const r = at.get(k);
-        at.set(k, { ...r, x: r.x + dx, y: r.y + dy });
-      }
-    };
-    for (let pass = 0;pass < MAX_PASSES; pass++) {
-      let changed = false;
-      for (let i = 0;i < sorted.length && !changed; i++) {
-        for (let j = i + 1;j < sorted.length && !changed; j++) {
-          const [a, b] = [sorted[i], sorted[j]];
-          if (a.parentId !== b.parentId)
-            continue;
-          const ra = at.get(a.id);
-          const rb = at.get(b.id);
-          const sep = separation(ra, rb, clear);
-          if (!sep)
-            continue;
-          const alongX = sep.x <= sep.y;
-          const [fixed, mover] = alongX ? ra.x + ra.width / 2 <= rb.x + rb.width / 2 ? [ra, b] : [rb, a] : ra.y + ra.height / 2 <= rb.y + rb.height / 2 ? [ra, b] : [rb, a];
-          const fixedRect = fixed;
-          const moverRect = at.get(mover.id);
-          const need = alongX ? right(fixedRect) + clear - moverRect.x : bottom(fixedRect) + clear - moverRect.y;
-          shift(mover.id, alongX ? need : 0, alongX ? 0 : need);
-          changed = true;
-        }
-      }
-      if (!changed)
-        break;
-    }
-    return sorted.flatMap((b) => {
-      const now = at.get(b.id);
-      const dx = now.x - b.rect.x;
-      const dy = now.y - b.rect.y;
-      return dx === 0 && dy === 0 ? [] : [{ id: b.id, dx, dy }];
-    });
-  }
-
   // plugin-src/flow-group.ts
   var GROUP_PAD = 160;
   var GROUP_STROKE = 12;
@@ -2548,105 +2257,6 @@ ${logs.join(`
     return issues;
   }
 
-  // plugin-src/gap-fix.ts
-  var GROUP_GAP = 160;
-  var CONTENT_GAP = 2 * GROUP_CLEAR;
-  var right2 = (r) => r.x + r.width;
-  var bottom2 = (r) => r.y + r.height;
-  var span = (cells, key) => [Math.min(...cells.map((c) => c[key])), Math.max(...cells.map((c) => c[key]))];
-  var interleaved = (a, b) => {
-    const [ac, bc, ar, br] = [span(a, "col"), span(b, "col"), span(a, "row"), span(b, "row")];
-    return ac[0] <= bc[1] && bc[0] <= ac[1] && ar[0] <= br[1] && br[0] <= ar[1];
-  };
-  var wanted = (a, b) => {
-    if (!a.grouped && !b.grouped)
-      return null;
-    if (a.parentId === b.id || b.parentId === a.id)
-      return null;
-    return a.grouped && b.grouped ? GROUP_GAP : CONTENT_GAP;
-  };
-  function gapDeficits(blocks) {
-    const need = new Map;
-    const uniform = { col: 0, row: 0 };
-    const raise = (axis, at, from, to, px) => {
-      const key = `${axis}:${at}:${from}:${to}`;
-      const prev = need.get(key);
-      if (!prev || prev.px < px)
-        need.set(key, { at, from, to, px });
-    };
-    for (let i = 0;i < blocks.length; i++) {
-      for (let j = i + 1;j < blocks.length; j++) {
-        const [a, b] = [blocks[i], blocks[j]];
-        const gap = wanted(a, b);
-        if (gap === null || !a.cells.length || !b.cells.length)
-          continue;
-        if (interleaved(a.cells, b.cells))
-          continue;
-        const overlapX = Math.min(right2(a.rect), right2(b.rect)) - Math.max(a.rect.x, b.rect.x);
-        const overlapY = Math.min(bottom2(a.rect), bottom2(b.rect)) - Math.max(a.rect.y, b.rect.y);
-        if (overlapX > 0 && overlapY > 0 ? overlapY <= overlapX : overlapX > 0) {
-          const [upper, lower] = a.rect.y <= b.rect.y ? [a, b] : [b, a];
-          const have = lower.rect.y - bottom2(upper.rect);
-          const [r0] = span(lower.cells, "row");
-          if (have >= gap || span(upper.cells, "row")[1] >= r0)
-            continue;
-          const [c0, c1] = span(lower.cells, "col");
-          raise("r", r0, c0, c1, Math.ceil(gap - have));
-          uniform.row = Math.max(uniform.row, Math.ceil((gap - have) / (r0 - span(upper.cells, "row")[1])));
-        } else if (overlapY > 0) {
-          const [left, rightB] = a.rect.x <= b.rect.x ? [a, b] : [b, a];
-          const have = rightB.rect.x - right2(left.rect);
-          const [c0] = span(rightB.cells, "col");
-          if (have >= gap || span(left.cells, "col")[1] >= c0)
-            continue;
-          const [r0, r1] = span(rightB.cells, "row");
-          raise("c", c0, r0, r1, Math.ceil(gap - have));
-          uniform.col = Math.max(uniform.col, Math.ceil((gap - have) / (c0 - span(left.cells, "col")[1])));
-        }
-      }
-    }
-    const pick = (axis) => cleanExtras([...need].filter(([k]) => k.startsWith(axis)).map(([, v]) => v));
-    return { colExtra: pick("c"), rowExtra: pick("r"), uniform };
-  }
-  var addBands = (a, b) => cleanExtras([...a, ...b]);
-  var hasDeficits = (d) => d.colExtra.length > 0 || d.rowExtra.length > 0 || d.uniform.col > 0 || d.uniform.row > 0;
-
-  // plugin-src/settle.ts
-  var MAX_SETTLE = 6;
-  async function runSettle(ops, first, reroute) {
-    let more = { col: 0, row: 0 };
-    let bonus = ops.bonus;
-    let previous = null;
-    let frozen = false;
-    let passes = 0;
-    let last = reroute;
-    let drawnAgainst = first;
-    const growth = () => ({ more, bonus });
-    let fit = await ops.refit(growth());
-    while (fit.active && passes < MAX_SETTLE) {
-      const short = hasDeficits(fit.deficits) && !frozen;
-      if (short && ops.uniform) {
-        const step = growPitch(ops.base, more, fit.deficits.uniform, previous);
-        previous = fit.deficits.uniform;
-        frozen = step.stop;
-        more = step.more;
-      } else if (short) {
-        bonus = { colExtra: addBands(bonus.colExtra, fit.deficits.colExtra), rowExtra: addBands(bonus.rowExtra, fit.deficits.rowExtra) };
-        ops.setBonus(bonus);
-      }
-      const again = short ? await ops.refit(growth()) : fit;
-      passes++;
-      const settled = !short && !again.extrasChanged && ops.sameBoxes(drawnAgainst, again);
-      fit = again;
-      if (settled && (frozen || !hasDeficits(again.deficits)))
-        break;
-      last = await ops.redraw(fit);
-      drawnAgainst = fit;
-      fit = await ops.refit(growth());
-    }
-    return { fit, reroute: last, passes };
-  }
-
   // plugin-src/flow-group-plan.ts
   var unique = (xs) => [...new Set(xs)];
   var ownerOf2 = (groups, screenId) => groups.find((g) => g.screenIds.includes(screenId));
@@ -2868,6 +2478,22 @@ ${logs.join(`
     const n = parseInt(m[1], 16);
     return { r: (n >> 16 & 255) / 255, g: (n >> 8 & 255) / 255, b: (n & 255) / 255 };
   }
+  function groupRectsIn(kids, depth = 3) {
+    const out = [];
+    for (const k of kids) {
+      if (k.type === "RECTANGLE")
+        out.push(k);
+      else if (k.type === "GROUP" && k.children && depth > 0)
+        out.push(...groupRectsIn(k.children, depth - 1));
+    }
+    return out;
+  }
+  function wrapPlan(groups) {
+    const kids = groups.filter((g) => g.parentId);
+    const tops = groups.filter((g) => !g.parentId);
+    return [...kids.map((k) => ({ id: k.id, childIds: [] })), ...tops.map((t) => ({ id: t.id, childIds: kids.filter((k) => k.parentId === t.id).map((k) => k.id) }))];
+  }
+  var wrapperName = (name) => `Flow group · ${name}`;
   var holderName = (boardName) => `Flow groups · ${boardName}`;
   var rectName = (name) => `Group · ${name}`;
   var titleName = (name) => `Group title · ${name}`;
@@ -2887,6 +2513,396 @@ ${logs.join(`
       const y = b.find((k) => k.id === x.id);
       return !!y && sameRect(x.box, y.box) && sameRect(x.title, y.title);
     });
+  }
+
+  // plugin-src/board-ops.ts
+  var writeScreen = (node, meta) => node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+  function guardPitch(board, entries) {
+    const screens = entries.flatMap((e) => {
+      const stored = readMeta(e.frame, SCREEN_KEY, parseScreenMeta);
+      if (!stored || stored.boardId !== board.node.id)
+        return [];
+      const r = rectOf(e.frame);
+      return [{ col: stored.col, row: stored.row, x: r.x, y: r.y }];
+    });
+    const verdict = checkPitch(board.meta, screens);
+    if (verdict.kind === "ok")
+      return null;
+    if (verdict.kind === "refuse")
+      throw new Error(verdict.reason);
+    const from = { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight };
+    const base = board.meta.baseColWidth !== undefined && board.meta.baseRowHeight !== undefined && board.meta.baseColWidth <= verdict.pitch.colWidth && board.meta.baseRowHeight <= verdict.pitch.rowHeight;
+    const { baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
+    board.meta = { ...base ? board.meta : rest, colWidth: verdict.pitch.colWidth, rowHeight: verdict.pitch.rowHeight };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    return { from, to: verdict.pitch };
+  }
+  var isGrouped = (board) => board.meta.spacing === "grouped";
+  function readGroupLayouts(board) {
+    const parent = board.node.parent;
+    if (!parent || !("children" in parent))
+      return [];
+    const holder = parent.children.find((c) => c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
+    if (!holder || !("children" in holder))
+      return [];
+    const out = [];
+    for (const c of groupRectsIn(holder.children)) {
+      if (c.type !== "RECTANGLE")
+        continue;
+      const meta = parseGroupMeta(c.getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY));
+      if (meta && meta.boardId === board.node.id)
+        out.push({ id: c.id, ...meta.layout ? { layout: meta.layout } : {} });
+    }
+    return out;
+  }
+  var gridLookup = (board, layouts) => (layoutId) => gridOfScreen({ id: "", layoutId }, layouts, board.meta);
+  var layoutOfScreen = (meta) => meta.flowGroupId ?? BOARD_GRID;
+  var gridMetaOf = (meta, grid) => {
+    const { colExtra: _c, rowExtra: _r, ...rest } = meta;
+    return { ...rest, originX: grid.originX, originY: grid.originY, colWidth: grid.colWidth, rowHeight: grid.rowHeight };
+  };
+  async function loadScreens(board) {
+    const parent = board.node.parent;
+    if (!parent || !("children" in parent))
+      return { screens: [], stale: [] };
+    const pitchRepaired = guardPitch(board, collectScreens(parent.children));
+    const texts = collectTexts(parent.children).map((t) => ({ id: t.id, name: t.name, rect: rectOf(t) }));
+    const grouped = isGrouped(board);
+    const layouts = grouped ? readGroupLayouts(board) : [];
+    const lookup = gridLookup(board, layouts);
+    const hasGrid = (stored) => !stored.flowGroupId || layouts.some((g) => g.id === stored.flowGroupId && !!g.layout);
+    const screens = [];
+    const stale = [];
+    for (const entry of collectScreens(parent.children)) {
+      const c = entry.frame;
+      const stored = readMeta(c, SCREEN_KEY, parseScreenMeta);
+      if (!stored || stored.boardId !== board.node.id)
+        continue;
+      const groupId = groupIdOf(entry);
+      const anchorId = stored.labelId ?? stored.routeId;
+      const anchor = anchorId ? await sceneById(anchorId) : null;
+      const rect = rectOf(c);
+      const grid = grouped && hasGrid(stored) ? lookup(layoutOfScreen({ ...stored, flowGroupId: stored.flowGroupId ?? null })) : null;
+      const against = !grouped ? board.meta : grid ? gridMetaOf(board.meta, grid) : gridMetaOf(board.meta, { id: BOARD_GRID, originX: rect.x - stored.col * board.meta.colWidth, originY: rect.y - stored.row * board.meta.rowHeight, colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight });
+      const reason = staleReason(against, stored, rect, anchor ? rectOf(anchor) : null, anchorId !== null);
+      if (!reason) {
+        if ((stored.groupId ?? null) === groupId) {
+          screens.push({ node: c, meta: stored });
+        } else {
+          const meta = { ...stored, groupId };
+          writeScreen(c, meta);
+          screens.push({ node: c, meta });
+        }
+        continue;
+      }
+      const cell = grouped && grid ? cellOfIn(grid, rect) : cellOf(rect, board.meta);
+      const meta = { ...stored, ...cell, ...assignScreenTexts(rect, texts), groupId, ...await ownBadge(stored, groupId, rect) };
+      writeScreen(c, meta);
+      stale.push({ id: c.id, name: c.name, reason, fixedTo: cell });
+      screens.push({ node: c, meta });
+    }
+    await healBadges(screens, collectBadges(parent.children));
+    return { screens, stale, ...pitchRepaired ? { pitchRepaired } : {} };
+  }
+  async function healBadges(screens, badgeNodes) {
+    if (!badgeNodes.length)
+      return;
+    const missing = [];
+    const claimed = new Set;
+    for (const s of screens) {
+      const live = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
+      if (live)
+        claimed.add(live.id);
+      else
+        missing.push(s);
+    }
+    if (!missing.length)
+      return;
+    const links = linkBadges(missing.map((s) => ({ id: s.node.id, name: s.node.name, rect: rectOf(s.node) })), badgeNodes.map((n) => ({ id: n.id, name: n.name, rect: rectOf(n) })), claimed);
+    for (const s of missing) {
+      const badgeId = links.get(s.node.id);
+      if (!badgeId)
+        continue;
+      s.meta = { ...s.meta, badgeId };
+      writeScreen(s.node, s.meta);
+    }
+  }
+  async function snapBadges(screens) {
+    let moved = 0;
+    for (const s of screens) {
+      const badge = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
+      if (!badge || !("width" in badge))
+        continue;
+      const frame = rectOf(s.node);
+      const [label, route] = await Promise.all([s.meta.labelId ? sceneById(s.meta.labelId) : null, s.meta.routeId ? sceneById(s.meta.routeId) : null]);
+      const lines = [label, route].flatMap((n) => n ? [rectOf(n)] : []);
+      const delta = badgeSnap(frame, lines, rectOf(badge), badgeFallbackOffset(badge.height));
+      if (!delta)
+        continue;
+      shiftNode(badge, delta.dx, delta.dy);
+      moved++;
+    }
+    return moved;
+  }
+  async function ownBadge(stored, groupId, frame) {
+    const badge = stored.badgeId ? await sceneById(stored.badgeId) : null;
+    const own = badge && (groupId ? badge.parent?.id === groupId : badgeBelongsTo(frame, rectOf(badge)));
+    if (own)
+      return { badgeId: stored.badgeId ?? null, build: stored.build };
+    return { badgeId: null, build: { status: "not-built" } };
+  }
+  var cellsOf = (screens) => screens.map((s) => ({ id: s.node.id, col: s.meta.col, row: s.meta.row }));
+  function shiftNode(node, dx, dy) {
+    if (!node || !("x" in node))
+      return;
+    node.x += dx;
+    node.y += dy;
+  }
+  async function shiftScreen(s, dx, dy) {
+    if (dx === 0 && dy === 0)
+      return;
+    const [label, route, badge] = await Promise.all([
+      s.meta.labelId ? sceneById(s.meta.labelId) : null,
+      s.meta.routeId ? sceneById(s.meta.routeId) : null,
+      s.meta.badgeId ? sceneById(s.meta.badgeId) : null
+    ]);
+    const targets = shiftTargets({
+      frameId: s.node.id,
+      groupId: s.meta.groupId,
+      frameParentId: s.node.parent?.id ?? null,
+      labelId: label?.id ?? null,
+      labelParentId: label?.parent?.id ?? null,
+      routeId: route?.id ?? null,
+      routeParentId: route?.parent?.id ?? null,
+      badgeId: badge?.id ?? null,
+      badgeParentId: badge?.parent?.id ?? null
+    });
+    for (const id of targets)
+      shiftNode(await sceneById(id), dx, dy);
+    await snapBadges([s]);
+  }
+  async function applyMoves(board, screens, moves, grids) {
+    const out = [];
+    for (const m of moves) {
+      const s = screens.find((x) => x.node.id === m.id);
+      if (!s)
+        continue;
+      const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, { width: board.meta.screenW, height: board.meta.screenH }) : cellRect2(board.meta, m.to.col, m.to.row);
+      const have = rectOf(s.node);
+      await shiftScreen(s, want.x - have.x, want.y - have.y);
+      s.meta = { ...s.meta, col: m.to.col, row: m.to.row, ...m.to.layoutId !== undefined ? { layoutId: m.to.layoutId } : {} };
+      writeScreen(s.node, s.meta);
+      out.push({ id: s.node.id, name: s.node.name, from: { ...m.from }, to: { ...m.to } });
+    }
+    return out;
+  }
+  async function resizeBoard(board, screens, shrink, extent = null) {
+    const bg = board.node;
+    const rect = rectOf(bg);
+    if (!("resize" in bg))
+      return { width: rect.width, height: rect.height };
+    const b = isGrouped(board) ? boundsOfRects(board.meta, screens.map((s) => rectOf(s.node))) : boardBounds(board.meta, screens.map((s) => s.meta));
+    const needW = b.x + b.width - rect.x;
+    const needH = b.y + b.height - rect.y;
+    const width = Math.max(1, shrink ? needW : Math.max(rect.width, needW));
+    const height = Math.max(1, shrink ? needH : Math.max(rect.height, needH));
+    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5)
+      bg.resize(width, height);
+    if (!extent)
+      return { width, height };
+    const have = rectOf(bg);
+    const grown = growBounds(have, [extent], board.meta.margin);
+    const [dx, dy] = [grown.x - have.x, grown.y - have.y];
+    if (dx !== 0 || dy !== 0) {
+      bg.x += dx;
+      bg.y += dy;
+      const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
+      if (heading)
+        shiftNode(heading, dx, dy);
+    }
+    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5)
+      bg.resize(grown.width, grown.height);
+    return { width: grown.width, height: grown.height };
+  }
+  function applyExtras(board, extras) {
+    const { colExtra: _c, rowExtra: _r, ...rest } = board.meta;
+    board.meta = { ...rest, ...extras.colExtra.length ? { colExtra: extras.colExtra } : {}, ...extras.rowExtra.length ? { rowExtra: extras.rowExtra } : {} };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+  }
+  function setGapExtra(board, gap) {
+    const { gapExtra: _drop, ...rest } = board.meta;
+    board.meta = { ...rest, ...gap && (gap.colExtra.length || gap.rowExtra.length) ? { gapExtra: gap } : {} };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+  }
+  function applyPitch(board, base, effective, keepBase) {
+    const { colExtra: _c, rowExtra: _r, gapExtra: _g, baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
+    board.meta = keepBase ? { ...rest, ...uniformFields(base, effective) } : { ...rest, colWidth: base.colWidth, rowHeight: base.rowHeight, spacing: "uniform" };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+  }
+  function applyBanded(board) {
+    const { baseColWidth, baseRowHeight, ...rest } = board.meta;
+    const had = baseColWidth !== undefined || baseRowHeight !== undefined || board.meta.spacing !== "banded";
+    board.meta = { ...rest, colWidth: baseColWidth ?? board.meta.colWidth, rowHeight: baseRowHeight ?? board.meta.rowHeight, spacing: "banded" };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    return had;
+  }
+  function setSpacing(board, mode) {
+    board.meta = { ...board.meta, spacing: mode };
+    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+  }
+
+  // plugin-src/group-place.ts
+  var MAX_PASSES = 1000;
+  var right = (r) => r.x + r.width;
+  var bottom = (r) => r.y + r.height;
+  function separation(a, b, clear) {
+    const inX = Math.min(right(a), right(b)) - Math.max(a.x, b.x) + clear;
+    const inY = Math.min(bottom(a), bottom(b)) - Math.max(a.y, b.y) + clear;
+    if (inX <= 0 || inY <= 0)
+      return null;
+    const toX = Math.min(right(a) + clear - b.x, right(b) + clear - a.x);
+    const toY = Math.min(bottom(a) + clear - b.y, bottom(b) + clear - a.y);
+    return { x: toX, y: toY };
+  }
+  function resolveOverlaps(boxes, clear) {
+    const sorted = [...boxes].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const at = new Map(sorted.map((b) => [b.id, { ...b.rect }]));
+    const kidsOf = (id) => sorted.filter((b) => b.parentId === id).flatMap((b) => [b.id, ...kidsOf(b.id)]);
+    const shift = (id, dx, dy) => {
+      for (const k of [id, ...kidsOf(id)]) {
+        const r = at.get(k);
+        at.set(k, { ...r, x: r.x + dx, y: r.y + dy });
+      }
+    };
+    for (let pass = 0;pass < MAX_PASSES; pass++) {
+      let changed = false;
+      for (let i = 0;i < sorted.length && !changed; i++) {
+        for (let j = i + 1;j < sorted.length && !changed; j++) {
+          const [a, b] = [sorted[i], sorted[j]];
+          if (a.parentId !== b.parentId)
+            continue;
+          const ra = at.get(a.id);
+          const rb = at.get(b.id);
+          const sep = separation(ra, rb, clear);
+          if (!sep)
+            continue;
+          const alongX = sep.x <= sep.y;
+          const [fixed, mover] = alongX ? ra.x + ra.width / 2 <= rb.x + rb.width / 2 ? [ra, b] : [rb, a] : ra.y + ra.height / 2 <= rb.y + rb.height / 2 ? [ra, b] : [rb, a];
+          const fixedRect = fixed;
+          const moverRect = at.get(mover.id);
+          const need = alongX ? right(fixedRect) + clear - moverRect.x : bottom(fixedRect) + clear - moverRect.y;
+          shift(mover.id, alongX ? need : 0, alongX ? 0 : need);
+          changed = true;
+        }
+      }
+      if (!changed)
+        break;
+    }
+    return sorted.flatMap((b) => {
+      const now = at.get(b.id);
+      const dx = now.x - b.rect.x;
+      const dy = now.y - b.rect.y;
+      return dx === 0 && dy === 0 ? [] : [{ id: b.id, dx, dy }];
+    });
+  }
+
+  // plugin-src/gap-fix.ts
+  var GROUP_GAP = 160;
+  var CONTENT_GAP = 2 * GROUP_CLEAR;
+  var right2 = (r) => r.x + r.width;
+  var bottom2 = (r) => r.y + r.height;
+  var span = (cells, key) => [Math.min(...cells.map((c) => c[key])), Math.max(...cells.map((c) => c[key]))];
+  var interleaved = (a, b) => {
+    const [ac, bc, ar, br] = [span(a, "col"), span(b, "col"), span(a, "row"), span(b, "row")];
+    return ac[0] <= bc[1] && bc[0] <= ac[1] && ar[0] <= br[1] && br[0] <= ar[1];
+  };
+  var wanted = (a, b) => {
+    if (!a.grouped && !b.grouped)
+      return null;
+    if (a.parentId === b.id || b.parentId === a.id)
+      return null;
+    return a.grouped && b.grouped ? GROUP_GAP : CONTENT_GAP;
+  };
+  function gapDeficits(blocks) {
+    const need = new Map;
+    const uniform = { col: 0, row: 0 };
+    const raise = (axis, at, from, to, px) => {
+      const key = `${axis}:${at}:${from}:${to}`;
+      const prev = need.get(key);
+      if (!prev || prev.px < px)
+        need.set(key, { at, from, to, px });
+    };
+    for (let i = 0;i < blocks.length; i++) {
+      for (let j = i + 1;j < blocks.length; j++) {
+        const [a, b] = [blocks[i], blocks[j]];
+        const gap = wanted(a, b);
+        if (gap === null || !a.cells.length || !b.cells.length)
+          continue;
+        if (interleaved(a.cells, b.cells))
+          continue;
+        const overlapX = Math.min(right2(a.rect), right2(b.rect)) - Math.max(a.rect.x, b.rect.x);
+        const overlapY = Math.min(bottom2(a.rect), bottom2(b.rect)) - Math.max(a.rect.y, b.rect.y);
+        if (overlapX > 0 && overlapY > 0 ? overlapY <= overlapX : overlapX > 0) {
+          const [upper, lower] = a.rect.y <= b.rect.y ? [a, b] : [b, a];
+          const have = lower.rect.y - bottom2(upper.rect);
+          const [r0] = span(lower.cells, "row");
+          if (have >= gap || span(upper.cells, "row")[1] >= r0)
+            continue;
+          const [c0, c1] = span(lower.cells, "col");
+          raise("r", r0, c0, c1, Math.ceil(gap - have));
+          uniform.row = Math.max(uniform.row, Math.ceil((gap - have) / (r0 - span(upper.cells, "row")[1])));
+        } else if (overlapY > 0) {
+          const [left, rightB] = a.rect.x <= b.rect.x ? [a, b] : [b, a];
+          const have = rightB.rect.x - right2(left.rect);
+          const [c0] = span(rightB.cells, "col");
+          if (have >= gap || span(left.cells, "col")[1] >= c0)
+            continue;
+          const [r0, r1] = span(rightB.cells, "row");
+          raise("c", c0, r0, r1, Math.ceil(gap - have));
+          uniform.col = Math.max(uniform.col, Math.ceil((gap - have) / (c0 - span(left.cells, "col")[1])));
+        }
+      }
+    }
+    const pick = (axis) => cleanExtras([...need].filter(([k]) => k.startsWith(axis)).map(([, v]) => v));
+    return { colExtra: pick("c"), rowExtra: pick("r"), uniform };
+  }
+  var addBands = (a, b) => cleanExtras([...a, ...b]);
+  var hasDeficits = (d) => d.colExtra.length > 0 || d.rowExtra.length > 0 || d.uniform.col > 0 || d.uniform.row > 0;
+
+  // plugin-src/settle.ts
+  var MAX_SETTLE = 6;
+  async function runSettle(ops, first, reroute) {
+    let more = { col: 0, row: 0 };
+    let bonus = ops.bonus;
+    let previous = null;
+    let frozen = false;
+    let passes = 0;
+    let last = reroute;
+    let drawnAgainst = first;
+    const growth = () => ({ more, bonus });
+    let fit = await ops.refit(growth());
+    while (fit.active && passes < MAX_SETTLE) {
+      const short = hasDeficits(fit.deficits) && !frozen;
+      if (short && ops.uniform) {
+        const step = growPitch(ops.base, more, fit.deficits.uniform, previous);
+        previous = fit.deficits.uniform;
+        frozen = step.stop;
+        more = step.more;
+      } else if (short) {
+        bonus = { colExtra: addBands(bonus.colExtra, fit.deficits.colExtra), rowExtra: addBands(bonus.rowExtra, fit.deficits.rowExtra) };
+        ops.setBonus(bonus);
+      }
+      const again = short ? await ops.refit(growth()) : fit;
+      passes++;
+      const settled = !short && !again.extrasChanged && ops.sameBoxes(drawnAgainst, again);
+      fit = again;
+      if (settled && (frozen || !hasDeficits(again.deficits)))
+        break;
+      last = await ops.redraw(fit);
+      drawnAgainst = fit;
+      fit = await ops.refit(growth());
+    }
+    return { fit, reroute: last, passes };
   }
 
   // plugin-src/flow-groups.ts
@@ -2936,7 +2952,7 @@ ${logs.join(`
     if (!holder)
       return [];
     const out = [];
-    for (const c of holder.children) {
+    for (const c of groupRectsIn(holder.children)) {
       if (c.type !== "RECTANGLE")
         continue;
       const meta = readMeta(c, GROUP_KEY, parseGroupMeta);
@@ -3060,6 +3076,22 @@ ${logs.join(`
     writeGroup(g);
     return bar;
   }
+  function wrapGroups(layer, groups) {
+    const byId = new Map(groups.map((g) => [g.id, g]));
+    const wrappers = new Map;
+    for (const step of wrapPlan(groups.map(recOf))) {
+      const g = byId.get(step.id);
+      if (!g)
+        continue;
+      const kids = step.childIds.flatMap((id) => {
+        const w = wrappers.get(id);
+        return w ? [w] : [];
+      });
+      const wrapper = figma.group([g.rect, ...g.title ? [g.title] : [], ...kids], layer);
+      wrapper.name = wrapperName(g.meta.name);
+      wrappers.set(g.id, wrapper);
+    }
+  }
   var INACTIVE = { active: false, extent: null, extrasChanged: false, shifted: 0, snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
   var json = (v) => v;
   async function refitGroups(board, screens, opts = {}) {
@@ -3146,6 +3178,7 @@ ${logs.join(`
       if (g.title)
         layer.appendChild(g.title);
     }
+    wrapGroups(layer, groups.filter((g) => fitted.has(g.id)));
     const contents = [];
     for (const s of screens) {
       const p = prints.get(s.node.id);
@@ -6862,7 +6895,7 @@ ${logs.join(`
     const page = figma.currentPage;
     const screens = collectScreens(page.children).map((s) => s.frame).filter((f) => readMeta(f, SCREEN_KEY, parseScreenMeta)?.boardId === boardId);
     const holder = page.children.find((c) => c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
-    const groupRects = holder ? holder.children.filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
+    const groupRects = holder ? groupRectsIn(holder.children).filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
     let arrowsContainer = null;
     let arrowGroups = [];
     for (const c of page.children) {
@@ -7629,7 +7662,7 @@ ${v.grid}`).join(`
     for (const n of figma.currentPage.children) {
       const board = n.type === "FRAME" ? n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) : "";
       if (board && n.type === "FRAME")
-        groupBoards.push(...n.children.filter((c) => c.type === "RECTANGLE").map(() => board));
+        groupBoards.push(...groupRectsIn(n.children).map(() => board));
     }
     const existing = new Set;
     for (const bid of new Set([...screenBoards, ...groupBoards]))
@@ -9021,7 +9054,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "ee981a74", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "235022d0", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9029,7 +9062,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"ee981a74"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"235022d0"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

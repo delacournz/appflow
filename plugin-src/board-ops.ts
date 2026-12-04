@@ -10,6 +10,7 @@ import { BOARD_GRID, cellOfIn, cellRectIn, gridOfScreen, type LayoutGrid } from 
 import type { Rect } from './rect';
 import { checkPitch, uniformFields, type Pitch, type Spacing } from './pitch';
 import { badgeBelongsTo, badgeFallbackOffset, shiftTargets } from './screen-group';
+import { groupRectsIn } from './flow-group-plan';
 
 /** Board plumbing shared by the grid tools and the flow group refit. Kept apart from both so neither imports the other. */
 
@@ -55,7 +56,7 @@ export function readGroupLayouts(board: Board): GroupLayout[] {
     const holder = parent.children.find((c) => c.type === 'FRAME' && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
     if (!holder || !('children' in holder)) return [];
     const out: GroupLayout[] = [];
-    for (const c of holder.children) {
+    for (const c of groupRectsIn(holder.children)) {
         if (c.type !== 'RECTANGLE') continue;
         const meta = parseGroupMeta(c.getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY));
         if (meta && meta.boardId === board.node.id) out.push({ id: c.id, ...(meta.layout ? { layout: meta.layout } : {}) });

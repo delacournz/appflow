@@ -12,6 +12,7 @@ import { ARROW_KEY, BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREE
 import { boardBounds } from './grid';
 import { DARK_FILL, DEFAULT_ARROW_STYLE, findStyleBoard } from './gridtools';
 import { bool, fail, ok, str, type Handler } from './types';
+import { groupRectsIn } from './flow-group-plan';
 
 type Orphans = {
     screens: FrameNode[];
@@ -38,7 +39,7 @@ function findOrphanParts(boardId: string): Orphans {
         .map((s) => s.frame)
         .filter((f) => readMeta(f, SCREEN_KEY, parseScreenMeta)?.boardId === boardId);
     const holder = page.children.find((c): c is FrameNode => c.type === 'FRAME' && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
-    const groupRects = holder ? holder.children.filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
+    const groupRects = holder ? groupRectsIn(holder.children).filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
     let arrowsContainer: (SceneNode & ChildrenMixin) | null = null;
     let arrowGroups: SceneNode[] = [];
     for (const c of page.children) {

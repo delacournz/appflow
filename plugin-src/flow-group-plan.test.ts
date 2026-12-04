@@ -13,6 +13,9 @@ import {
     reconcileMembership,
     sameExtras,
     unlockLayers,
+    groupRectsIn,
+    wrapPlan,
+    wrapperName,
     type GroupRec,
 } from './flow-group-plan';
 
@@ -213,5 +216,35 @@ describe('unlockLayers', () => {
     });
     test('is a no-op on layers that are already unlocked', () => {
         expect(unlockLayers([{ locked: false }])).toBe(0);
+    });
+});
+
+describe('groupRectsIn', () => {
+    type N = { id: string; type: string; children?: N[] };
+    test('finds box rectangles loose in the holder and inside per-group wrappers', () => {
+        const kids: N[] = [
+            { id: 'loose', type: 'RECTANGLE' },
+            { id: 'w1', type: 'GROUP', children: [{ id: 'r1', type: 'RECTANGLE' }, { id: 't1', type: 'FRAME', children: [{ id: 'x', type: 'TEXT' }] }, { id: 'w2', type: 'GROUP', children: [{ id: 'r2', type: 'RECTANGLE' }] }] },
+        ];
+        expect(groupRectsIn(kids).map((n) => n.id)).toEqual(['loose', 'r1', 'r2']);
+    });
+    test('never looks inside title frames', () => {
+        const kids: N[] = [{ id: 't', type: 'FRAME', children: [{ id: 'r', type: 'RECTANGLE' }] }];
+        expect(groupRectsIn(kids)).toEqual([]);
+    });
+});
+
+describe('wrapPlan', () => {
+    test('wraps children first, then each top group around its own box, title and child wrappers', () => {
+        const plan = wrapPlan([g('p', ['a']), g('k1', ['b'], 'p'), g('solo', ['c']), g('k2', ['d'], 'p')]);
+        expect(plan).toEqual([
+            { id: 'k1', childIds: [] },
+            { id: 'k2', childIds: [] },
+            { id: 'p', childIds: ['k1', 'k2'] },
+            { id: 'solo', childIds: [] },
+        ]);
+    });
+    test('wrapperName', () => {
+        expect(wrapperName('Payments')).toBe('Flow group · Payments');
     });
 });

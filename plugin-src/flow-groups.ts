@@ -45,6 +45,9 @@ import {
     holderIndex,
     holderName,
     unlockLayers,
+    groupRectsIn,
+    wrapPlan,
+    wrapperName,
     mergeStyle,
     planAssign,
     planCreateGroup,
@@ -116,7 +119,7 @@ export async function loadGroups(board: Board): Promise<LoadedGroup[]> {
     const holder = findHolder(board);
     if (!holder) return [];
     const out: LoadedGroup[] = [];
-    for (const c of holder.children) {
+    for (const c of groupRectsIn(holder.children)) {
         if (c.type !== 'RECTANGLE') continue;
         const meta = readMeta(c, GROUP_KEY, parseGroupMeta);
         if (!meta || meta.boardId !== board.node.id) continue;
@@ -254,6 +257,27 @@ async function titleBarFor(holder: FrameNode, g: LoadedGroup): Promise<FrameNode
     return bar;
 }
 
+/**
+ * Wraps each group's box and title in a `Flow group · {name}` Figma group, with child groups' wrappers inside their
+ * parent's, so a designer can select or hide one section as a unit. Callers first move every box and title back into the
+ * holder (old wrappers empty out and Figma removes them), so this rebuilds the wrappers from scratch each refit.
+ */
+function wrapGroups(layer: FrameNode, groups: LoadedGroup[]): void {
+    const byId = new Map(groups.map((g) => [g.id, g]));
+    const wrappers = new Map<string, GroupNode>();
+    for (const step of wrapPlan(groups.map(recOf))) {
+        const g = byId.get(step.id);
+        if (!g) continue;
+        const kids = step.childIds.flatMap((id) => {
+            const w = wrappers.get(id);
+            return w ? [w] : [];
+        });
+        const wrapper = figma.group([g.rect, ...(g.title ? [g.title] : []), ...kids], layer);
+        wrapper.name = wrapperName(g.meta.name);
+        wrappers.set(g.id, wrapper);
+    }
+}
+
 /** Banded fixes measured from the drawn boxes. */
 type Bonus = Pick<Deficits, 'colExtra' | 'rowExtra'>;
 
@@ -365,6 +389,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         layer.appendChild(g.rect);
         if (g.title) layer.appendChild(g.title);
     }
+    wrapGroups(layer, groups.filter((g) => fitted.has(g.id)));
 
     const contents: ConflictContent[] = [];
     for (const s of screens) {
