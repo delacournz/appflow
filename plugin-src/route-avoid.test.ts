@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { GROUP_CLEAR, GROUP_PAD, GROUP_STROKE, fitBox } from './flow-group';
 import { routeArrow, type Pt, type Rect, type Route } from './route';
 import { lintArrows } from './group-lint';
-import { boxEdges, clearLabel, labelObstacles, laneConflicts, screensCrossed, separateLabels, titleHitCount, titleTextRect, type GroupObstacle } from './route-avoid';
+import { boxEdges, clearLabel, groupRectOf, groupsCrossed, labelObstacles, laneConflicts, ownGroups, screensCrossed, separateLabels, titleHitCount, titleTextRect, type GroupObstacle, type GroupRect } from './route-avoid';
 import { planRoutes, type Endpoints } from './route-plan';
 
 const EDGE = GROUP_PAD + GROUP_STROKE;
@@ -563,5 +563,62 @@ describe('same-row arrows across occupied cells and merged fan-in', () => {
             ]);
             expect(issues).toEqual([]);
         });
+    });
+});
+
+describe('groupsCrossed', () => {
+    const grp = (x: number, y: number, width: number, height: number): GroupRect => ({ box: { x, y, width, height }, title: { x, y: y - 80, width, height: 80 } });
+    const none = new Set<number>();
+
+    test('groupRectOf unites the box and its title bar', () => {
+        expect(groupRectOf(grp(100, 500, 400, 300))).toEqual({ x: 100, y: 420, width: 400, height: 380 });
+    });
+
+    test('a horizontal line through a foreign group counts 1', () => {
+        expect(groupsCrossed([{ x: 0, y: 600 }, { x: 1000, y: 600 }], [grp(100, 500, 400, 300)], none)).toBe(1);
+    });
+
+    test('the same group marked own counts 0', () => {
+        expect(groupsCrossed([{ x: 0, y: 600 }, { x: 1000, y: 600 }], [grp(100, 500, 400, 300)], new Set([0]))).toBe(0);
+    });
+
+    test('a line along the outside of the stroke counts 0', () => {
+        const g = [grp(100, 500, 400, 300)];
+        expect(groupsCrossed([{ x: 0, y: 800 }, { x: 1000, y: 800 }], g, none)).toBe(0);
+        expect(groupsCrossed([{ x: 100, y: 0 }, { x: 100, y: 1000 }], g, none)).toBe(0);
+    });
+
+    test('a line through the title bar only counts 1', () => {
+        expect(groupsCrossed([{ x: 0, y: 460 }, { x: 1000, y: 460 }], [grp(100, 500, 400, 300)], none)).toBe(1);
+    });
+
+    test('a vertical line in the channel between two groups counts 0', () => {
+        const g = [grp(100, 500, 400, 300), grp(700, 500, 400, 300)];
+        expect(groupsCrossed([{ x: 600, y: 0 }, { x: 600, y: 2000 }], g, none)).toBe(0);
+    });
+
+    test('each foreign group counts once however many segments cross it', () => {
+        const g = [grp(100, 500, 400, 300), grp(700, 500, 400, 300)];
+        const zig: Pt[] = [{ x: 0, y: 600 }, { x: 300, y: 600 }, { x: 300, y: 700 }, { x: 900, y: 700 }];
+        expect(groupsCrossed(zig, g, none)).toBe(2);
+        expect(groupsCrossed(zig, g, new Set([1]))).toBe(1);
+    });
+
+    test('ownGroups includes a nested parent and child when the target is in the child', () => {
+        const parent = grp(100, 500, 1000, 1000);
+        const child = grp(200, 700, 400, 400);
+        const other = grp(2000, 500, 400, 400);
+        const source: Rect = { x: -500, y: 0, width: 100, height: 100 };
+        const target: Rect = { x: 250, y: 750, width: 100, height: 100 };
+        expect(ownGroups(source, target, [parent, child, other])).toEqual(new Set([0, 1]));
+    });
+
+    test('ownGroups matches the source side too and ignores partial overlap', () => {
+        const g = grp(100, 500, 400, 300);
+        const partial: Rect = { x: 450, y: 600, width: 200, height: 100 };
+        const inside: Rect = { x: 150, y: 600, width: 100, height: 100 };
+        const far: Rect = { x: 5000, y: 0, width: 100, height: 100 };
+        expect(ownGroups(inside, far, [g])).toEqual(new Set([0]));
+        expect(ownGroups(partial, far, [g])).toEqual(new Set());
     });
 });

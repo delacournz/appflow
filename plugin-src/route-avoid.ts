@@ -218,3 +218,36 @@ export function screensCrossed(points: readonly Pt[], screens: readonly Rect[], 
             runs.some((s) => (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1)),
     ).length;
 }
+
+/** A group's box and title bar, the two rects whose union is what arrows must keep out of. */
+export type GroupRect = { box: Rect; title: Rect };
+
+/** The box united with its title bar. */
+export function groupRectOf(g: GroupRect): Rect {
+    const x = Math.min(g.box.x, g.title.x);
+    const y = Math.min(g.box.y, g.title.y);
+    return { x, y, width: Math.max(g.box.x + g.box.width, g.title.x + g.title.width) - x, height: Math.max(g.box.y + g.box.height, g.title.y + g.title.height) - y };
+}
+
+const containsRect = (outer: Rect, inner: Rect): boolean =>
+    inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
+
+/** Indexes of the groups whose rect fully contains the source or the target (nested parents included). These are free to cross. */
+export function ownGroups(source: Rect, target: Rect, groups: readonly GroupRect[]): Set<number> {
+    const own = new Set<number>();
+    groups.forEach((g, i) => {
+        const r = groupRectOf(g);
+        if (containsRect(r, source) || containsRect(r, target)) own.add(i);
+    });
+    return own;
+}
+
+/** How many foreign groups (index not in `own`) a segment of `points` passes through (strictly inside the group rect, inset 1px). */
+export function groupsCrossed(points: readonly Pt[], groups: readonly GroupRect[], own: ReadonlySet<number>): number {
+    const runs = runsOf(points);
+    return groups.filter((g, i) => {
+        if (own.has(i)) return false;
+        const r = groupRectOf(g);
+        return runs.some((s) => (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1));
+    }).length;
+}
