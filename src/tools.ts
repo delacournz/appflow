@@ -158,6 +158,7 @@ function styleOps(code: DesignSpec, figma: DesignSpec, mapping: DesignMapping): 
     });
 }
 
+const ALLOW_PUSH = bool('Grouped boards: allow the change to push OTHER flow groups right or down (a grown box moves its neighbours). Default false: a change that would push a group it does not own is refused with the groups and distances listed. Pass true only with the user\'s OK, or pick a different cell.').optional();
 const DRY_RUN = bool('Plan only: write nothing and return the touched set the call would produce. Default false.').optional();
 
 type SyncArgs = { projectRoot: string; dryRun?: boolean; prune?: boolean; verbose?: boolean; styling?: boolean };
@@ -521,7 +522,7 @@ const RAW_TOOLS: ToolDef[] = [
     ),
     passthrough(
         'duplicate_screen',
-        'Duplicate a screen frame of an adopted flow board into a free grid cell (col, row). Clones the top-level frame with its route text and build badge as loose siblings (no label text; Figma\'s frame title is the name). A source still in a legacy "Screen · …" group clones the whole group instead; run ungroup_screens first. Names them, writes fresh flowbridge data on the copy, keeps prototype reactions, and grows the board background to fit. Refuses an occupied cell. The copy joins the source screen’s flow group (see create_flow_group) unless group says otherwise; on a board with flow groups the boxes are refitted and arrows rerouted, and the result carries flowGroupId and groups (issues). The copy’s build badge resets to Not built. The reply carries touched ({ screens, arrows, groups, boardResized, rippled }). With banner, updates the first KycEntryRow (or ListGroup.Item*) row in the copy: title, description and optionally its prefix icon component.',
+        'Duplicate a screen frame of an adopted flow board into a free grid cell (col, row). Clones the top-level frame with its route text and build badge as loose siblings (no label text; Figma\'s frame title is the name). A source still in a legacy "Screen · …" group clones the whole group instead; run ungroup_screens first. Names them, writes fresh flowbridge data on the copy, keeps prototype reactions, and grows the board background to fit. Refuses an occupied cell. The copy joins the source screen’s flow group (see create_flow_group) unless group says otherwise; on a board with flow groups the boxes are refitted and arrows rerouted, and the result carries flowGroupId and groups (issues). The copy’s build badge resets to Not built. The reply carries touched ({ screens, arrows, groups, pushed, boardResized, rippled }). On a grouped board a change that would push a group it does not own (not the screen\'s groups or their parents) is refused before anything is written, listing the groups and distances; pass allowPush: true only with the user\'s OK. With banner, updates the first KycEntryRow (or ListGroup.Item*) row in the copy: title, description and optionally its prefix icon component.',
         obj({
             id: str('The screen frame to duplicate.'),
             col: z.int().describe('Target board column (0-based).'),
@@ -529,6 +530,7 @@ const RAW_TOOLS: ToolDef[] = [
             name: str('Name for the new screen (its frame name, shown as Figma\'s frame title) and its route and badge layers.'),
             route: str('Route text for the copy. Defaults to the original route text.').optional(),
             group: str('Flow group (labelled box) to put the copy in: a groupId, or "none" for no group. Default: the source screen\'s flow group. The box refits to hold the copy.').optional(),
+            allowPush: ALLOW_PUSH,
             banner: obj({
                 title: str(),
                 description: str(),
@@ -549,7 +551,7 @@ const RAW_TOOLS: ToolDef[] = [
     ),
     passthrough(
         'create_flow_group',
-        'Draw a labelled box around a set of screens on an adopted board: a white 12 px no-fill rectangle with 160 px padding and a dark title bar (an auto-layout frame, full box width, flush on the box top, bold white left-aligned name) above it ("Group · {name}" and "Group title · {name}" layers wrapped together in an unlocked "Flow group · {name}" Figma group, the wrapper of a child group inside the wrapper of its parent, all in a "Flow groups · {board}" frame just above the board background and below the screens, so screens stay top-level and prototype Play works). The box and title are fitted automatically: the board\'s column and row gaps are widened where a box edge meets another group or ungrouped screen (screens after that boundary shift), and the box refits whenever screens are added, moved, duplicated or removed. Rules the layout keeps: arrow lines may cross a box stroke; a box, its stroke and its title never cross a screen, route text, badge, arrow label, or another group\'s box or title (anything that cannot be avoided is listed in issues; fix by moving screens or arrows). Never draw boxes by hand. Members: screenIds, else cells, else the selected screens. A screen is in at most one group, so a screen already in another group is refused (use update_flow_group remove first). Nesting is one level: with parentId the new group is a child inside that group; its screens may be taken from the parent (they move into the child) and the parent\'s box wraps the child\'s box and title. A group nested deeper is refused. On a grouped board (reroute_flow spacing "grouped") the group gets a grid of its own at the top-left of its members and no screen moves; a screen that joins and is off the grid pitch snaps to the nearest free cell and is listed in snapped, and a box that grows pushes neighbouring groups right or down. Use dryRun to preview members and the extra spacing. Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched } (dryRun: { dryRun, screens, extras, screensShifted, touched }, the planned touched set; arrows a lane clash would also redraw are not known until the call runs).',
+        'Draw a labelled box around a set of screens on an adopted board: a white 12 px no-fill rectangle with 160 px padding and a dark title bar (an auto-layout frame, full box width, flush on the box top, bold white left-aligned name) above it ("Group · {name}" and "Group title · {name}" layers wrapped together in an unlocked "Flow group · {name}" Figma group, the wrapper of a child group inside the wrapper of its parent, all in a "Flow groups · {board}" frame just above the board background and below the screens, so screens stay top-level and prototype Play works). The box and title are fitted automatically: the board\'s column and row gaps are widened where a box edge meets another group or ungrouped screen (screens after that boundary shift), and the box refits whenever screens are added, moved, duplicated or removed. Rules the layout keeps: arrow lines may cross a box stroke; a box, its stroke and its title never cross a screen, route text, badge, arrow label, or another group\'s box or title (anything that cannot be avoided is listed in issues; fix by moving screens or arrows). Never draw boxes by hand. Members: screenIds, else cells, else the selected screens. A screen is in at most one group, so a screen already in another group is refused (use update_flow_group remove first). Nesting is one level: with parentId the new group is a child inside that group; its screens may be taken from the parent (they move into the child) and the parent\'s box wraps the child\'s box and title. A group nested deeper is refused. On a grouped board (reroute_flow spacing "grouped") the group gets a grid of its own at the top-left of its members and no screen moves; a screen that joins and is off the grid pitch snaps to the nearest free cell and is listed in snapped, and a box that grows pushes neighbouring groups right or down (refused unless allowPush: true if that would move a group other than the new group\'s parent; only with the user\'s OK). Use dryRun to preview members, the extra spacing and the pushes (touched.pushed, needsAllowPush). Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched } (dryRun: { dryRun, screens, extras, screensShifted, touched }, the planned touched set; arrows a lane clash would also redraw are not known until the call runs).',
         obj({
             name: str('Group title, such as "Passkeys".'),
             boardId: str('Board node ID. Default: the board of the given or selected screens, else the only board on the page.').optional(),
@@ -575,13 +577,14 @@ const RAW_TOOLS: ToolDef[] = [
             })
                 .describe('Box and title style.')
                 .optional(),
-            dryRun: bool('Report the members and the spacing change without editing the file. Default false.').optional(),
+            allowPush: ALLOW_PUSH,
+            dryRun: bool('Report the members and the spacing change without editing the file. On a grouped board the touched set includes the groups the box would push. Default false.').optional(),
         }),
         120_000,
     ),
     passthrough(
         'update_flow_group',
-        'Change a flow group: rename it, add or remove screens, nest it under another group (parentId) or promote it to the top level (parentId null), restyle it, or mark its delivery scope (scope: in-scope green, deferred orange dashed with a Deferred tag). The board refits automatically (boundaries, screens, box, title, background) and arrows are rerouted. Rules as in create_flow_group: a screen is in at most one group, one level of nesting, a group cannot be emptied (use delete_flow_group). A child may add screens its parent holds. Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched }.',
+        'Change a flow group: rename it, add or remove screens, nest it under another group (parentId) or promote it to the top level (parentId null), restyle it, or mark its delivery scope (scope: in-scope green, deferred orange dashed with a Deferred tag). The board refits automatically (boundaries, screens, box, title, background) and arrows are rerouted. A refit that would push a group other than this one or its parent is refused unless allowPush: true (only with the user\'s OK). Rules as in create_flow_group: a screen is in at most one group, one level of nesting, a group cannot be emptied (use delete_flow_group). A child may add screens its parent holds. Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched }.',
         obj({
             groupId: str('The flow group ID (from create_flow_group).'),
             name: str().optional(),
@@ -607,6 +610,7 @@ const RAW_TOOLS: ToolDef[] = [
             })
                 .describe('Fields to change.')
                 .optional(),
+            allowPush: ALLOW_PUSH,
         }),
         120_000,
     ),
@@ -687,44 +691,47 @@ const RAW_TOOLS: ToolDef[] = [
     ),
     passthrough(
         'move_screen',
-        'Move an adopted screen to a grid cell, taking its route text and badge with it, and update its stored cell. On a grouped board col and row are local to the screen’s own grid (its group’s, or the board grid for ungrouped screens); with group the screen moves into that group’s grid at that local cell (a swap across two groups is refused). Refuses an occupied cell unless swap is true (the two screens then trade cells). Grows the board background when the cell is outside it, then reroutes the board’s arrows. Screens whose stored data was copied by duplicating a frame in Figma are repaired from their position and reported in stale. Flow group boxes refit to the new positions. Arrows are planned for the whole board but only those whose route changes are written; stale screens other than this one are reported with fixed: false, not repaired. Returns { boardId, moved: [{id, name, from, to}], stale, board, reroute, groups?, touched }. dryRun: true returns { dryRun, boardId, moves, stale, touched } with the planned touched set and writes nothing.',
+        'Move an adopted screen to a grid cell, taking its route text and badge with it, and update its stored cell. On a grouped board col and row are local to the screen’s own grid (its group’s, or the board grid for ungrouped screens); with group the screen moves into that group’s grid at that local cell (a swap across two groups is refused). Refuses an occupied cell unless swap is true (the two screens then trade cells). Grows the board background when the cell is outside it, then reroutes the board’s arrows. Screens whose stored data was copied by duplicating a frame in Figma are repaired from their position and reported in stale. Flow group boxes refit to the new positions. Arrows are planned for the whole board but only those whose route changes are written; stale screens other than this one are reported with fixed: false, not repaired. Returns { boardId, moved: [{id, name, from, to}], stale, board, reroute, groups?, touched }. On a grouped board a change that would push a group it does not own (not the screen\'s groups or their parents) is refused before anything is written, listing the groups and distances; pass allowPush: true only with the user\'s OK. dryRun: true simulates the refit and push in memory and returns { dryRun, boardId, moves, stale, touched, pushes?, needsAllowPush? } (touched includes pushed groups, the screens they carry, grown boxes and boardResized) and writes nothing.',
         obj({
             id: str('Screen frame ID.'),
             col: num('Target column, 0-based.'),
             row: num('Target row, 0-based.'),
             swap: bool('Trade places with a screen already in the cell. Default false.').optional(),
             group: str('Also move the screen into this flow group (a groupId), or "none" to take it out of its group. Default: membership unchanged. Boxes refit either way.').optional(),
+            allowPush: ALLOW_PUSH,
             dryRun: DRY_RUN,
         }),
         120_000,
     ),
     passthrough(
         'insert_columns',
-        'Make room for new columns: every screen with a column greater than `after` (and its route text and badge) moves `count` columns right, the board grows, and arrows are rerouted. Use after: -1 to insert before the first column. On a grouped board only one grid shifts: groupId names the group (default: the board grid of ungrouped screens), other groups stay where they are and the box refits, pushing neighbours only if it overlaps. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true returns { dryRun, boardId, moves, stale, touched } and writes nothing.',
+        'Make room for new columns: every screen with a column greater than `after` (and its route text and badge) moves `count` columns right, the board grows, and arrows are rerouted. Use after: -1 to insert before the first column. On a grouped board only one grid shifts: groupId names the group (default: the board grid of ungrouped screens), other groups stay where they are and the box refits, pushing neighbours only if it overlaps. On a grouped board a change that would push a group it does not own (not the screen\'s groups or their parents) is refused before anything is written, listing the groups and distances; pass allowPush: true only with the user\'s OK. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true simulates the push and returns { dryRun, boardId, moves, stale, touched, pushes?, needsAllowPush? } and writes nothing.',
         obj({
             boardId: str('Board node ID.'),
             after: num('Insert after this column (0-based). -1 inserts before the first.'),
             count: num('Columns to insert. Default 1.').optional(),
             groupId: str('Grouped boards: the flow group whose grid to shift. Default: the board grid (ungrouped screens).').optional(),
+            allowPush: ALLOW_PUSH,
             dryRun: DRY_RUN,
         }),
         120_000,
     ),
     passthrough(
         'insert_rows',
-        'Make room for new rows: every screen with a row greater than `after` (and its route text and badge) moves `count` rows down, the board grows, and arrows are rerouted. Use after: -1 to insert before the first row. On a grouped board only one grid shifts: groupId names the group (default: the board grid of ungrouped screens), other groups stay where they are and the box refits, pushing neighbours only if it overlaps. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true returns { dryRun, boardId, moves, stale, touched } and writes nothing.',
+        'Make room for new rows: every screen with a row greater than `after` (and its route text and badge) moves `count` rows down, the board grows, and arrows are rerouted. Use after: -1 to insert before the first row. On a grouped board only one grid shifts: groupId names the group (default: the board grid of ungrouped screens), other groups stay where they are and the box refits, pushing neighbours only if it overlaps. On a grouped board a change that would push a group it does not own (not the screen\'s groups or their parents) is refused before anything is written, listing the groups and distances; pass allowPush: true only with the user\'s OK. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true simulates the push and returns { dryRun, boardId, moves, stale, touched, pushes?, needsAllowPush? } and writes nothing.',
         obj({
             boardId: str('Board node ID.'),
             after: num('Insert after this row (0-based). -1 inserts before the first.'),
             count: num('Rows to insert. Default 1.').optional(),
             groupId: str('Grouped boards: the flow group whose grid to shift. Default: the board grid (ungrouped screens).').optional(),
+            allowPush: ALLOW_PUSH,
             dryRun: DRY_RUN,
         }),
         120_000,
     ),
     passthrough(
         'compact_board',
-        'Close empty columns and rows between screens (the first used column and row keep their index; on a grouped board each grid is compacted on its own), shrink the board background to fit, and reroute arrows. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true returns { dryRun, boardId, moves, stale, touched } and writes nothing.',
+        'Close empty columns and rows between screens (the first used column and row keep their index; on a grouped board each grid is compacted on its own), shrink the board background to fit, and reroute arrows. Returns { boardId, moved, stale, board, reroute, touched }; dryRun: true simulates the push and returns { dryRun, boardId, moves, stale, touched } and writes nothing.',
         obj({ boardId: str('Board node ID.'), dryRun: DRY_RUN }),
         120_000,
     ),

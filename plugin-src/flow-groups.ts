@@ -11,8 +11,9 @@
  */
 import type { JsonObject, JsonValue } from '../shared/protocol';
 import { applyBanded, applyExtras, applyMoves, applyPitch, arrowScope, gridLookup, isGrouped, layoutOfScreen, newDirty, setPluginDataIfChanged, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeBoardMeta, writeScreen, type Dirty, type GridLookup, type Screen } from './board-ops';
-import { planRegrid } from './grid-plan';
-import { planGroupPush } from './group-push';
+import { boundsOfRects, planRegrid } from './grid-plan';
+import { planGroupPush, type GroupPushPlan, type PushArrow, type PushGroup } from './group-push';
+import { growBounds } from './duplicate-plan';
 import { BOARD_GRID, cellRectIn, migrateToGrouped } from './layout-grid';
 import { basePitchOf, pitchFromNeeds, samePitch, spacingOf } from './pitch';
 import { runSettle } from './settle';
@@ -693,8 +694,103 @@ async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[
     return { screenIds, groupIds };
 }
 
+/** The loaded groups as the pure planner's input. */
+export const pushGroupsOf = (groups: readonly LoadedGroup[]): PushGroup[] =>
+    groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), screenIds: g.meta.screenIds, ...(g.meta.layout ? { layout: g.meta.layout } : {}), metrics: metricsOf(g.meta.style) }));
+
+/** A group that a simulated push moves, and how far. */
+export type PushedGroup = { id: string; name: string; screens: number; dx: number; dy: number };
+
+/** What a grouped board's refit and push would do, simulated in memory (no writes). */
+export type PushPreview = {
+    plan: GroupPushPlan;
+    /** Screens the push shifts (not the ones the change itself moves). */
+    shifted: string[];
+    /** Every group the push moves, with its distance. */
+    moving: PushedGroup[];
+    /** Groups whose fitted box or title differs from what is drawn, so the refit repaints them. */
+    repainted: string[];
+    /** Whether the board background would grow to hold the screens and boxes. */
+    boardResized: boolean;
+};
+
+/**
+ * Simulates the refit and push of a grouped board with `planGroupPush` and writes nothing. `frames` are the new frames of screens
+ * the change moves (their footprint follows), `groups` replaces the stored membership (a create, update or screen move), and
+ * `extra` adds content that does not exist yet (a duplicate). Arrows with an end on a moved screen are not measured: they are redrawn
+ * by the real call, and their old rects would only stretch a box over lines that moved.
+ */
+export async function previewPush(board: Board, screens: readonly Screen[], groups: readonly LoadedGroup[], change: { frames?: ReadonlyMap<string, Rect>; groups?: readonly PushGroup[]; extra?: ReadonlyMap<string, Rect> } = {}): Promise<PushPreview> {
+    const contents = new Map<string, Rect>(change.extra ?? []);
+    const frames = new Map<string, Rect>();
+    for (const s of screens) {
+        const print = await footprintOf(s);
+        const to = change.frames?.get(s.node.id);
+        const [dx, dy] = to ? [to.x - print.frame.x, to.y - print.frame.y] : [0, 0];
+        contents.set(s.node.id, { ...print.content, x: print.content.x + dx, y: print.content.y + dy });
+        frames.set(s.node.id, to ? { ...to } : print.frame);
+    }
+    const arrows: PushArrow[] = (await internalArrowsOf(board)).map((a) => (change.frames?.has(a.from) || change.frames?.has(a.to) ? { ...a, rects: [] } : a));
+    const defs = change.groups ?? pushGroupsOf(groups);
+    const plan = planGroupPush(defs, contents, arrows);
+    const shiftOfGroup = (g: PushGroup): { dx: number; dy: number } | null => {
+        for (const id of g.screenIds) {
+            const d = plan.screens.get(id);
+            if (d) return d;
+        }
+        const to = plan.layouts.get(g.id);
+        return to && g.layout ? { dx: to.originX - g.layout.originX, dy: to.originY - g.layout.originY } : null;
+    };
+    const moving: PushedGroup[] = defs.flatMap((g) => {
+        const d = shiftOfGroup(g);
+        return d ? [{ id: g.id, name: groups.find((x) => x.id === g.id)?.meta.name ?? g.id, screens: g.screenIds.length, dx: d.dx, dy: d.dy }] : [];
+    });
+    const differs = (a: Rect, b: Rect): boolean => Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
+    const repainted = [...plan.boxes].flatMap(([id, fit]) => {
+        const g = groups.find((x) => x.id === id);
+        return !g || !g.title || differs(rectOf(g.rect), fit.box) || differs(rectOf(g.title), fit.title) ? [id] : [];
+    });
+    for (const [id, d] of plan.screens) {
+        const f = frames.get(id);
+        if (f) frames.set(id, { ...f, x: f.x + d.dx, y: f.y + d.dy });
+    }
+    const frame = rectOf(board.node);
+    const need = boundsOfRects(board.meta, [...frames.values()]);
+    const extent = unionRect([...plan.boxes.values()].flatMap((b) => [b.box, b.title]));
+    const grown = growBounds(frame, extent ? [extent] : [], board.meta.margin);
+    const boardResized = need.x + need.width - frame.x > frame.width + 0.5 || need.y + need.height - frame.y > frame.height + 0.5 || differs(grown, frame);
+    return { plan, shifted: [...plan.screens.keys()].sort(), moving, repainted, boardResized };
+}
+
+/**
+ * The groups a simulated push moves that the change did not mean to touch: not holding a target screen, not one of `own`, and not
+ * an ancestor or child of either. Growing the target's own group and its parent is fine, pushing siblings is not.
+ */
+export function strayPushes(preview: PushPreview, groups: readonly LoadedGroup[], targets: ReadonlySet<string>, own: readonly string[] = []): PushedGroup[] {
+    const mine = new Set(own);
+    for (const g of groups) if (g.meta.screenIds.some((id) => targets.has(id))) mine.add(g.id);
+    for (const g of groups) if (mine.has(g.id) && g.meta.parentId) mine.add(g.meta.parentId);
+    for (const g of groups) if (g.meta.parentId && mine.has(g.meta.parentId)) mine.add(g.id);
+    return preview.moving.filter((m) => !mine.has(m.id));
+}
+
+/** The error a refused push reports: which groups would move, how far, and the two ways out. */
+export function pushRefusal(tool: string, stray: readonly PushedGroup[]): string {
+    const list = stray.map((g) => `"${g.name}" (${g.id}, ${g.screens} screen${g.screens === 1 ? '' : 's'}, ${g.dx} px right, ${g.dy} px down)`).join('; ');
+    return `${tool} would push ${stray.length} other group${stray.length === 1 ? '' : 's'}: ${list}. Nothing was changed. Pass allowPush: true to allow it (only with the user's OK), or choose a different cell.`;
+}
+
+/** Dry-run touched for a grouped board: the preview's pushed groups, shifted screens and repainted boxes added to what the change itself touches. */
+export function addPreviewTo(dirty: Dirty, preview: PushPreview, seedGroups: ReadonlySet<string>, groups: readonly LoadedGroup[]): string[] {
+    const pushed = strayPushes(preview, groups, dirty.screens, [...seedGroups]).map((m) => m.id);
+    for (const id of preview.shifted) dirty.screens.add(id);
+    for (const m of preview.moving) dirty.groups.add(m.id);
+    for (const id of preview.repainted) dirty.groups.add(id);
+    return pushed.sort();
+}
+
 /** Each arrow's ends and the rects of its label and line, for boxes that must wrap arrows running inside them. */
-async function internalArrowsOf(board: Board): Promise<{ from: string; to: string; rects: Rect[] }[]> {
+export async function internalArrowsOf(board: Board): Promise<{ from: string; to: string; rects: Rect[] }[]> {
     const out: { from: string; to: string; rects: Rect[] }[] = [];
     for (const a of listArrows(board)) {
         const nodes = await Promise.all([sceneById(a.meta.labelId), sceneById(a.meta.vectorId)]);
@@ -739,7 +835,7 @@ const MAX_GROUPED_PASSES = 3;
  * Grouped boards have no pitch or extras to converge: after the arrows are drawn, refit once more so boxes wrap the labels
  * that landed inside them (and a box that grew pushes its neighbours), and redraw only when a box changed.
  */
-async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+export async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
@@ -770,7 +866,7 @@ async function syncBoard(board: Board, screens: Screen[], dirty: Dirty, opts: { 
     const rerouted = tallyReroute(tally, await rerouteBoards([board]));
     const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty, tally);
     const size = await resizeBoard(board, screens, false, fit.extent);
-    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit, tally }) };
+    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit: { painted: [...first.painted, ...fit.painted], pushed: [...first.pushed, ...fit.pushed] }, tally }) };
 }
 
 const rerouteBrief = (r: JsonObject): JsonObject => ({ rerouted: r.rerouted ?? 0, errors: r.errors ?? [], warnings: r.warnings ?? [] });
@@ -855,16 +951,31 @@ export const createFlowGroup: Handler = async (args) => {
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok) return fail(scoped.error);
 
+    const allowPush = bool(args, 'allowPush', false);
+    const newDefs: PushGroup[] = [
+        ...pushGroupsOf(groups).map((g) => (g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
+        { id: 'new', ...(plan.parentId ? { parentId: plan.parentId } : {}), screenIds: plan.screenIds, metrics: metricsOf(styled.style) },
+    ];
+    const preview = isGrouped(board) && groups.length ? await previewPush(board, screens, groups, { groups: newDefs }) : null;
+    if (!dryRun && preview && !allowPush) {
+        const stray = strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...(plan.parentId ? [plan.parentId] : [])]);
+        if (stray.length) return fail(pushRefusal('create_flow_group', stray));
+    }
+
     if (dryRun) {
         const planned = (shifted: readonly string[], resized: boolean): JsonObject => {
             const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ['new', ...(plan.parentId ? [plan.parentId] : [])] });
-            return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), boardResized: resized, rippled: [] });
+            return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), pushed: [], boardResized: resized, rippled: [] });
         };
         const next: GroupRec[] = [
             ...groups.map(recOf).map((g) => (g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
             { id: 'new', name: plan.name, ...(plan.parentId ? { parentId: plan.parentId } : {}), screenIds: plan.screenIds, style: styled.style },
         ];
         if (isGrouped(board)) {
+            const dirty = newDirty({ screens: plan.screenIds, groups: ['new', ...(plan.parentId ? [plan.parentId] : [])] });
+            const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...(plan.parentId ? [plan.parentId] : [])]) : [];
+            const pushed = preview ? addPreviewTo(dirty, preview, new Set(['new', ...(plan.parentId ? [plan.parentId] : [])]), groups) : [];
+            const touched: Touched = { screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), pushed, boardResized: preview?.boardResized ?? false, rippled: [] };
             return ok({
                 dryRun: true,
                 boardId: board.node.id,
@@ -873,8 +984,9 @@ export const createFlowGroup: Handler = async (args) => {
                 screens: describeScreens(screens, plan.screenIds),
                 movedFromParent: plan.takeFromParent,
                 spacing: 'grouped',
-                screensShifted: 0,
-                touched: planned([], false),
+                screensShifted: preview?.shifted.length ?? 0,
+                ...(stray.length && !allowPush ? { needsAllowPush: true, pushes: stray.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy })) } : {}),
+                touched: touchedJson(touched),
             });
         }
         const base = { ...basePitchOf(board.meta), screenW: board.meta.screenW, screenH: board.meta.screenH };
@@ -983,6 +1095,20 @@ export const updateFlowGroup: Handler = async (args) => {
     if (!styled.ok) return fail(styled.error);
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok) return fail(scoped.error);
+
+    if (isGrouped(board) && !bool(args, 'allowPush', false)) {
+        const defs: PushGroup[] = pushGroupsOf(groups).map((g) => {
+            if (g.id === group.id) {
+                const { parentId: _was, ...rest } = g;
+                return { ...rest, screenIds: plan.screenIds, metrics: metricsOf(styled.style), ...(plan.parentId ? { parentId: plan.parentId } : {}) };
+            }
+            return g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
+        });
+        const preview = await previewPush(board, screens, groups, { groups: defs });
+        const own = [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(group.meta.parentId ? [group.meta.parentId] : [])];
+        const stray = strayPushes(preview, groups, new Set([...plan.removed, ...plan.screenIds]), own);
+        if (stray.length) return fail(pushRefusal('update_flow_group', stray));
+    }
 
     const before = group.meta.screenIds;
     const parentBefore = group.meta.parentId;
@@ -1212,7 +1338,7 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
     const base = reply.result;
     const own = typeof base.touched === 'object' && base.touched !== null && !Array.isArray(base.touched) ? (base.touched as JsonObject) : {};
     const ownIds = (k: string): string[] => (Array.isArray(own[k]) ? (own[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []);
-    const merged = mergeTouched({ screens: [], arrows: ownIds('arrows'), groups: [], boardResized: false, rippled: ownIds('rippled') }, ...touched);
+    const merged = mergeTouched({ screens: [], arrows: ownIds('arrows'), groups: [], pushed: [], boardResized: false, rippled: ownIds('rippled') }, ...touched);
     return ok({ ...base, ...(fits.length ? { groups: fits } : {}), ...(conversions.length ? { conversions } : {}), ...(stale.length ? { stale } : {}), touched: touchedJson(merged) });
 };
 

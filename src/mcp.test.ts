@@ -418,7 +418,7 @@ describe('duplicate_screen', () => {
         const tools = await listTools();
         const t = tools.find((x) => x.name === 'duplicate_screen');
         expect(t?.inputSchema.required).toEqual(['id', 'col', 'row', 'name']);
-        expect(Object.keys(t?.inputSchema.properties ?? {})).toEqual(['id', 'col', 'row', 'name', 'route', 'group', 'banner', 'file']);
+        expect(Object.keys(t?.inputSchema.properties ?? {})).toEqual(['id', 'col', 'row', 'name', 'route', 'group', 'allowPush', 'banner', 'file']);
         const c = ctx({ duplicate_screen: { ok: true, result: { id: '9:9', bannerUpdated: true } } });
         expect(json(await call('duplicate_screen', { id: '1:1', col: 2, row: 0, name: 'X' }, c))).toEqual({ id: '9:9', bannerUpdated: true });
         expect(c.calls.map((x) => x.tool)).toEqual(['duplicate_screen']);

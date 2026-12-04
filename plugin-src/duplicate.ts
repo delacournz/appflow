@@ -8,8 +8,9 @@ import { badgeName } from './screen-status';
 import { ARROW_KEY, BOARD_KEY, FLOW_NAMESPACE, SCREEN_KEY, parseBoardMeta, parseScreenMeta, type ScreenMeta } from './flowmeta';
 import type { Rect } from './rect';
 import { emptyTouched, touchedJson, type Touched } from './touched';
-import { checkGroupArg, groupGrids, joinAndRefit, loadGroups } from './flow-groups';
-import { fail, ok, str, type Handler } from './types';
+import { loadScreens } from './board-ops';
+import { checkGroupArg, footprintOf, groupGrids, joinAndRefit, loadGroups, previewPush, pushGroupsOf, pushRefusal, strayPushes } from './flow-groups';
+import { bool, fail, ok, str, type Handler } from './types';
 
 const norm = (id: string) => id.replace('-', ':');
 
@@ -162,6 +163,20 @@ export const duplicateScreen: Handler = async (args) => {
     const origin = rectOf(src);
     const dx = target.x - origin.x;
     const dy = target.y - origin.y;
+    if (groupedBoard && !bool(args, 'allowPush', false)) {
+        const loaded = await loadBoard(meta.boardId);
+        const groups = await loadGroups(loaded);
+        const { screens } = await loadScreens(loaded);
+        const from = screens.find((s) => s.node.id === src.id);
+        if (groups.length && from) {
+            const print = await footprintOf(from);
+            const content = { ...print.content, x: print.content.x + dx, y: print.content.y + dy };
+            const defs = pushGroupsOf(groups).map((g) => (g.id === flowGroupId ? { ...g, screenIds: [...g.screenIds, 'copy'] } : g));
+            const preview = await previewPush(loaded, screens, groups, { groups: defs, extra: new Map([['copy', content]]) });
+            const stray = strayPushes(preview, groups, new Set(['copy']), flowGroupId ? [flowGroupId] : []);
+            if (stray.length) return fail(pushRefusal('duplicate_screen', stray));
+        }
+    }
     const [srcLabel, srcRoute, srcBadge] = await Promise.all([
         meta.labelId ? sceneById(meta.labelId) : null,
         meta.routeId ? sceneById(meta.routeId) : null,

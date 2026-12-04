@@ -3,7 +3,8 @@ import { BOARD_GRID, cellRectIn } from './layout-grid';
 import { boardFrameOf, buildTouched, newTally, tallyReroute, touchedJson, type Touched } from './touched';
 import { applyExtras, applyMoves, arrowScope, cellsOf, isGrouped, layoutOfScreen, loadScreens, newDirty, resizeBoard, type Dirty, type GridLookup, type Screen, type StaleFix } from './board-ops';
 import { loadBoard, readMeta, rectOf, rerouteBoards, sceneById, type Board } from './flow';
-import { checkGroupArg, groupGrids, loadGroups, refitGroups, setGroupLayout, setScreenGroup } from './flow-groups';
+import { addPreviewTo, checkGroupArg, groupGrids, loadGroups, previewPush, pushGroupsOf, pushRefusal, setGroupLayout, setScreenGroup, settleGrouped, strayPushes, refitGroups, type LoadedGroup, type PushedGroup, type PushPreview } from './flow-groups';
+import type { Rect } from './rect';
 import { BOARD_KEY, FLOW_NAMESPACE, parseBoardMeta, SCREEN_KEY, parseScreenMeta, type BoardMeta } from './flowmeta';
 import { boardBounds, cellRect, compactedExtras, compactPlan, planMove, shiftedExtras, shiftPlan, type GridMeta, type Move, type ExtrasPair } from './grid';
 import { boundsOfRects, compactGridPlan, planGridMove, shiftGridPlan, type GridScreen } from './grid-plan';
@@ -15,61 +16,131 @@ export const DARK_FILL: SolidPaint = { type: 'SOLID', color: { r: 0.067, g: 0.06
 /** The screens as cells of their layout grids (`board` for ungrouped screens). Only meaningful on a grouped board. */
 const gridScreens = (screens: Screen[]): GridScreen[] => screens.map((s) => ({ id: s.node.id, layoutId: layoutOfScreen(s.meta), col: s.meta.col, row: s.meta.row }));
 
-/**
- * What a grid plan would write, without writing: the screens whose frame really shifts (plus the seed's), the arrows with an end on them,
- * the groups that hold them, and whether the board background would grow (or, for `shrink`, change). The same sets `finish` reports as `touched`
- * after a real run, except that arrows a refit or a lane clash would also redraw are not known until the call runs.
- */
-async function planTouched(board: Board, screens: Screen[], moves: Move[], shrink: boolean, extras: ExtrasPair | undefined, grids: GridLookup | undefined, seed: Dirty): Promise<Touched> {
+/** A screen that changes group in the same call (move_screen with `group`): `groupId` null takes it out of every group. */
+type Join = { screenId: string; groupId: string | null };
+
+type FinishOpts = {
+    dryRun?: boolean;
+    join?: Join;
+    /** Refuse (real run) or flag (dry run) a plan that pushes groups the change does not own, unless `allowPush`. Names the tool in the error. */
+    guard?: { tool: string; allowPush: boolean };
+    /** A preview the handler already made (and checked) before it wrote anything. */
+    preview?: PushPreview | null;
+};
+
+/** The frames a grid plan moves screens to, and the cells and board meta that go with it. */
+function plannedFrames(board: Board, screens: Screen[], moves: Move[], extras: ExtrasPair | undefined, grids: GridLookup | undefined) {
     const meta = extras ? { ...board.meta, colExtra: extras.colExtra, rowExtra: extras.rowExtra } : board.meta;
     const size = { width: board.meta.screenW, height: board.meta.screenH };
-    const dirty = newDirty({ screens: seed.screens, groups: seed.groups, arrows: seed.arrows });
     const rects = new Map(screens.map((s) => [s.node.id, rectOf(s.node)]));
     const cells = new Map(screens.map((s) => [s.node.id, { col: s.meta.col, row: s.meta.row }]));
+    const shifted = new Map<string, Rect>();
     for (const m of moves) {
         const have = rects.get(m.id);
         if (!have) continue;
         const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, size) : cellRect(meta, m.to.col, m.to.row);
-        if (want.x !== have.x || want.y !== have.y) dirty.screens.add(m.id);
+        if (want.x !== have.x || want.y !== have.y) shifted.set(m.id, { ...want });
         rects.set(m.id, { ...want });
         cells.set(m.id, { col: m.to.col, row: m.to.row });
     }
+    return { meta, rects, cells, shifted };
+}
+
+/** Simulates a grid plan's refit and push on a grouped board (null on any other board). Reads only. */
+async function previewMoves(board: Board, screens: Screen[], groups: LoadedGroup[], moves: Move[], extras: ExtrasPair | undefined, grids: GridLookup | undefined, join: Join | undefined): Promise<PushPreview | null> {
+    if (!isGrouped(board) || !groups.length) return null;
+    const { shifted } = plannedFrames(board, screens, moves, extras, grids);
+    let defs = pushGroupsOf(groups);
+    if (join) defs = defs.map((g) => ({ ...g, screenIds: [...g.screenIds.filter((id) => id !== join.screenId), ...(g.id === join.groupId ? [join.screenId] : [])] }));
+    return previewPush(board, screens, groups, { frames: shifted, groups: defs });
+}
+
+/**
+ * What a grid plan would write, without writing: the screens whose frame really shifts (plus the seed's), the arrows with an end on them,
+ * the groups that hold them, and whether the board background would grow (or, for `shrink`, change). On a grouped board the refit and
+ * push are simulated too (`previewPush`): pushed groups (`groups` and `pushed`), the screens they carry, and the boxes that grow.
+ * The same sets `finish` reports as `touched` after a real run, except that arrows a refit or a lane clash would also redraw are not
+ * known until the call runs.
+ */
+async function planTouched(board: Board, screens: Screen[], groups: LoadedGroup[], moves: Move[], shrink: boolean, extras: ExtrasPair | undefined, grids: GridLookup | undefined, seed: Dirty, preview: PushPreview | null): Promise<Touched> {
+    const dirty = newDirty({ screens: seed.screens, groups: seed.groups, arrows: seed.arrows });
+    const { meta, rects, cells, shifted } = plannedFrames(board, screens, moves, extras, grids);
+    for (const id of shifted.keys()) dirty.screens.add(id);
     const frame = rectOf(board.node);
+    let pushed: string[] = [];
+    let grown = false;
+    if (preview) {
+        for (const [id, d] of preview.plan.screens) {
+            const r = rects.get(id);
+            if (r) rects.set(id, { ...r, x: r.x + d.dx, y: r.y + d.dy });
+        }
+        grown = preview.boardResized;
+    }
     const need = isGrouped(board) ? boundsOfRects(meta, [...rects.values()]) : boardBounds(meta, [...cells.values()]);
     const width = shrink ? need.x + need.width - frame.x : Math.max(frame.width, need.x + need.width - frame.x);
     const height = shrink ? need.y + need.height - frame.y : Math.max(frame.height, need.y + need.height - frame.y);
-    for (const g of await loadGroups(board)) if (g.meta.screenIds.some((id) => dirty.screens.has(id))) dirty.groups.add(g.id);
+    for (const g of groups) if (g.meta.screenIds.some((id) => dirty.screens.has(id))) dirty.groups.add(g.id);
+    if (preview) pushed = addPreviewTo(dirty, preview, new Set(seed.groups), groups);
     return {
         screens: [...dirty.screens].sort(),
         arrows: [...(arrowScope(board, dirty) ?? [])].sort(),
         groups: [...dirty.groups].sort(),
-        boardResized: Math.abs(width - frame.width) > 0.5 || Math.abs(height - frame.height) > 0.5,
+        pushed,
+        boardResized: grown || Math.abs(width - frame.width) > 0.5 || Math.abs(height - frame.height) > 0.5,
         rippled: [],
     };
 }
 
+const pushJson = (list: readonly PushedGroup[]): JsonObject[] => list.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy }));
+
 /**
  * The tail of every grid tool. Only what the plan changed is touched: the screens `applyMoves` really shifts (plus whatever `seed` names,
  * such as the groups a moved screen left and joined) are `dirty`; the refit and the badge snap are scoped to them, every arrow is planned
- * but only those whose route changed are written, and the background only grows unless `shrink` (compact_board). The reply lists
- * what was written as `touched`. With `dryRun` nothing is written and `touched` is the plan's.
+ * but only those whose route changed are written, and the background only grows unless `shrink` (compact_board). On a grouped board a
+ * last settle pass refits once more after the arrows are drawn, so a box wraps the labels that landed inside it. The reply lists
+ * what was written as `touched`. With `dryRun` nothing is written and `touched` is the plan's, pushes included. With `guard`, a plan
+ * that pushes a group the change does not own is refused before anything is written (a dry run reports `pushes` and
+ * `needsAllowPush` instead).
  */
-async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves: Move[], shrink: boolean, extras?: ExtrasPair, grids?: GridLookup, seed?: Dirty, dryRun = false): Promise<MainReply> {
+async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves: Move[], shrink: boolean, extras?: ExtrasPair, grids?: GridLookup, seed?: Dirty, opts: FinishOpts = {}): Promise<MainReply> {
+    const dryRun = opts.dryRun ?? false;
     const dirty = seed ?? newDirty();
     const staleOut = stale.map((s) => ({ ...s, fixedTo: { ...s.fixedTo } }));
+    const groups = isGrouped(board) ? await loadGroups(board) : [];
+    const preview = opts.preview !== undefined ? opts.preview : await previewMoves(board, screens, groups, moves, extras, grids, opts.join);
+    let stray: PushedGroup[] = [];
+    if (preview && opts.guard && !opts.guard.allowPush) {
+        const targets = new Set([...dirty.screens, ...plannedFrames(board, screens, moves, extras, grids).shifted.keys()]);
+        stray = strayPushes(preview, groups, targets, [...dirty.groups]);
+        if (stray.length && !dryRun) return fail(pushRefusal(opts.guard.tool, stray));
+    }
     if (dryRun) {
-        const planned = await planTouched(board, screens, moves, shrink, extras, grids, dirty);
-        return ok({ dryRun: true, boardId: board.node.id, moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })), stale: staleOut, touched: touchedJson(planned) });
+        const planned = await planTouched(board, screens, groups, moves, shrink, extras, grids, dirty, preview);
+        return ok({
+            dryRun: true,
+            boardId: board.node.id,
+            moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })),
+            stale: staleOut,
+            ...(stray.length ? { needsAllowPush: true, pushes: pushJson(stray) } : {}),
+            touched: touchedJson(planned),
+        });
     }
     const before = boardFrameOf(board);
     const tally = newTally();
     if (extras) applyExtras(board, extras);
     const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
-    const fit = await refitGroups(board, screens, { dirty });
-    const size = await resizeBoard(board, screens, shrink, fit.extent);
-    const reroute = tallyReroute(tally, await rerouteBoards([board]));
-    const touched = buildTouched({ board, before, dirty, fit, tally });
-    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...(fit.active ? { groups: fit.summary } : {}), touched: touchedJson(touched) });
+    const first = await refitGroups(board, screens, { dirty });
+    let size = await resizeBoard(board, screens, shrink, first.extent);
+    let reroute = tallyReroute(tally, await rerouteBoards([board]));
+    let fit = first;
+    if (isGrouped(board) && first.active) {
+        const settled = await settleGrouped(board, screens, first, reroute, dirty, tally);
+        fit = settled.fit;
+        reroute = settled.reroute;
+        size = await resizeBoard(board, screens, false, fit.extent);
+    }
+    const touched = buildTouched({ board, before, dirty, fit: { painted: [...first.painted, ...fit.painted], pushed: [...first.pushed, ...fit.pushed] }, tally });
+    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...(first.active ? { groups: fit.summary } : {}), touched: touchedJson(touched) });
 }
 
 const wholeNumber = (v: number | undefined, fallback: number, min: number): number | null => {
@@ -109,7 +180,7 @@ export const moveScreen: Handler = async (args) => {
             if (!set.ok) return fail(set.error);
             if (dryRun) noteGroupChange(dirty, screens, node.id, target.groupId);
         }
-        return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty, dryRun);
+        return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty, { dryRun });
     }
 
     const groups = await loadGroups(board);
@@ -119,17 +190,25 @@ export const moveScreen: Handler = async (args) => {
     if (plan.moves.some((m) => m.id !== node.id && m.from.layoutId !== m.to.layoutId)) return fail('A swap across two groups would change both screens\' groups. Move them one at a time.');
     const grids = groupGrids(board, groups);
     const into = toLayout ? groups.find((g) => g.id === toLayout) : undefined;
-    if (into && !into.meta.layout && !dryRun) {
+    if (dryRun && target) noteGroupChange(dirty, screens, node.id, target.groupId);
+    const join: Join | undefined = target ? { screenId: node.id, groupId: target.groupId } : undefined;
+    const allowPush = bool(args, 'allowPush', false);
+    if (dryRun) return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, { dryRun, ...(join ? { join } : {}), guard: { tool: 'move_screen', allowPush } });
+    const early = await previewMoves(board, screens, groups, plan.moves, undefined, grids, join);
+    if (early && !allowPush) {
+        const stray = strayPushes(early, groups, new Set([node.id, ...[...plan.moves.map((m) => m.id)]]), target?.groupId ? [target.groupId] : []);
+        if (stray.length) return fail(pushRefusal('move_screen', stray));
+    }
+    if (into && !into.meta.layout) {
         const at = rectOf(node as FrameNode);
         const pitch = grids(BOARD_GRID);
         setGroupLayout(into, { originX: at.x - col * pitch.colWidth, originY: at.y - row * pitch.rowHeight });
     }
     if (target) {
-        const set = dryRun ? { ok: true as const } : await setScreenGroup(board, screens, node.id, target.groupId, dirty);
+        const set = await setScreenGroup(board, screens, node.id, target.groupId, dirty);
         if (!set.ok) return fail(set.error);
-        if (dryRun) noteGroupChange(dirty, screens, node.id, target.groupId);
     }
-    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, dryRun);
+    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, { preview: early });
 };
 
 async function insertAlong(args: JsonObject, axis: 'col' | 'row'): Promise<MainReply> {
@@ -146,13 +225,13 @@ async function insertAlong(args: JsonObject, axis: 'col' | 'row'): Promise<MainR
     const groupArg = str(args, 'groupId');
     if (!isGrouped(board)) {
         if (groupArg !== undefined) return fail(`${tool}: groupId only applies to a board with spacing "grouped".`);
-        return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count), undefined, undefined, dryRun);
+        return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count), undefined, undefined, { dryRun });
     }
     const target = groupArg !== undefined ? await checkGroupArg(board.node.id, groupArg) : null;
     if (target && !target.ok) return fail(target.error);
     const layoutId = target?.ok ? target.groupId ?? BOARD_GRID : BOARD_GRID;
     const grids = groupGrids(board, await loadGroups(board));
-    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids, undefined, dryRun);
+    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids, undefined, { dryRun, guard: { tool, allowPush: bool(args, 'allowPush', false) } });
 }
 
 export const insertColumns: Handler = (args) => insertAlong(args, 'col');
@@ -164,8 +243,8 @@ export const compactBoard: Handler = async (args) => {
     const board = await loadBoard(boardId);
     const dryRun = bool(args, 'dryRun', false);
     const { screens, stale } = await loadScreens(board, dryRun ? {} : { full: true });
-    if (isGrouped(board)) return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)), undefined, dryRun);
-    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)), undefined, undefined, dryRun);
+    if (isGrouped(board)) return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)), undefined, { dryRun });
+    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)), undefined, undefined, { dryRun });
 };
 
 async function fontFor(text: TextNode): Promise<FontName> {

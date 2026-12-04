@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from 'bun:test';
 
 import { loadScreens, resizeBoard } from './board-ops';
 import { loadBoard, rerouteBoards } from './flow';
-import { loadGroups, refitGroups } from './flow-groups';
+import { createFlowGroup, loadGroups, refitGroups } from './flow-groups';
 import { FLOW_NAMESPACE, GROUP_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta } from './flowmeta';
-import { moveScreen } from './gridtools';
+import { insertColumns, moveScreen } from './gridtools';
 import { buildFixture, COL, ROW, SCREEN_W, type Fixture, type ScreenKey } from './test-utils/board-fixture';
 import type { Rect } from './rect';
 
@@ -75,7 +75,7 @@ describe('grouped push', () => {
         const box = (id: string) => first.boxes.find((b) => b.id === id)!;
         expect(hit(box(p).box, box(s).box)).toBe(false);
 
-        const reply = await moveScreen({ id: f.screens.E.frameId, col: 1, row: 0, group: f.groups[1]!.rectId });
+        const reply = await moveScreen({ id: f.screens.E.frameId, col: 1, row: 0, group: f.groups[1]!.rectId, allowPush: true });
         expect(reply.ok).toBe(true);
         const board = await loadBoard(f.boardId);
         const { screens } = await loadScreens(board);
@@ -84,10 +84,87 @@ describe('grouped push', () => {
         const full = rects.map((r) => ({ id: r.id, parentId: r.parentId, rect: { x: r.area.x, y: r.area.y, width: r.area.r - r.area.x, height: r.area.b - r.area.y } }));
         const clashes = full.flatMap((a, i) => full.slice(i + 1).filter((b) => a.parentId === b.parentId && hit(a.rect, b.rect)).map((b) => `${a.id}~${b.id}`));
         expect(clashes).toEqual([]);
-        expect(fit.issues.filter((x) => x.kind === 'group-overlaps-group' || x.kind === 'title-overlaps')).toEqual([]);
+        expect(fit.issues.filter((x) => x.kind === 'group-overlaps-group' || x.kind === 'title-overlaps' || x.kind === 'group-crosses-label')).toEqual([]);
         expect((await loadGroups(board)).length).toBe(3);
         const side = full.find((r) => r.id === s)!.rect;
         const parent = full.find((r) => r.id === p)!.rect;
         expect(side.x - (parent.x + parent.width)).toBeLessThan(100);
+    });
+
+    test('dryRun simulates the push: it writes nothing and its touched covers the real run', async () => {
+        const { f, s } = await nested();
+        const args = { id: f.screens.E.frameId, col: 1, row: 0, group: f.groups[1]!.rectId };
+        f.world.reset();
+        const dry = await moveScreen({ ...args, dryRun: true });
+        expect(dry.ok).toBe(true);
+        expect(f.world.writes()).toEqual([]);
+        const plan = touchedOf(dry);
+        expect(plan.pushed).toContain(s);
+        expect(plan.groups).toContain(s);
+        expect(plan.screens).toContain(f.screens.B.frameId);
+        const real = touchedOf(await moveScreen({ ...args, allowPush: true }));
+        for (const id of real.screens) expect(plan.screens).toContain(id);
+        for (const id of real.groups) expect(plan.groups).toContain(id);
+        for (const id of real.pushed) expect(plan.pushed).toContain(id);
+        expect(plan.boardResized || !real.boardResized).toBe(true);
+    });
+
+    test('a move that would push another group is refused unless allowPush, and writes nothing', async () => {
+        const { f } = await nested();
+        f.world.reset();
+        const reply = await moveScreen({ id: f.screens.E.frameId, col: 1, row: 0, group: f.groups[1]!.rectId });
+        expect(reply.ok).toBe(false);
+        expect(JSON.stringify(reply)).toContain('allowPush');
+        expect(JSON.stringify(reply)).toContain('Side');
+        expect(f.world.writes()).toEqual([]);
+    });
+
+    test('a move that only grows its own group and parent needs no allowPush', async () => {
+        const { f } = await nested();
+        const reply = await moveScreen({ id: f.screens.E.frameId, col: 0, row: 1, group: f.groups[1]!.rectId });
+        expect(reply.ok).toBe(true);
+    });
+});
+
+function touchedOf(reply: Awaited<ReturnType<typeof moveScreen>>): { screens: string[]; groups: string[]; pushed: string[]; boardResized: boolean } {
+    if (!reply.ok || typeof reply.result !== 'object' || reply.result === null || Array.isArray(reply.result)) throw new Error('not ok');
+    const t = reply.result.touched as { screens: string[]; groups: string[]; pushed: string[]; boardResized: boolean };
+    return t;
+}
+
+describe('allowPush on a grouped board', () => {
+    test('create_flow_group: dryRun flags the pushed group, a real call is refused without allowPush, and allowPush lets it through', async () => {
+        const f = await buildFixture('grouped');
+        open = f;
+        const args = { name: 'Receipt', screenIds: [f.screens.F.frameId] };
+        const net = f.world.node(f.arrowFx('A', 'B').vectorId);
+        const fr = f.screen('F');
+        net.x = fr.x - 60;
+        net.y = fr.y - 300;
+        net.vectorNetwork = {
+            vertices: [
+                { x: 0, y: 0, strokeCap: 'NONE', strokeJoin: 'MITER', cornerRadius: 20 },
+                { x: 0, y: 600, strokeCap: 'ARROW_LINES', strokeJoin: 'MITER', cornerRadius: 20 },
+            ],
+            segments: [{ start: 0, end: 1 }],
+            regions: [],
+        };
+        f.world.reset();
+        const dry = await createFlowGroup({ ...args, dryRun: true });
+        expect(f.world.writes()).toEqual([]);
+        if (!dry.ok || typeof dry.result !== 'object' || dry.result === null || Array.isArray(dry.result)) throw new Error('dry run failed');
+        expect(dry.result.needsAllowPush).toBe(true);
+        expect((dry.result.touched as { pushed: string[] }).pushed.length).toBeGreaterThan(0);
+        const refused = await createFlowGroup(args);
+        expect(refused.ok).toBe(false);
+        expect(f.world.writes()).toEqual([]);
+        expect((await createFlowGroup({ ...args, allowPush: true })).ok).toBe(true);
+    });
+
+    test('insert_columns on a group grid that only grows its own box needs no allowPush', async () => {
+        const f = await buildFixture('grouped');
+        open = f;
+        const reply = await insertColumns({ boardId: f.boardId, after: 5, count: 1, groupId: f.groups[0]!.rectId, dryRun: true });
+        expect(reply.ok).toBe(true);
     });
 });

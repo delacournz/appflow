@@ -334,7 +334,7 @@ describe('P5 touched report and scope flags', () => {
             regions: [],
         };
         f.world.reset();
-        const reply = touchedOf(resultOf(await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId] })));
+        const reply = touchedOf(resultOf(await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId], allowPush: true })));
         expect(reply.arrows).toContain(idle.groupId);
         const points = drawnPoints(f.world.node(idle.vectorId));
         expect(points.every((p) => Math.abs(p.x - (fr.x - 60)) > 1 || p.y < fr.y - 400 || p.y > fr.y + 800)).toBe(true);

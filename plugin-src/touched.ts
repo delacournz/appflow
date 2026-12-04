@@ -8,11 +8,13 @@ export type Touched = {
     screens: string[];
     arrows: string[];
     groups: string[];
+    /** Groups none of the call's own screens belong to that were moved aside by a grown neighbour box. Also listed in `groups`. */
+    pushed: string[];
     boardResized: boolean;
     rippled: string[];
 };
 
-export const emptyTouched = (): Touched => ({ screens: [], arrows: [], groups: [], boardResized: false, rippled: [] });
+export const emptyTouched = (): Touched => ({ screens: [], arrows: [], groups: [], pushed: [], boardResized: false, rippled: [] });
 
 /** Arrows redrawn (`changed`) and re-planned (`rippled`) across every reroute pass of one call. */
 export type Tally = { changed: Set<string>; rippled: Set<string> };
@@ -48,6 +50,7 @@ export function buildTouched(parts: { board: Board; before: Rect; dirty?: Dirty 
         screens: sorted(dirty?.screens ?? []),
         arrows: sorted([...(tally?.changed ?? []), ...(parts.extraArrows ?? [])]),
         groups: sorted([...(dirty?.groups ?? []), ...(fit?.painted ?? []), ...(fit?.pushed ?? [])]),
+        pushed: sorted(fit?.pushed ?? []),
         boardResized: moved(before, rectOf(board.node)),
         rippled: sorted(tally?.rippled ?? []),
     };
@@ -56,7 +59,7 @@ export function buildTouched(parts: { board: Board; before: Rect; dirty?: Dirty 
 /** Merges several summaries (several boards, or a tool's own plus a nested refit's). */
 export function mergeTouched(...all: Touched[]): Touched {
     const union = (pick: (t: Touched) => string[]): string[] => [...new Set(all.flatMap(pick))].sort();
-    return { screens: union((t) => t.screens), arrows: union((t) => t.arrows), groups: union((t) => t.groups), boardResized: all.some((t) => t.boardResized), rippled: union((t) => t.rippled) };
+    return { screens: union((t) => t.screens), arrows: union((t) => t.arrows), groups: union((t) => t.groups), pushed: union((t) => t.pushed), boardResized: all.some((t) => t.boardResized), rippled: union((t) => t.rippled) };
 }
 
-export const touchedJson = (t: Touched): JsonObject => ({ screens: t.screens, arrows: t.arrows, groups: t.groups, boardResized: t.boardResized, rippled: t.rippled });
+export const touchedJson = (t: Touched): JsonObject => ({ screens: t.screens, arrows: t.arrows, groups: t.groups, pushed: t.pushed, boardResized: t.boardResized, rippled: t.rippled });

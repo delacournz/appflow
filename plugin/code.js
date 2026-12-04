@@ -2865,6 +2865,77 @@ ${logs.join(`
     });
   }
 
+  // plugin-src/group-push.ts
+  var MAX_PASSES2 = 8;
+  var moveRect = (r, d) => ({ ...r, x: r.x + d.dx, y: r.y + d.dy });
+  function planGroupPush(groups, contents, arrows, opts = {}) {
+    const clear = opts.clear ?? GROUP_CLEAR;
+    const maxPasses = opts.maxPasses ?? MAX_PASSES2;
+    const total = new Map;
+    const origins = new Map(groups.map((g) => [g.id, g.layout ? { ...g.layout } : null]));
+    const shiftOf = (id) => total.get(id) ?? { dx: 0, dy: 0 };
+    const recs = groups.map((g) => ({ id: g.id, name: g.id, screenIds: [...g.screenIds], ...g.parentId ? { parentId: g.parentId } : {} }));
+    const fit = () => {
+      const arrowRects = arrows.map((a) => {
+        const [f, t] = [shiftOf(a.from), shiftOf(a.to)];
+        const same = f.dx === t.dx && f.dy === t.dy;
+        return { from: a.from, to: a.to, rects: same ? a.rects.map((r) => moveRect(r, f)) : [...a.rects] };
+      });
+      const inside = internalArrowRects(recs, arrowRects);
+      const membersOf = (g) => [...g.screenIds.flatMap((id) => contents.has(id) ? [moveRect(contents.get(id), shiftOf(id))] : []), ...inside.get(g.id) ?? []];
+      const out = new Map;
+      const kids = groups.filter((g) => g.parentId);
+      for (const g of kids) {
+        const m = membersOf(g);
+        if (m.length)
+          out.set(g.id, fitBox(m, [], g.metrics));
+      }
+      for (const g of groups.filter((x) => !x.parentId)) {
+        const m = membersOf(g);
+        const inner = kids.flatMap((k) => k.parentId === g.id && out.has(k.id) ? [out.get(k.id)] : []);
+        if (m.length || inner.length)
+          out.set(g.id, fitBox(m, inner, g.metrics));
+      }
+      return out;
+    };
+    let boxes = fit();
+    let passes = 0;
+    let settled = false;
+    const moved = new Set;
+    for (;passes < maxPasses; ) {
+      const places = groups.flatMap((g) => {
+        const f = boxes.get(g.id);
+        const rect = f ? unionRect([f.box, f.title]) : null;
+        return rect ? [{ id: g.id, rect, ...g.parentId ? { parentId: g.parentId } : {} }] : [];
+      });
+      const moves = resolveOverlaps(places, clear);
+      if (!moves.length) {
+        settled = true;
+        break;
+      }
+      passes++;
+      const shifts = planBlockShifts(moves, groups.map((g) => ({ id: g.id, ...g.parentId ? { parentId: g.parentId } : {}, screenIds: g.screenIds, ...g.layout ? { layout: g.layout } : {} })));
+      for (const [id, d] of shifts.screens) {
+        const was = shiftOf(id);
+        total.set(id, { dx: was.dx + d.dx, dy: was.dy + d.dy });
+      }
+      for (const [id, l] of shifts.layouts) {
+        origins.set(id, l);
+        moved.add(id);
+      }
+      boxes = fit();
+    }
+    if (!settled)
+      settled = !resolveOverlaps(groups.flatMap((g) => {
+        const f = boxes.get(g.id);
+        const rect = f ? unionRect([f.box, f.title]) : null;
+        return rect ? [{ id: g.id, rect, ...g.parentId ? { parentId: g.parentId } : {} }] : [];
+      }), clear).length;
+    const screens = new Map([...total].filter(([, d]) => d.dx !== 0 || d.dy !== 0));
+    const layouts = new Map([...moved].flatMap((id) => origins.get(id) ? [[id, origins.get(id)]] : []));
+    return { screens, layouts, groupIds: new Set(layouts.keys()), boxes, passes, settled };
+  }
+
   // plugin-src/gap-fix.ts
   var GROUP_GAP = 160;
   var CONTENT_GAP = 2 * GROUP_CLEAR;
@@ -3511,7 +3582,6 @@ ${logs.join(`
     }
     return { prints, fitted };
   }
-  var MAX_PLACE_PASSES = 8;
   var groupGrids = (board, groups) => gridLookup(board, groups.map((g) => ({ id: g.id, ...g.meta.layout ? { layout: g.meta.layout } : {} })));
   async function regridBoard(board, groups, screens) {
     const plan = planRegrid(board.meta, screens.map((s) => {
@@ -3545,35 +3615,98 @@ ${logs.join(`
   async function placeGroups(board, groups, screens) {
     const screenIds = new Set;
     const groupIds = new Set;
-    for (let pass = 0;pass < MAX_PLACE_PASSES; pass++) {
-      const { fitted } = await measureBoxes(board, groups, screens);
-      const boxes = groups.flatMap((g) => {
-        const fit = fitted.get(g.id);
-        const rect = fit ? unionRect([fit.box, fit.title]) : null;
-        return rect ? [{ id: g.id, rect, ...g.meta.parentId ? { parentId: g.meta.parentId } : {} }] : [];
-      });
-      const moves = resolveOverlaps(boxes, GROUP_CLEAR);
-      if (!moves.length)
-        break;
-      const plan = planBlockShifts(moves, groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, ...g.meta.layout ? { layout: g.meta.layout } : {} })));
-      for (const [id, d] of plan.screens) {
-        const s = screens.find((x) => x.node.id === id);
-        if (!s)
-          continue;
-        await shiftScreen(s, d.dx, d.dy);
-        if (d.dx !== 0 || d.dy !== 0)
-          screenIds.add(id);
-      }
-      for (const [id, layout] of plan.layouts) {
-        const g = groups.find((x) => x.id === id);
-        if (!g)
-          continue;
-        g.meta = { ...g.meta, layout };
-        writeGroup(g);
-        groupIds.add(id);
-      }
+    const contents = new Map;
+    for (const s of screens)
+      contents.set(s.node.id, (await footprintOf(s)).content);
+    const arrows = await internalArrowsOf(board);
+    const plan = planGroupPush(groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, ...g.meta.layout ? { layout: g.meta.layout } : {}, metrics: metricsOf(g.meta.style) })), contents, arrows);
+    for (const [id, d] of plan.screens) {
+      const s = screens.find((x) => x.node.id === id);
+      if (!s)
+        continue;
+      await shiftScreen(s, d.dx, d.dy);
+      screenIds.add(id);
+    }
+    for (const [id, layout] of plan.layouts) {
+      const g = groups.find((x) => x.id === id);
+      if (!g)
+        continue;
+      g.meta = { ...g.meta, layout };
+      writeGroup(g);
+      groupIds.add(id);
     }
     return { screenIds, groupIds };
+  }
+  var pushGroupsOf = (groups) => groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, ...g.meta.layout ? { layout: g.meta.layout } : {}, metrics: metricsOf(g.meta.style) }));
+  async function previewPush(board, screens, groups, change = {}) {
+    const contents = new Map(change.extra ?? []);
+    const frames = new Map;
+    for (const s of screens) {
+      const print = await footprintOf(s);
+      const to = change.frames?.get(s.node.id);
+      const [dx, dy] = to ? [to.x - print.frame.x, to.y - print.frame.y] : [0, 0];
+      contents.set(s.node.id, { ...print.content, x: print.content.x + dx, y: print.content.y + dy });
+      frames.set(s.node.id, to ? { ...to } : print.frame);
+    }
+    const arrows = (await internalArrowsOf(board)).map((a) => change.frames?.has(a.from) || change.frames?.has(a.to) ? { ...a, rects: [] } : a);
+    const defs = change.groups ?? pushGroupsOf(groups);
+    const plan = planGroupPush(defs, contents, arrows);
+    const shiftOfGroup = (g) => {
+      for (const id of g.screenIds) {
+        const d = plan.screens.get(id);
+        if (d)
+          return d;
+      }
+      const to = plan.layouts.get(g.id);
+      return to && g.layout ? { dx: to.originX - g.layout.originX, dy: to.originY - g.layout.originY } : null;
+    };
+    const moving = defs.flatMap((g) => {
+      const d = shiftOfGroup(g);
+      return d ? [{ id: g.id, name: groups.find((x) => x.id === g.id)?.meta.name ?? g.id, screens: g.screenIds.length, dx: d.dx, dy: d.dy }] : [];
+    });
+    const differs = (a, b) => Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
+    const repainted = [...plan.boxes].flatMap(([id, fit]) => {
+      const g = groups.find((x) => x.id === id);
+      return !g || !g.title || differs(rectOf(g.rect), fit.box) || differs(rectOf(g.title), fit.title) ? [id] : [];
+    });
+    for (const [id, d] of plan.screens) {
+      const f = frames.get(id);
+      if (f)
+        frames.set(id, { ...f, x: f.x + d.dx, y: f.y + d.dy });
+    }
+    const frame = rectOf(board.node);
+    const need = boundsOfRects(board.meta, [...frames.values()]);
+    const extent = unionRect([...plan.boxes.values()].flatMap((b) => [b.box, b.title]));
+    const grown = growBounds(frame, extent ? [extent] : [], board.meta.margin);
+    const boardResized = need.x + need.width - frame.x > frame.width + 0.5 || need.y + need.height - frame.y > frame.height + 0.5 || differs(grown, frame);
+    return { plan, shifted: [...plan.screens.keys()].sort(), moving, repainted, boardResized };
+  }
+  function strayPushes(preview, groups, targets, own = []) {
+    const mine = new Set(own);
+    for (const g of groups)
+      if (g.meta.screenIds.some((id) => targets.has(id)))
+        mine.add(g.id);
+    for (const g of groups)
+      if (mine.has(g.id) && g.meta.parentId)
+        mine.add(g.meta.parentId);
+    for (const g of groups)
+      if (g.meta.parentId && mine.has(g.meta.parentId))
+        mine.add(g.id);
+    return preview.moving.filter((m) => !mine.has(m.id));
+  }
+  function pushRefusal(tool, stray) {
+    const list = stray.map((g) => `"${g.name}" (${g.id}, ${g.screens} screen${g.screens === 1 ? "" : "s"}, ${g.dx} px right, ${g.dy} px down)`).join("; ");
+    return `${tool} would push ${stray.length} other group${stray.length === 1 ? "" : "s"}: ${list}. Nothing was changed. Pass allowPush: true to allow it (only with the user's OK), or choose a different cell.`;
+  }
+  function addPreviewTo(dirty, preview, seedGroups, groups) {
+    const pushed = strayPushes(preview, groups, dirty.screens, [...seedGroups]).map((m) => m.id);
+    for (const id of preview.shifted)
+      dirty.screens.add(id);
+    for (const m of preview.moving)
+      dirty.groups.add(m.id);
+    for (const id of preview.repainted)
+      dirty.groups.add(id);
+    return pushed.sort();
   }
   async function internalArrowsOf(board) {
     const out = [];
@@ -3631,7 +3764,7 @@ ${logs.join(`
     const rerouted = tallyReroute(tally, await rerouteBoards([board]));
     const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty, tally);
     const size = await resizeBoard(board, screens, false, fit.extent);
-    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit, tally }) };
+    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit: { painted: [...first.painted, ...fit.painted], pushed: [...first.pushed, ...fit.pushed] }, tally }) };
   }
   var rerouteBrief = (r) => ({ rerouted: r.rerouted ?? 0, errors: r.errors ?? [], warnings: r.warnings ?? [] });
   var strList = (args, key) => {
@@ -3714,16 +3847,31 @@ ${logs.join(`
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok)
       return fail(scoped.error);
+    const allowPush = bool(args, "allowPush", false);
+    const newDefs = [
+      ...pushGroupsOf(groups).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
+      { id: "new", ...plan.parentId ? { parentId: plan.parentId } : {}, screenIds: plan.screenIds, metrics: metricsOf(styled.style) }
+    ];
+    const preview = isGrouped(board) && groups.length ? await previewPush(board, screens, groups, { groups: newDefs }) : null;
+    if (!dryRun && preview && !allowPush) {
+      const stray = strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...plan.parentId ? [plan.parentId] : []]);
+      if (stray.length)
+        return fail(pushRefusal("create_flow_group", stray));
+    }
     if (dryRun) {
       const planned = (shifted, resized) => {
         const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ["new", ...plan.parentId ? [plan.parentId] : []] });
-        return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), boardResized: resized, rippled: [] });
+        return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), pushed: [], boardResized: resized, rippled: [] });
       };
       const next = [
         ...groups.map(recOf).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
         { id: "new", name: plan.name, ...plan.parentId ? { parentId: plan.parentId } : {}, screenIds: plan.screenIds, style: styled.style }
       ];
       if (isGrouped(board)) {
+        const dirty = newDirty({ screens: plan.screenIds, groups: ["new", ...plan.parentId ? [plan.parentId] : []] });
+        const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...plan.parentId ? [plan.parentId] : []]) : [];
+        const pushed = preview ? addPreviewTo(dirty, preview, new Set(["new", ...plan.parentId ? [plan.parentId] : []]), groups) : [];
+        const touched = { screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), pushed, boardResized: preview?.boardResized ?? false, rippled: [] };
         return ok({
           dryRun: true,
           boardId: board.node.id,
@@ -3732,8 +3880,9 @@ ${logs.join(`
           screens: describeScreens(screens, plan.screenIds),
           movedFromParent: plan.takeFromParent,
           spacing: "grouped",
-          screensShifted: 0,
-          touched: planned([], false)
+          screensShifted: preview?.shifted.length ?? 0,
+          ...stray.length && !allowPush ? { needsAllowPush: true, pushes: stray.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy })) } : {},
+          touched: touchedJson(touched)
         });
       }
       const base = { ...basePitchOf(board.meta), screenW: board.meta.screenW, screenH: board.meta.screenH };
@@ -3840,6 +3989,20 @@ ${logs.join(`
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok)
       return fail(scoped.error);
+    if (isGrouped(board) && !bool(args, "allowPush", false)) {
+      const defs = pushGroupsOf(groups).map((g) => {
+        if (g.id === group.id) {
+          const { parentId: _was, ...rest } = g;
+          return { ...rest, screenIds: plan.screenIds, metrics: metricsOf(styled.style), ...plan.parentId ? { parentId: plan.parentId } : {} };
+        }
+        return g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
+      });
+      const preview = await previewPush(board, screens, groups, { groups: defs });
+      const own = [group.id, ...plan.parentId ? [plan.parentId] : [], ...group.meta.parentId ? [group.meta.parentId] : []];
+      const stray = strayPushes(preview, groups, new Set([...plan.removed, ...plan.screenIds]), own);
+      if (stray.length)
+        return fail(pushRefusal("update_flow_group", stray));
+    }
     const before = group.meta.screenIds;
     const parentBefore = group.meta.parentId;
     const { parentId: _old, scope: oldScope, ...rest } = group.meta;
@@ -4069,7 +4232,7 @@ ${logs.join(`
     const base = reply.result;
     const own = typeof base.touched === "object" && base.touched !== null && !Array.isArray(base.touched) ? base.touched : {};
     const ownIds = (k) => Array.isArray(own[k]) ? own[k].filter((x) => typeof x === "string") : [];
-    const merged = mergeTouched({ screens: [], arrows: ownIds("arrows"), groups: [], boardResized: false, rippled: ownIds("rippled") }, ...touched);
+    const merged = mergeTouched({ screens: [], arrows: ownIds("arrows"), groups: [], pushed: [], boardResized: false, rippled: ownIds("rippled") }, ...touched);
     return ok({ ...base, ...fits.length ? { groups: fits } : {}, ...conversions.length ? { conversions } : {}, ...stale.length ? { stale } : {}, touched: touchedJson(merged) });
   };
   var connectWithGroups = async (args) => {
@@ -7067,7 +7230,7 @@ ${logs.join(`
   }
 
   // plugin-src/touched.ts
-  var emptyTouched = () => ({ screens: [], arrows: [], groups: [], boardResized: false, rippled: [] });
+  var emptyTouched = () => ({ screens: [], arrows: [], groups: [], pushed: [], boardResized: false, rippled: [] });
   var newTally = () => ({ changed: new Set, rippled: new Set });
   var idsOf = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
   function tallyReroute(tally, result) {
@@ -7088,15 +7251,16 @@ ${logs.join(`
       screens: sorted(dirty?.screens ?? []),
       arrows: sorted([...tally?.changed ?? [], ...parts.extraArrows ?? []]),
       groups: sorted([...dirty?.groups ?? [], ...fit?.painted ?? [], ...fit?.pushed ?? []]),
+      pushed: sorted(fit?.pushed ?? []),
       boardResized: moved(before, rectOf(board.node)),
       rippled: sorted(tally?.rippled ?? [])
     };
   }
   function mergeTouched(...all) {
     const union = (pick) => [...new Set(all.flatMap(pick))].sort();
-    return { screens: union((t) => t.screens), arrows: union((t) => t.arrows), groups: union((t) => t.groups), boardResized: all.some((t) => t.boardResized), rippled: union((t) => t.rippled) };
+    return { screens: union((t) => t.screens), arrows: union((t) => t.arrows), groups: union((t) => t.groups), pushed: union((t) => t.pushed), boardResized: all.some((t) => t.boardResized), rippled: union((t) => t.rippled) };
   }
-  var touchedJson = (t) => ({ screens: t.screens, arrows: t.arrows, groups: t.groups, boardResized: t.boardResized, rippled: t.rippled });
+  var touchedJson = (t) => ({ screens: t.screens, arrows: t.arrows, groups: t.groups, pushed: t.pushed, boardResized: t.boardResized, rippled: t.rippled });
 
   // plugin-src/badge.ts
   var PAD_X = 8;
@@ -7577,54 +7741,108 @@ ${logs.join(`
   var DEFAULT_ARROW_STYLE = { strokeVariableId: null, color: { r: 0.576, g: 0.839, b: 0.933 }, weight: 2, cornerRadius: 20 };
   var DARK_FILL = { type: "SOLID", color: { r: 0.067, g: 0.067, b: 0.067 } };
   var gridScreens = (screens) => screens.map((s) => ({ id: s.node.id, layoutId: layoutOfScreen(s.meta), col: s.meta.col, row: s.meta.row }));
-  async function planTouched(board, screens, moves, shrink, extras, grids, seed) {
+  function plannedFrames(board, screens, moves, extras, grids) {
     const meta = extras ? { ...board.meta, colExtra: extras.colExtra, rowExtra: extras.rowExtra } : board.meta;
     const size = { width: board.meta.screenW, height: board.meta.screenH };
-    const dirty = newDirty({ screens: seed.screens, groups: seed.groups, arrows: seed.arrows });
     const rects = new Map(screens.map((s) => [s.node.id, rectOf(s.node)]));
     const cells = new Map(screens.map((s) => [s.node.id, { col: s.meta.col, row: s.meta.row }]));
+    const shifted = new Map;
     for (const m of moves) {
       const have = rects.get(m.id);
       if (!have)
         continue;
       const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, size) : cellRect2(meta, m.to.col, m.to.row);
       if (want.x !== have.x || want.y !== have.y)
-        dirty.screens.add(m.id);
+        shifted.set(m.id, { ...want });
       rects.set(m.id, { ...want });
       cells.set(m.id, { col: m.to.col, row: m.to.row });
     }
+    return { meta, rects, cells, shifted };
+  }
+  async function previewMoves(board, screens, groups, moves, extras, grids, join) {
+    if (!isGrouped(board) || !groups.length)
+      return null;
+    const { shifted } = plannedFrames(board, screens, moves, extras, grids);
+    let defs = pushGroupsOf(groups);
+    if (join)
+      defs = defs.map((g) => ({ ...g, screenIds: [...g.screenIds.filter((id) => id !== join.screenId), ...g.id === join.groupId ? [join.screenId] : []] }));
+    return previewPush(board, screens, groups, { frames: shifted, groups: defs });
+  }
+  async function planTouched(board, screens, groups, moves, shrink, extras, grids, seed, preview) {
+    const dirty = newDirty({ screens: seed.screens, groups: seed.groups, arrows: seed.arrows });
+    const { meta, rects, cells, shifted } = plannedFrames(board, screens, moves, extras, grids);
+    for (const id of shifted.keys())
+      dirty.screens.add(id);
     const frame = rectOf(board.node);
+    let pushed = [];
+    let grown = false;
+    if (preview) {
+      for (const [id, d] of preview.plan.screens) {
+        const r = rects.get(id);
+        if (r)
+          rects.set(id, { ...r, x: r.x + d.dx, y: r.y + d.dy });
+      }
+      grown = preview.boardResized;
+    }
     const need = isGrouped(board) ? boundsOfRects(meta, [...rects.values()]) : boardBounds(meta, [...cells.values()]);
     const width = shrink ? need.x + need.width - frame.x : Math.max(frame.width, need.x + need.width - frame.x);
     const height = shrink ? need.y + need.height - frame.y : Math.max(frame.height, need.y + need.height - frame.y);
-    for (const g of await loadGroups(board))
+    for (const g of groups)
       if (g.meta.screenIds.some((id) => dirty.screens.has(id)))
         dirty.groups.add(g.id);
+    if (preview)
+      pushed = addPreviewTo(dirty, preview, new Set(seed.groups), groups);
     return {
       screens: [...dirty.screens].sort(),
       arrows: [...arrowScope(board, dirty) ?? []].sort(),
       groups: [...dirty.groups].sort(),
-      boardResized: Math.abs(width - frame.width) > 0.5 || Math.abs(height - frame.height) > 0.5,
+      pushed,
+      boardResized: grown || Math.abs(width - frame.width) > 0.5 || Math.abs(height - frame.height) > 0.5,
       rippled: []
     };
   }
-  async function finish(board, screens, stale, moves, shrink, extras, grids, seed, dryRun = false) {
+  var pushJson = (list) => list.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy }));
+  async function finish(board, screens, stale, moves, shrink, extras, grids, seed, opts = {}) {
+    const dryRun = opts.dryRun ?? false;
     const dirty = seed ?? newDirty();
     const staleOut = stale.map((s) => ({ ...s, fixedTo: { ...s.fixedTo } }));
+    const groups = isGrouped(board) ? await loadGroups(board) : [];
+    const preview = opts.preview !== undefined ? opts.preview : await previewMoves(board, screens, groups, moves, extras, grids, opts.join);
+    let stray = [];
+    if (preview && opts.guard && !opts.guard.allowPush) {
+      const targets = new Set([...dirty.screens, ...plannedFrames(board, screens, moves, extras, grids).shifted.keys()]);
+      stray = strayPushes(preview, groups, targets, [...dirty.groups]);
+      if (stray.length && !dryRun)
+        return fail(pushRefusal(opts.guard.tool, stray));
+    }
     if (dryRun) {
-      const planned = await planTouched(board, screens, moves, shrink, extras, grids, dirty);
-      return ok({ dryRun: true, boardId: board.node.id, moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })), stale: staleOut, touched: touchedJson(planned) });
+      const planned = await planTouched(board, screens, groups, moves, shrink, extras, grids, dirty, preview);
+      return ok({
+        dryRun: true,
+        boardId: board.node.id,
+        moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })),
+        stale: staleOut,
+        ...stray.length ? { needsAllowPush: true, pushes: pushJson(stray) } : {},
+        touched: touchedJson(planned)
+      });
     }
     const before = boardFrameOf(board);
     const tally = newTally();
     if (extras)
       applyExtras(board, extras);
     const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
-    const fit = await refitGroups(board, screens, { dirty });
-    const size = await resizeBoard(board, screens, shrink, fit.extent);
-    const reroute = tallyReroute(tally, await rerouteBoards([board]));
-    const touched = buildTouched({ board, before, dirty, fit, tally });
-    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...fit.active ? { groups: fit.summary } : {}, touched: touchedJson(touched) });
+    const first = await refitGroups(board, screens, { dirty });
+    let size = await resizeBoard(board, screens, shrink, first.extent);
+    let reroute = tallyReroute(tally, await rerouteBoards([board]));
+    let fit = first;
+    if (isGrouped(board) && first.active) {
+      const settled = await settleGrouped(board, screens, first, reroute, dirty, tally);
+      fit = settled.fit;
+      reroute = settled.reroute;
+      size = await resizeBoard(board, screens, false, fit.extent);
+    }
+    const touched = buildTouched({ board, before, dirty, fit: { painted: [...first.painted, ...fit.painted], pushed: [...first.pushed, ...fit.pushed] }, tally });
+    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...first.active ? { groups: fit.summary } : {}, touched: touchedJson(touched) });
   }
   var wholeNumber = (v, fallback, min) => {
     const n = v ?? fallback;
@@ -7669,7 +7887,7 @@ ${logs.join(`
         if (dryRun)
           noteGroupChange(dirty, screens, node.id, target.groupId);
       }
-      return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty, dryRun);
+      return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty, { dryRun });
     }
     const groups = await loadGroups(board);
     const toLayout = target ? target.groupId ?? BOARD_GRID : undefined;
@@ -7680,19 +7898,29 @@ ${logs.join(`
       return fail("A swap across two groups would change both screens' groups. Move them one at a time.");
     const grids = groupGrids(board, groups);
     const into = toLayout ? groups.find((g) => g.id === toLayout) : undefined;
-    if (into && !into.meta.layout && !dryRun) {
+    if (dryRun && target)
+      noteGroupChange(dirty, screens, node.id, target.groupId);
+    const join = target ? { screenId: node.id, groupId: target.groupId } : undefined;
+    const allowPush = bool(args, "allowPush", false);
+    if (dryRun)
+      return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, { dryRun, ...join ? { join } : {}, guard: { tool: "move_screen", allowPush } });
+    const early = await previewMoves(board, screens, groups, plan.moves, undefined, grids, join);
+    if (early && !allowPush) {
+      const stray = strayPushes(early, groups, new Set([node.id, ...[...plan.moves.map((m) => m.id)]]), target?.groupId ? [target.groupId] : []);
+      if (stray.length)
+        return fail(pushRefusal("move_screen", stray));
+    }
+    if (into && !into.meta.layout) {
       const at = rectOf(node);
       const pitch = grids(BOARD_GRID);
       setGroupLayout(into, { originX: at.x - col * pitch.colWidth, originY: at.y - row * pitch.rowHeight });
     }
     if (target) {
-      const set = dryRun ? { ok: true } : await setScreenGroup(board, screens, node.id, target.groupId, dirty);
+      const set = await setScreenGroup(board, screens, node.id, target.groupId, dirty);
       if (!set.ok)
         return fail(set.error);
-      if (dryRun)
-        noteGroupChange(dirty, screens, node.id, target.groupId);
     }
-    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, dryRun);
+    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, { preview: early });
   };
   async function insertAlong(args, axis) {
     const tool = axis === "col" ? "insert_columns" : "insert_rows";
@@ -7712,14 +7940,14 @@ ${logs.join(`
     if (!isGrouped(board)) {
       if (groupArg !== undefined)
         return fail(`${tool}: groupId only applies to a board with spacing "grouped".`);
-      return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count), undefined, undefined, dryRun);
+      return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count), undefined, undefined, { dryRun });
     }
     const target = groupArg !== undefined ? await checkGroupArg(board.node.id, groupArg) : null;
     if (target && !target.ok)
       return fail(target.error);
     const layoutId = target?.ok ? target.groupId ?? BOARD_GRID : BOARD_GRID;
     const grids = groupGrids(board, await loadGroups(board));
-    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids, undefined, dryRun);
+    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids, undefined, { dryRun, guard: { tool, allowPush: bool(args, "allowPush", false) } });
   }
   var insertColumns = (args) => insertAlong(args, "col");
   var insertRows = (args) => insertAlong(args, "row");
@@ -7731,8 +7959,8 @@ ${logs.join(`
     const dryRun = bool(args, "dryRun", false);
     const { screens, stale } = await loadScreens(board, dryRun ? {} : { full: true });
     if (isGrouped(board))
-      return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)), undefined, dryRun);
-    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)), undefined, undefined, dryRun);
+      return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)), undefined, { dryRun });
+    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)), undefined, undefined, { dryRun });
   };
   async function fontFor2(text) {
     const current = text.fontName;
@@ -8817,6 +9045,21 @@ ${v.grid}`).join(`
     const origin = rectOf2(src);
     const dx = target.x - origin.x;
     const dy = target.y - origin.y;
+    if (groupedBoard && !bool(args, "allowPush", false)) {
+      const loaded = await loadBoard(meta.boardId);
+      const groups = await loadGroups(loaded);
+      const { screens } = await loadScreens(loaded);
+      const from = screens.find((s) => s.node.id === src.id);
+      if (groups.length && from) {
+        const print = await footprintOf(from);
+        const content = { ...print.content, x: print.content.x + dx, y: print.content.y + dy };
+        const defs = pushGroupsOf(groups).map((g) => g.id === flowGroupId ? { ...g, screenIds: [...g.screenIds, "copy"] } : g);
+        const preview = await previewPush(loaded, screens, groups, { groups: defs, extra: new Map([["copy", content]]) });
+        const stray = strayPushes(preview, groups, new Set(["copy"]), flowGroupId ? [flowGroupId] : []);
+        if (stray.length)
+          return fail(pushRefusal("duplicate_screen", stray));
+      }
+    }
     const [srcLabel, srcRoute, srcBadge] = await Promise.all([
       meta.labelId ? sceneById2(meta.labelId) : null,
       meta.routeId ? sceneById2(meta.routeId) : null,
@@ -10023,7 +10266,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "5c67330e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "1e0bf608", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10031,7 +10274,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"5c67330e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"1e0bf608"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }
