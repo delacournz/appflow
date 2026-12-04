@@ -218,9 +218,9 @@ async function endpointsOf(meta: ArrowMeta): Promise<Endpoints | null> {
     return { source: rectOf(from), target: rectOf(to), trigger: trig ? rectOf(trig) : null, triggerMissing: !!meta.trigger && !trig, exit: meta.exit ?? 'side' };
 }
 
-/** Plans the board's arrows. `groups` are the board's group boxes and titles; without them the plan is the plain one. */
+/** Plans the board's arrows. `groups` are the board's group boxes and titles: lanes keep off their strokes and titles, and long arrows route through the gaps between them; without them the plan is the plain one. */
 function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = []): Plan[] {
-    return planRoutesPure({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []) }, items);
+    return planRoutesPure({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items);
 }
 
 type GroupObstacleLoader = (board: Board) => Promise<GroupObstacle[]>;
