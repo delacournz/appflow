@@ -1,6 +1,6 @@
 /** Pure arrow planning: lanes, fans, label placement and group-stroke avoidance. No `figma` global, so it runs under bun test. */
-import { boxEdges, crowdedRunLength, laneConflicts, screensCrossed, sharedRunLength, titleHitCount, type Edge, type StrokedBox } from './route-avoid';
-import { BACKWARDS_DROP, bandsFor, EDGE_MARGIN, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeViaBand, routeViaGap, TRUNK_GAP, type Exit, type Pt, type Rect, type Route } from './route';
+import { boxEdges, crowdedRunLength, groupRectOf, groupsCrossed, laneConflicts, ownGroups, screensCrossed, sharedRunLength, titleHitCount, type Edge, type GroupRect, type StrokedBox } from './route-avoid';
+import { BACKWARDS_DROP, bandsFor, corridorCandidates, EDGE_MARGIN, FAN_EDGE, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeJoinViaCorridor, routeViaBand, routeViaCorridor, routeViaGap, TRUNK_GAP, triggerDot, type CorridorOptions, type Exit, type Pt, type Rect, type Route } from './route';
 
 export type Endpoints = { source: Rect; target: Rect; trigger: Rect | null; triggerMissing: boolean; exit: Exit };
 /** `warning` is set when a line could not be kept off a group title's text. */
@@ -17,6 +17,8 @@ export type PlanConfig = {
     screens?: readonly Rect[];
     /** Space between a row's bottom and the next row's top (rowHeight - screenH); default 260. */
     rowGap?: number;
+    /** Every group box with its title bar. A line may cross only the groups that hold its source or target; otherwise it runs through the gaps between groups. Empty or absent leaves the plan unchanged. */
+    groups?: readonly GroupRect[];
 };
 
 /** Clear space kept between a vertical line and the end of a title's text. */
@@ -35,6 +37,8 @@ type Routed = ReturnType<typeof routeArrow>;
 export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints }[]): Plan[] {
     const { gutter, limits } = cfg;
     const edges: Edge[] = (cfg.boxes ?? []).flatMap(boxEdges);
+    const groupList = cfg.groups ?? [];
+    const grp: GroupCtx = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
     const withLimit = <T extends object>(i: number, input: T): T & { labelLimitX?: number } => {
         const labelLimitX = limits[i];
         return labelLimitX === undefined ? input : { ...input, labelLimitX };
@@ -118,7 +122,7 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
             }
         });
     }
-    separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], (i, extra) => routeArrow(withLimit(i, { ...(items[i] as (typeof items)[number]).ends, gutter, lane: 0, fan: fans.get((items[i] as (typeof items)[number]).id), fanShift: extra })));
+    separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], grp, (i, extra) => routeArrow(withLimit(i, { ...(items[i] as (typeof items)[number]).ends, gutter, lane: 0, fan: fans.get((items[i] as (typeof items)[number]).id), fanShift: extra })));
     const edgeOf = (e: Endpoints) => `${e.source.x}:${e.source.y}:${gutterKey(e.source, e.target)}`;
     const fanLanes = new Map<string, number[]>();
     items.forEach((it, i) => {
@@ -138,16 +142,17 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
             return routeViaGap(source, target, trigger, gutter, 0, { laneX: target.x - NEAR_EDGE - (lane - NEAR_LANE) * LANE_STEP, kind: r.kind, backwards: r.backwards });
         };
     });
-    joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter);
-    detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders);
-    clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter);
-    const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders) : new Map<number, string>();
-    separateLines(final, builders, titles, edges);
-    forkStarts(final, items);
+    joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter, grp);
+    detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    const groupWarnings = detourAroundGroups(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter, grp);
+    const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map<number, string>();
+    separateLines(final, builders, titles, edges, grp);
+    forkStarts(final, items, grp);
     return items.map((it, i) => {
         const r = final[i] as Routed;
         if (!r.ok) return { id: it.id, route: null, error: r.error };
-        const warning = warnings.get(i);
+        const warning = [warnings.get(i), groupWarnings.get(i)].filter((w): w is string => !!w).join('; ');
         return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...(warning ? { warning } : {}) };
     });
 }
@@ -159,7 +164,7 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
  * lane. Within a side the arrow whose lane is furthest out takes the outermost row and turns first, so no branch crosses
  * another. A straight arrow keeps the centre row. Labels go on the branch row (`lead`). Mutates `routes`.
  */
-function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[]): void {
+function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], grp: GroupCtx): void {
     const groups = new Map<string, number[]>();
     routes.forEach((r, i) => {
         if (!r.ok) return;
@@ -199,6 +204,7 @@ function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[]):
                 const fx = right((items[i] as (typeof items)[number]).ends.source) + FORK_X0 + FORK_STEP * (list.length - 1 - rank);
                 if ((p2.y - y) * dir < EDGE_MARGIN || p1.x - fx < EDGE_MARGIN) return;
                 const points: Pt[] = [p0, { x: fx, y: p0.y }, { x: fx, y }, { x: p1.x, y }, ...r.points.slice(2)];
+                if (grp.groups.length && groupsCrossed(points, grp.groups, grp.owns[i] as ReadonlySet<number>) > groupsCrossed(r.points, grp.groups, grp.owns[i] as ReadonlySet<number>)) return;
                 routes[i] = { ...r, points, labelAnchor: { x: (fx + p1.x) / 2, y }, lead: 2, ...(r.trunkFrom !== undefined ? { trunkFrom: r.trunkFrom + 2 } : {}) };
             });
         }
@@ -228,8 +234,10 @@ function shiftOffTitles(
     gutter: number,
     edges: readonly Edge[],
     builders: (((lane: number) => Routed) | null)[],
+    grp: GroupCtx,
 ): Map<number, string> {
     const warnings = new Map<number, string>();
+    const crossings = (i: number, pts: readonly Pt[]): number => (grp.groups.length ? groupsCrossed(pts, grp.groups, grp.owns[i] as ReadonlySet<number>) : 0);
     const crosses = (x: number, y0: number, y1: number, t: Rect) => x > t.x - TITLE_MARGIN && x < t.x + t.width + TITLE_MARGIN && overlap1d(y0, y1, t.y, t.y + t.height);
     routes.forEach((r, i) => {
         const leg = verticalLeg(r);
@@ -243,13 +251,13 @@ function shiftOffTitles(
                 const ol = j === i ? null : verticalLeg(o);
                 return !!ol && overlap1d(leg.y0, leg.y1, ol.y0, ol.y1) && Math.abs(ol.x - x) < LANE_STEP;
             });
-        const cands = titles.flatMap((t) => [t.x - TITLE_MARGIN, t.x + t.width + TITLE_MARGIN]).filter(free);
+        const cands = titles.flatMap((t) => [t.x - TITLE_MARGIN, t.x + t.width + TITLE_MARGIN]).filter((x) => free(x) && crossings(i, r.points.map((p) => ({ ...p, x }))) <= crossings(i, r.points));
         if (!cands.length) {
             // No x inside both screens works: leave the source's bottom, run along the row gap into the left gutter and enter the target's left edge.
             for (let k = 0; k <= MAX_NUDGE; k++) {
                 const dx = k === 0 ? 0 : (k % 2 === 1 ? 1 : -1) * Math.ceil(k / 2) * LANE_STEP;
                 const side = routeViaGap(source, target, trigger, gutter, 0, { dx });
-                if (side.ok && titleHitCount(side.points, titles) === 0 && !laneConflicts(side.points, edges)) {
+                if (side.ok && titleHitCount(side.points, titles) === 0 && !laneConflicts(side.points, edges) && crossings(i, side.points) <= crossings(i, r.points)) {
                     routes[i] = side;
                     builders[i] = (lane) => routeViaGap(source, target, trigger, gutter, lane, { dx });
                     return;
@@ -269,9 +277,8 @@ function shiftOffTitles(
  * a title's text, or runs along a group stroke tries the next lanes of its own builder and keeps the cheapest. Lines
  * that cannot move (straight, fanned, title-shifted) stay; the arrow they collide with moves instead. Mutates `routes`.
  */
-function separateLines(routes: Routed[], builders: (((lane: number) => Routed) | null)[], titles: readonly Rect[], edges: readonly Edge[]): void {
-    const terms: CostTerms = { screens: [], except: [], titles, edges };
-    const cost = (i: number, pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
+function separateLines(routes: Routed[], builders: (((lane: number) => Routed) | null)[], titles: readonly Rect[], edges: readonly Edge[], grp: GroupCtx): void {
+    const cost = (i: number, pts: readonly Pt[]): number => lineCost(pts, { screens: [], except: [], titles, edges, ...groupTerms(grp, i) }, othersOf(routes, i));
     for (let pass = 0; pass < 3; pass++) {
         let moved = false;
         routes.forEach((r, i) => {
@@ -310,6 +317,7 @@ function separateFans(
     shifts: ReadonlyMap<string, number>,
     edges: readonly Edge[],
     titles: readonly Rect[],
+    grp: GroupCtx,
     reroute: (i: number, fanShift: number) => Routed,
 ): void {
     const groups = new Map<string, number[]>();
@@ -324,9 +332,8 @@ function separateFans(
     for (const [g, idx] of ordered) {
         const members = new Set(idx);
         for (const i of idx) pending.delete(i);
-        const terms: CostTerms = { screens: [], except: [], titles, edges };
         const outside = routes.flatMap((o, j): CostOther[] => (members.has(j) || pending.has(j) ? [] : [{ route: o }]));
-        const costOf = (rs: Routed[]): number => rs.reduce((sum, r) => sum + (r.ok ? lineCost(r.points, terms, outside) : 0), 0);
+        const costOf = (rs: Routed[]): number => rs.reduce((sum, r, n) => sum + (r.ok ? lineCost(r.points, { screens: [], except: [], titles, edges, ...groupTerms(grp, idx[n] as number) }, outside) : 0), 0);
         const base = shifts.get(g) ?? 0;
         let best: { rs: Routed[]; c: number } | null = null;
         for (let k = 0; k <= MAX_NUDGE; k++) {
@@ -340,18 +347,26 @@ function separateFans(
 }
 
 const SCREEN_COST = 10_000;
+/** A crossed foreign group costs exactly as much as a crossed screen: neither should ever happen. */
+const GROUP_COST = SCREEN_COST;
 
-/** What a planner pass weighs a candidate line against; see `lineCost`. */
-type CostTerms = { screens: readonly Rect[]; except: readonly Rect[]; titles: readonly Rect[]; edges: readonly Edge[] };
+/** The group boxes of the board and, per item, the groups its arrow may cross (those holding its source or target). */
+type GroupCtx = { groups: readonly GroupRect[]; owns: readonly ReadonlySet<number>[] };
+const NO_GROUPS: GroupCtx = { groups: [], owns: [] };
+const groupTerms = (grp: GroupCtx, i: number): { groups: readonly GroupRect[]; own: ReadonlySet<number> } => ({ groups: grp.groups, own: grp.owns[i] ?? new Set<number>() });
+
+/** What a planner pass weighs a candidate line against; see `lineCost`. `groups` and `own` are optional: without them no group term is added. */
+type CostTerms = { screens: readonly Rect[]; except: readonly Rect[]; titles: readonly Rect[]; edges: readonly Edge[]; groups?: readonly GroupRect[]; own?: ReadonlySet<number> };
 type CostOther = { route: Routed; ignore?: { v?: number; h?: number } };
 
 /**
  * The one cost every planner pass scores a candidate line `pts` with, highest weight first: a screen crossed (other than
- * `except`), a shared collinear run with another line, a title hit, a lane along a group stroke, crowding. `others` are the
+ * `except`) or a foreign group crossed (equal weight), a shared collinear run with another line, a title hit, a lane along a group stroke, crowding. `others` are the
  * lines it is weighed against; `ignore` leaves out a deliberately merged trunk and final run.
  */
 function lineCost(pts: readonly Pt[], terms: CostTerms, others: Iterable<CostOther>): number {
     let c = SCREEN_COST * screensCrossed(pts, terms.screens, terms.except) + 100 * titleHitCount(pts, terms.titles) + (terms.edges.length && laneConflicts(pts, terms.edges) ? 50 : 0);
+    if (terms.groups?.length) c += GROUP_COST * groupsCrossed(pts, terms.groups, terms.own ?? new Set<number>());
     for (const { route: o, ignore } of others) {
         if (!o.ok) continue;
         if (sharedRunLength(pts, o.points, ignore ?? {}) > 1) c += 1000;
@@ -379,6 +394,7 @@ function detourAroundScreens(
     titles: readonly Rect[],
     edges: readonly Edge[],
     builders: (((lane: number) => Routed) | null)[],
+    grp: GroupCtx,
 ): void {
     if (!screens.length) return;
     routes.forEach((r, i) => {
@@ -386,7 +402,7 @@ function detourAroundScreens(
         const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
         if (target.x < source.x + source.width) return;
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
-        const terms: CostTerms = { screens, except: [source, target], titles, edges };
+        const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
         const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
         const bands: number[] = [];
         for (let k = 0; k <= 8; k++) bands.push(target.y - 72 - 32 - k * LANE_STEP);
@@ -403,10 +419,174 @@ function detourAroundScreens(
             }
         }
         const chosen = best as { route: Routed; c: number; y: number; lane: number } | null;
-        if (!chosen || chosen.c >= SCREEN_COST) return;
+        if (!chosen || chosen.c >= cost(r.points)) return;
         routes[i] = chosen.route;
         builders[i] = (lane) => routeViaBand(source, target, trigger, chosen.y, lane);
     });
+}
+
+/** Candidate corridors built and scored in full per lane and phase: the planner's cap on the search (8 bands x 8 drops). */
+const CORRIDOR_POOL = 64;
+/** Lead-in lanes tried: the lane moves the first vertical leg `LANE_STEP` further from the source. */
+const CORRIDOR_LANES = 5;
+/** Most candidates scored in full for one arrow over all lanes, entry variants and phases. */
+const CORRIDOR_BUDGET = 192;
+
+type CorridorSearch = {
+    source: Rect;
+    target: Rect;
+    trigger: Rect | null;
+    groups: readonly GroupRect[];
+    own: ReadonlySet<number>;
+    screens: readonly Rect[];
+    rowGap: number;
+    /** Full cost of a candidate line (screens, groups, titles, strokes, other lines). */
+    score: (pts: readonly Pt[]) => number;
+    build: (opts: CorridorOptions) => Route;
+    /** `only`: every candidate leaves the drop at an entry band and runs to `x` (a merged trunk) before turning to the target. Otherwise entry bands are tried after the plain corridors. `x` defaults to the gutter in front of the target. */
+    entry?: { x: number; only: boolean };
+    /** Drops must lie strictly left of this x (default: the target's left edge). */
+    maxDrop?: number;
+};
+type CorridorPick = { route: Route; c: number; opts: CorridorOptions };
+
+/** True when the values never run against `dir` (+1 rising, -1 falling). */
+const monotone = (ys: readonly number[], dir: number): boolean => ys.slice(1).every((y, k) => (y - (ys[k] as number)) * dir >= 0);
+
+/** The raw corner points `routeViaCorridor` builds (before zero-length legs are dropped), for cheap crossing counts. */
+const cornersOf = (start: Pt, x1: number, ey: number, targetX: number, o: CorridorOptions): Pt[] => [
+    start,
+    { x: x1, y: start.y },
+    { x: x1, y: o.bandY },
+    { x: o.dropX, y: o.bandY },
+    ...(o.entryBandY === undefined || o.entryX === undefined ? [] : [{ x: o.dropX, y: o.entryBandY }, { x: o.entryX, y: o.entryBandY }, { x: o.entryX, y: ey }]),
+    { x: o.dropX, y: ey },
+    { x: targetX, y: ey },
+];
+
+/**
+ * Searches lanes 0..4 x bands x drops x (no entry band, then each entry band) for the corridor that costs least.
+ * Candidates that cross no foreign group are found with cheap geometry only (how far each band runs before a group blocks
+ * it, then the drop and the entry leg); the `CORRIDOR_POOL` nearest the straight-line midpoint are built and scored in full.
+ * Monotone candidates (no run against the arrow's overall direction) are tried over every lane first; the rest only when
+ * none of them costs under 1. When no corridor at all avoids the groups, the nearest 8 bands x 8 drops are counted on lane 0
+ * and the cheapest of the least-crossing ones is returned. Null when nothing could be built.
+ */
+function searchCorridors(q: CorridorSearch): CorridorPick | null {
+    const { source, target, trigger, groups, own } = q;
+    const rects = groups.map(groupRectOf);
+    const foreign = rects.filter((_, i) => !own.has(i));
+    const cand = corridorCandidates(source, target, rects, q.screens, q.rowGap);
+    const start = trigger ? triggerDot(trigger, source) : { x: source.x + source.width, y: source.y + source.height / 2 };
+    const ey = Math.min(Math.max(target.y + target.height / 2, target.y + EDGE_MARGIN), target.y + target.height - EDGE_MARGIN);
+    const dir = ey >= start.y ? 1 : -1;
+    const midX = (source.x + source.width + target.x) / 2;
+    const midY = (start.y + ey) / 2;
+    const maxDrop = q.maxDrop ?? target.x;
+    const entryX = q.entry?.x ?? target.x - FAN_EDGE;
+    const nearest = (xs: readonly number[], to: number, n: number): number[] => [...xs].sort((a, b) => Math.abs(a - to) - Math.abs(b - to)).slice(0, n);
+    /** The furthest x a line may run right along height `y` from `fromX` before it enters a foreign group. */
+    const reach = (y: number, fromX: number): number => foreign.reduce((lim, r) => (y > r.y + 1 && y < r.y + r.height - 1 && r.x + r.width - 1 > fromX ? Math.min(lim, r.x + 1) : lim), Infinity);
+    const found: { best: CorridorPick | null; scored: number } = { best: null, scored: 0 };
+    const consider = (rows: readonly { opts: CorridorOptions; d: number }[]) => {
+        for (const row of [...rows].sort((a, b) => a.d - b.d).slice(0, CORRIDOR_POOL)) {
+            const route = q.build(row.opts);
+            const c = q.score(route.points);
+            found.scored++;
+            if (!found.best || c < found.best.c) found.best = { route, c, opts: row.opts };
+            if (found.best.c < 1) return;
+        }
+    };
+    const entryTail = new Map<number, boolean>();
+    const entryClear = (entryBandY: number): boolean => {
+        const known = entryTail.get(entryBandY);
+        if (known !== undefined) return known;
+        const clear = groupsCrossed([{ x: entryX, y: entryBandY }, { x: entryX, y: ey }, { x: target.x, y: ey }], groups, own) === 0;
+        entryTail.set(entryBandY, clear);
+        return clear;
+    };
+    for (const upright of [true, false]) {
+        for (let lane = 0; lane < CORRIDOR_LANES && (!found.best || found.best.c >= 1) && found.scored < CORRIDOR_BUDGET; lane++) {
+            const x1 = source.x + source.width + FAN_EDGE + lane * LANE_STEP;
+            const entries: (number | undefined)[][] = q.entry?.only ? [cand.entryBands.filter(entryClear)] : [[undefined], cand.entryBands.filter(entryClear)];
+            for (const entryBands of entries) {
+                if ((found.best && found.best.c < 1) || found.scored >= CORRIDOR_BUDGET) break;
+                const rows: { opts: CorridorOptions; d: number }[] = [];
+                for (const bandY of cand.bands) {
+                    if (groupsCrossed([start, { x: x1, y: start.y }, { x: x1, y: bandY }], groups, own) > 0) continue;
+                    const limit = reach(bandY, x1);
+                    for (const dropX of cand.drops) {
+                        if (dropX <= x1 || dropX >= maxDrop || dropX > limit) continue;
+                        for (const entryBandY of entryBands) {
+                            if (entryBandY !== undefined && dropX >= entryX) continue;
+                            const ys = entryBandY === undefined ? [start.y, bandY, ey] : [start.y, bandY, entryBandY, ey];
+                            if (monotone(ys, dir) !== upright) continue;
+                            const opts: CorridorOptions = entryBandY === undefined ? { bandY, dropX, lane } : { bandY, dropX, lane, entryBandY, entryX };
+                            const tail = entryBandY === undefined ? cornersOf(start, x1, ey, target.x, opts).slice(3) : [{ x: dropX, y: bandY }, { x: dropX, y: entryBandY }, { x: entryX, y: entryBandY }];
+                            if (groupsCrossed(tail, groups, own) > 0) continue;
+                            rows.push({ opts, d: Math.abs(bandY - midY) + Math.abs(dropX - midX) });
+                        }
+                    }
+                }
+                consider(rows);
+            }
+        }
+        if (found.best && found.best.c < 1) break;
+    }
+    if (found.best) return found.best;
+    const x1 = source.x + source.width + FAN_EDGE;
+    const counted: { opts: CorridorOptions; d: number; n: number }[] = [];
+    for (const bandY of nearest(cand.bands, midY, 8)) {
+        for (const dropX of nearest(cand.drops.filter((x) => x > x1 && x < maxDrop), midX, 8)) {
+            const opts: CorridorOptions = { bandY, dropX, lane: 0 };
+            counted.push({ opts, d: Math.abs(bandY - midY) + Math.abs(dropX - midX), n: groupsCrossed(cornersOf(start, x1, ey, target.x, opts), groups, own) });
+        }
+    }
+    const fewest = Math.min(...counted.map((r) => r.n));
+    if (!Number.isFinite(fewest)) return null;
+    consider(counted.filter((r) => r.n === fewest));
+    return found.best;
+}
+
+/**
+ * A line that passes through a group other than the ones holding its source or target (a straight run across the board)
+ * is redrawn as a corridor: out of the source's right edge, down the gutter beside it to a band through a gap between
+ * groups, along the band, down a channel between groups and into the target's left edge (`routeViaCorridor`). Only
+ * targets right of the source are searched; the replacement must be strictly cheaper than the current line. When even the
+ * best line still crosses a group or a screen, it is kept and a warning is returned for its index. Replaces the route and its
+ * lane builder; mutates `routes`.
+ */
+function detourAroundGroups(
+    routes: Routed[],
+    items: { id: string; ends: Endpoints }[],
+    screens: readonly Rect[],
+    rowGap: number,
+    titles: readonly Rect[],
+    edges: readonly Edge[],
+    builders: (((lane: number) => Routed) | null)[],
+    grp: GroupCtx,
+): Map<number, string> {
+    const warnings = new Map<number, string>();
+    if (!grp.groups.length) return warnings;
+    routes.forEach((r, i) => {
+        if (!r.ok) return;
+        const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
+        const own = grp.owns[i] as ReadonlySet<number>;
+        if (groupsCrossed(r.points, grp.groups, own) === 0) return;
+        if (target.x < right(source)) return;
+        const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
+        const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
+        const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
+        if (found && found.c < cost(r.points)) {
+            routes[i] = found.route;
+            builders[i] = (lane) => (lane < NEAR_LANE ? routeViaCorridor(source, target, trigger, { ...found.opts, lane }) : { ok: false, error: 'no near-column lane' });
+        }
+        const kept = routes[i] as Routed;
+        if (!kept.ok) return;
+        if (groupsCrossed(kept.points, grp.groups, own) > 0) warnings.set(i, 'line crosses a flow group box and no corridor avoids it');
+        else if (screensCrossed(kept.points, screens, [source, target]) > 0) warnings.set(i, 'line crosses a screen and no corridor avoids it');
+    });
+    return warnings;
 }
 
 const GAP_RUN_STEPS = 48;
@@ -425,13 +605,14 @@ function clearGapRuns(
     edges: readonly Edge[],
     builders: (((lane: number) => Routed) | null)[],
     gutter: number,
+    grp: GroupCtx,
 ): void {
     if (!screens.length) return;
     routes.forEach((r, i) => {
         if (!r.ok || (r.kind !== 'around' && r.kind !== 'backwards')) return;
         const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
-        const terms: CostTerms = { screens, except: [source, target], titles, edges };
+        const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
         const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
         let best: { route: Routed; c: number; gapY: number } | null = null;
         const base = source.y + source.height + BACKWARDS_DROP;
@@ -442,7 +623,7 @@ function clearGapRuns(
             if (!best || c < best.c) best = { route: cand, c, gapY };
         }
         const chosen = best as { route: Routed; c: number; gapY: number } | null;
-        if (!chosen || chosen.c >= SCREEN_COST) return;
+        if (!chosen || chosen.c >= cost(r.points)) return;
         routes[i] = chosen.route;
         builders[i] = (lane) => (lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind: r.kind, backwards: r.backwards }) : { ok: false, error: 'no near-column lane' });
     });
@@ -467,6 +648,7 @@ function joinPass(
     edges: readonly Edge[],
     builders: (((lane: number) => Routed) | null)[],
     gutter: number,
+    grp: GroupCtx,
     repair = false,
 ): { total: number; members: number[] } {
     const groups = new Map<string, number[]>();
@@ -500,7 +682,7 @@ function joinPass(
             let total = 0;
             for (const i of ordered) {
                 const { source, trigger } = (items[i] as (typeof items)[number]).ends;
-                const terms: CostTerms = { screens, except: [source, target], titles, edges };
+                const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
                 const cost = (pts: readonly Pt[]): number => {
                     const against: CostOther[] = [];
                     routes.forEach((o, j) => {
@@ -528,6 +710,22 @@ function joinPass(
                         }
                         if (pick.c < 1) break;
                     }
+                }
+                if (grp.groups.length && pick.c >= GROUP_COST && relation(source, target) === 'right') {
+                    const found = searchCorridors({
+                        source,
+                        target,
+                        trigger,
+                        groups: grp.groups,
+                        own: grp.owns[i] as ReadonlySet<number>,
+                        screens,
+                        rowGap,
+                        score: cost,
+                        build: (o) => routeJoinViaCorridor(source, target, trigger, trunkX, o),
+                        entry: { x: trunkX, only: true },
+                        maxDrop: trunkX,
+                    });
+                    if (found && found.c < pick.c) pick = { route: found.route, c: found.c };
                 }
                 trial.set(i, pick.route);
                 total += pick.c;
@@ -561,11 +759,12 @@ function joinTargets(
     edges: readonly Edge[],
     builders: (((lane: number) => Routed) | null)[],
     gutter: number,
+    grp: GroupCtx,
 ): void {
     const lower = routes.slice();
     const upper = routes.slice();
-    const a = joinPass('lower', lower, items, screens, rowGap, titles, edges, builders, gutter);
-    const b = joinPass('upper', upper, items, screens, rowGap, titles, edges, builders, gutter);
+    const a = joinPass('lower', lower, items, screens, rowGap, titles, edges, builders, gutter, grp);
+    const b = joinPass('upper', upper, items, screens, rowGap, titles, edges, builders, gutter, grp);
     const best = b.total < a.total ? { routes: upper, ...b } : { routes: lower, ...a };
     for (const i of best.members) {
         routes[i] = best.routes[i] as Routed;
@@ -573,7 +772,7 @@ function joinTargets(
     }
     for (let pass = 0; pass < 2; pass++) {
         const before = routes.slice();
-        const r = joinPass('lower', routes, items, screens, rowGap, titles, edges, builders, gutter, true);
+        const r = joinPass('lower', routes, items, screens, rowGap, titles, edges, builders, gutter, grp, true);
         if (r.total === 0 || routes.every((x, i) => x === before[i])) break;
     }
 }

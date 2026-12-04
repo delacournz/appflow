@@ -163,7 +163,12 @@ export function separateLabels(items: readonly LabelItem[], obstacles: readonly 
 
 type Run = { axis: 'v' | 'h'; at: number; lo: number; hi: number };
 
+const runCache = new WeakMap<readonly Pt[], Run[]>();
+
+/** The straight runs of a polyline. Cached per array (route points are never mutated once built), since the planner compares one route against many candidates. */
 function runsOf(points: readonly Pt[]): Run[] {
+    const cached = runCache.get(points);
+    if (cached) return cached;
     const out: Run[] = [];
     for (let i = 1; i < points.length; i++) {
         const a = points[i - 1] as Pt;
@@ -171,6 +176,7 @@ function runsOf(points: readonly Pt[]): Run[] {
         if (a.x === b.x && a.y !== b.y) out.push({ axis: 'v', at: a.x, lo: Math.min(a.y, b.y), hi: Math.max(a.y, b.y) });
         else if (a.y === b.y && a.x !== b.x) out.push({ axis: 'h', at: a.y, lo: Math.min(a.x, b.x), hi: Math.max(a.x, b.x) });
     }
+    runCache.set(points, out);
     return out;
 }
 
