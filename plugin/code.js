@@ -5306,7 +5306,7 @@ ${logs.join(`
         break;
     }
     if (found.best)
-      return found.best;
+      return refineCorridor(q, found.best);
     const x1 = source.x + source.width + FAN_EDGE;
     const counted = [];
     for (const bandY of nearest(cand.bands, midY, 8)) {
@@ -5319,7 +5319,41 @@ ${logs.join(`
     if (!Number.isFinite(fewest))
       return null;
     consider(counted.filter((r) => r.n === fewest));
-    return found.best;
+    return found.best ? refineCorridor(q, found.best) : null;
+  }
+  var REFINE_STEPS = 4;
+  function refineCorridor(q, pick) {
+    if (pick.c < 1)
+      return pick;
+    const maxDrop = q.maxDrop ?? q.target.x;
+    const entryX = pick.opts.entryX;
+    let best = pick;
+    for (let lane = 0;lane < CORRIDOR_LANES && best.c >= 1; lane++) {
+      const x1 = q.source.x + q.source.width + FAN_EDGE + lane * LANE_STEP;
+      for (let db = -REFINE_STEPS;db <= REFINE_STEPS && best.c >= 1; db++) {
+        for (let dd = -REFINE_STEPS;dd <= REFINE_STEPS && best.c >= 1; dd++) {
+          const opts = { ...pick.opts, lane, bandY: pick.opts.bandY + db * LANE_STEP, dropX: pick.opts.dropX + dd * LANE_STEP };
+          if (opts.dropX <= x1 || opts.dropX >= maxDrop || entryX !== undefined && opts.dropX >= entryX)
+            continue;
+          const route = q.build(opts);
+          if (laneConflicts(route.points, q.edges))
+            continue;
+          const c = q.score(route.points);
+          if (c < best.c)
+            best = { route, c, opts };
+        }
+      }
+    }
+    return best;
+  }
+  var CROWD_BLOCK = 2;
+  function crowdedPartners(pts, routes, i) {
+    let n = 0;
+    routes.forEach((o, j) => {
+      if (j !== i && o.ok && sharedRunLength(pts, o.points) <= 1 && crowdedRunLength(pts, o.points, LANE_STEP) > 0)
+        n++;
+    });
+    return n;
   }
   function detourAroundGroups(routes, items, screens, rowGap, titles, edges, builders, grp) {
     const warnings = new Map;
@@ -5335,8 +5369,8 @@ ${logs.join(`
       if (target.x < right4(source))
         return;
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
-      const cost = (pts) => lineCost(pts, terms, othersOf(routes, i));
-      const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
+      const cost = (pts) => lineCost(pts, terms, othersOf(routes, i)) + CROWD_BLOCK * crowdedPartners(pts, routes, i);
+      const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, edges: grp.groups.flatMap((g) => boxEdges(g.box)), score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
       if (found && found.c < cost(r.points)) {
         routes[i] = found.route;
         builders[i] = (lane) => lane < NEAR_LANE ? routeViaCorridor(source, target, trigger, { ...found.opts, lane }) : { ok: false, error: "no near-column lane" };
@@ -5457,6 +5491,7 @@ ${logs.join(`
               own: grp.owns[i],
               screens,
               rowGap,
+              edges: grp.groups.flatMap((g) => boxEdges(g.box)),
               score: cost,
               build: (o) => routeJoinViaCorridor(source, target, trigger, trunkX, o),
               entry: { x: trunkX, only: true },
@@ -9271,7 +9306,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "b253ba27", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "70f22c99", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9279,7 +9314,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"b253ba27"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"70f22c99"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

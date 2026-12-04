@@ -447,6 +447,8 @@ type CorridorSearch = {
     entry?: { x: number; only: boolean };
     /** Drops must lie strictly left of this x (default: the target's left edge). */
     maxDrop?: number;
+    /** Stroke lines of every group box; a refined corridor never runs along one (`laneConflicts`). */
+    edges: readonly Edge[];
 };
 type CorridorPick = { route: Route; c: number; opts: CorridorOptions };
 
@@ -533,7 +535,7 @@ function searchCorridors(q: CorridorSearch): CorridorPick | null {
         }
         if (found.best && found.best.c < 1) break;
     }
-    if (found.best) return found.best;
+    if (found.best) return refineCorridor(q, found.best);
     const x1 = source.x + source.width + FAN_EDGE;
     const counted: { opts: CorridorOptions; d: number; n: number }[] = [];
     for (const bandY of nearest(cand.bands, midY, 8)) {
@@ -545,7 +547,48 @@ function searchCorridors(q: CorridorSearch): CorridorPick | null {
     const fewest = Math.min(...counted.map((r) => r.n));
     if (!Number.isFinite(fewest)) return null;
     consider(counted.filter((r) => r.n === fewest));
-    return found.best;
+    return found.best ? refineCorridor(q, found.best) : null;
+}
+
+/** Lane steps a refined corridor's band and drop may move each way. */
+const REFINE_STEPS = 4;
+
+/**
+ * A corridor that still collides (cost 1 or more: most often another arrow already took the same band or drop, which a lead-in
+ * lane alone cannot leave because band and drop are absolute) tries its band and drop moved up to `REFINE_STEPS` lane steps
+ * each way, on every lead-in lane, and keeps the cheapest. Clean picks are returned as they are.
+ */
+function refineCorridor(q: CorridorSearch, pick: CorridorPick): CorridorPick {
+    if (pick.c < 1) return pick;
+    const maxDrop = q.maxDrop ?? q.target.x;
+    const entryX = pick.opts.entryX;
+    let best = pick;
+    for (let lane = 0; lane < CORRIDOR_LANES && best.c >= 1; lane++) {
+        const x1 = q.source.x + q.source.width + FAN_EDGE + lane * LANE_STEP;
+        for (let db = -REFINE_STEPS; db <= REFINE_STEPS && best.c >= 1; db++) {
+            for (let dd = -REFINE_STEPS; dd <= REFINE_STEPS && best.c >= 1; dd++) {
+                const opts: CorridorOptions = { ...pick.opts, lane, bandY: pick.opts.bandY + db * LANE_STEP, dropX: pick.opts.dropX + dd * LANE_STEP };
+                if (opts.dropX <= x1 || opts.dropX >= maxDrop || (entryX !== undefined && opts.dropX >= entryX)) continue;
+                const route = q.build(opts);
+                if (laneConflicts(route.points, q.edges)) continue;
+                const c = q.score(route.points);
+                if (c < best.c) best = { route, c, opts };
+            }
+        }
+    }
+    return best;
+}
+
+/** Score added per other line a corridor runs beside closer than a lane step: enough to count as a collision (cost 1 or more). */
+const CROWD_BLOCK = 2;
+
+/** How many other routes (all but `i`) run beside `pts` closer than a lane step without sharing its line. */
+function crowdedPartners(pts: readonly Pt[], routes: readonly Routed[], i: number): number {
+    let n = 0;
+    routes.forEach((o, j) => {
+        if (j !== i && o.ok && sharedRunLength(pts, o.points) <= 1 && crowdedRunLength(pts, o.points, LANE_STEP) > 0) n++;
+    });
+    return n;
 }
 
 /**
@@ -575,8 +618,8 @@ function detourAroundGroups(
         if (groupsCrossed(r.points, grp.groups, own) === 0) return;
         if (target.x < right(source)) return;
         const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
-        const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
-        const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
+        const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i)) + CROWD_BLOCK * crowdedPartners(pts, routes, i);
+        const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, edges: grp.groups.flatMap((g) => boxEdges(g.box)), score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
         if (found && found.c < cost(r.points)) {
             routes[i] = found.route;
             builders[i] = (lane) => (lane < NEAR_LANE ? routeViaCorridor(source, target, trigger, { ...found.opts, lane }) : { ok: false, error: 'no near-column lane' });
@@ -720,6 +763,7 @@ function joinPass(
                         own: grp.owns[i] as ReadonlySet<number>,
                         screens,
                         rowGap,
+                        edges: grp.groups.flatMap((g) => boxEdges(g.box)),
                         score: cost,
                         build: (o) => routeJoinViaCorridor(source, target, trigger, trunkX, o),
                         entry: { x: trunkX, only: true },

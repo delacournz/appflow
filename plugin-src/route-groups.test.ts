@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { Pt, Rect, Route } from './route';
-import { groupRectOf, groupsCrossed, ownGroups, screensCrossed, sharedRunLength, type GroupRect } from './route-avoid';
+import { LANE_STEP, type Pt, type Rect, type Route } from './route';
+import { boxEdges, crowdedRunLength, groupRectOf, laneConflicts, groupsCrossed, ownGroups, screensCrossed, sharedRunLength, type GroupRect } from './route-avoid';
 import { planRoutes, type Endpoints, type Plan, type PlanConfig } from './route-plan';
 
 const rect = (x: number, y: number, width: number, height: number): Rect => ({ x, y, width, height });
@@ -118,6 +118,38 @@ describe('case C: a fork off one dot plus a trigger arrow', () => {
             expect((trunk as Pt).x).toBe(target1.x - 48);
             expect(r.trunkFrom).toBeGreaterThan(1);
         }
+    });
+});
+
+describe('case G: arrows sharing a corridor keep a lane step apart', () => {
+    const button = rect(10160, 3300, 333, 100);
+    const codeTarget = rect(20552, 14856, 393, 852);
+    const items = [
+        { id: 'flow2', ends: ends(tab, target2) },
+        { id: 'flow1', ends: ends(tab, target1) },
+        { id: 'code', ends: ends(tab, codeTarget, button) },
+        { id: 'merchant', ends: ends(target1, codeTarget) },
+    ];
+    const plans = planRoutes(cfgOf(4, { groups: GROUPS, screens: [...SCREENS, codeTarget] }), items);
+
+    test('no two long arrows share a line or run side by side closer than a lane step', () => {
+        const long = ['flow2', 'flow1', 'code'].map((id) => routeOf(plans, id));
+        for (let i = 0; i < long.length; i++) {
+            for (let j = i + 1; j < long.length; j++) {
+                const [a, b] = [(long[i] as Route).points, (long[j] as Route).points];
+                expect(sharedRunLength(a, b)).toBeLessThanOrEqual(1);
+                expect(crowdedRunLength(a, b, LANE_STEP)).toBe(0);
+            }
+        }
+    });
+
+    test('all of them still avoid foreign groups', () => {
+        for (const it of items) expect(crossed(routeOf(plans, it.id), it.ends, GROUPS)).toBe(0);
+    });
+
+    test('no corridor rides along a group stroke', () => {
+        const edges = GROUPS.flatMap((g) => boxEdges(g.box));
+        for (const id of ['flow2', 'flow1', 'code']) expect(laneConflicts(routeOf(plans, id).points, edges)).toBe(false);
     });
 });
 
