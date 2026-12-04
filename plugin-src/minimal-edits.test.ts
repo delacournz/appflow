@@ -26,7 +26,7 @@ import type { MainReply } from './types';
 type Phase = 'P2' | 'P3' | 'P4' | 'P5';
 
 /** Phases whose acceptance tests run. Add a phase here when it is implemented. */
-const LIVE: readonly Phase[] = [];
+const LIVE: readonly Phase[] = ['P2'];
 
 const live = (phase: Phase): boolean => LIVE.includes(phase) || (process.env.AFMIN_PHASES ?? '').split(',').includes(phase);
 const accept = (phase: Phase, name: string, fn: () => Promise<void>): void => {
@@ -82,10 +82,10 @@ describe.each(['uniform', 'grouped'] as const)('P2 skip writes for unchanged arr
         f.world.expectUntouched(idle);
     });
 
-    accept('P2', `${variant}: moving one screen leaves no write that repeats a value the node already had`, async () => {
+    accept('P2', `${variant}: moving one screen leaves no arrow write that repeats a value the node already had`, async () => {
         const f = await fixture(variant);
         await moveE(f);
-        expect(f.world.noopWrites()).toEqual([]);
+        expect(f.world.noopWrites().filter((w) => f.ownerOf(w.nodeId)?.kind === 'arrow')).toEqual([]);
     });
 
     accept('P2', `${variant}: the arrows rerouteBoards reports as changed are exactly the arrows written`, async () => {
@@ -209,6 +209,12 @@ describe('P4 scoped refit, badges, heal', () => {
         await moveScreen({ id: f.screens.E.frameId, col: 1, row: 1 });
         expect(bg.height).toBe(grown);
         expect(f.touched().boardResized).toBe(false);
+    });
+
+    accept('P4', `moving one screen leaves no write at all that repeats a value the node already had`, async () => {
+        const f = await fixture('grouped');
+        await moveE(f);
+        expect(f.world.noopWrites()).toEqual([]);
     });
 
     accept('P4', 'plugin data is only written when its JSON differs', async () => {

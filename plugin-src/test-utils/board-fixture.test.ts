@@ -50,15 +50,23 @@ describe.each(['uniform', 'grouped'] as const)('%s fixture', (variant) => {
         }
     });
 
-    test('the real rerouteBoards runs on the fake and writes only arrow parts and the board lock', async () => {
+    test('the real rerouteBoards runs on the fake and writes nothing when every arrow is already drawn', async () => {
         const f = await build(variant);
         const board = await loadBoard(f.boardId);
         const reply = await rerouteBoards([board]);
-        expect(reply.rerouted).toBe(7);
+        expect(reply.rerouted).toBe(0);
+        expect(reply.unchanged).toBe(7);
         expect(reply.errors).toEqual([]);
+        expect(f.world.writes()).toEqual([]);
+    });
+
+    test('the real rerouteBoards with force redraws every arrow', async () => {
+        const f = await build(variant);
+        const reply = await rerouteBoards([await loadBoard(f.boardId)], null, { force: true });
+        expect(reply.rerouted).toBe(7);
+        expect(reply.unchanged).toBe(0);
         const owners = [...f.world.writtenIds()].map((id) => f.ownerOf(id)?.kind);
-        expect(new Set(owners)).toEqual(new Set(['arrow', 'board']));
-        expect(f.world.writesTo(f.boardId).map((w) => ('prop' in w ? w.prop : w.op))).toEqual(['locked']);
+        expect(new Set(owners)).toEqual(new Set(['arrow']));
         expect(f.world.writes({ effective: true })).toEqual([]);
     });
 

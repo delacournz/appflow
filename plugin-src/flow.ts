@@ -34,6 +34,7 @@ import { leadRoute, startLabelAnchor, type Exit, type Pt, type Rect, type Route 
 import { clearLabel, labelObstacles, LABEL_PAD, separateLabels, titleTextRect, type GroupObstacle } from './route-avoid';
 import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
+import { sameRoute, type DrawnRoute } from './route-diff';
 import { planRoutes as planRoutesPure, type Endpoints, type Plan } from './route-plan';
 
 const norm = (id: string) => id.replace('-', ':');
@@ -264,14 +265,24 @@ async function writeVector(v: VectorNode, points: readonly Pt[], style: Style, a
     }
     await v.setVectorNetworkAsync({ vertices, segments, regions: [] });
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
-    v.x = at.x;
-    v.y = at.y;
+    if (v.x !== at.x) v.x = at.x;
+    if (v.y !== at.y) v.y = at.y;
 }
 
 function centre(node: SceneNode & LayoutMixin, anchor: Pt): void {
     const at = toLocal(node.parent ?? figma.currentPage, { x: anchor.x - node.width / 2, y: anchor.y - node.height / 2 });
-    node.x = at.x;
-    node.y = at.y;
+    if (node.x !== at.x) node.x = at.x;
+    if (node.y !== at.y) node.y = at.y;
+}
+
+/** The route points and start dot as currently drawn, in page coordinates; chevron sub-paths (round caps) are left out. */
+function drawnRouteOf(parts: { vector: VectorNode; dot: EllipseNode }): DrawnRoute | null {
+    const net = parts.vector.vectorNetwork;
+    const t = parts.vector.absoluteTransform;
+    if (!net || !t) return null;
+    const points = net.vertices.filter((v) => v.strokeCap !== 'ROUND').map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+    const d = rectOf(parts.dot);
+    return { points, dot: { x: d.x + d.width / 2, y: d.y + d.height / 2 } };
 }
 
 async function labelFont(): Promise<FontName> {
@@ -359,9 +370,11 @@ async function partsOf(meta: ArrowMeta): Promise<{ vector: VectorNode; dot: Elli
     return { vector, dot, label };
 }
 
-/** Draws a route. With group obstacles, the label is re-centred clear of box strokes and titles; returns why when it cannot be. */
-async function applyRoute(parts: { vector: VectorNode; dot: EllipseNode; label: FrameNode }, route: Route, style: Style, groups: readonly GroupObstacle[] = []): Promise<string | null> {
-    await writeVector(parts.vector, route.points, style);
+/**
+ * Places a route's dot and label. The line itself is written once, by `drawChevrons`, after the labels have settled.
+ * With group obstacles, the label is re-centred clear of box strokes and titles; returns why when it cannot be.
+ */
+async function applyRoute(parts: { dot: EllipseNode; label: FrameNode }, route: Route, groups: readonly GroupObstacle[] = []): Promise<string | null> {
     centre(parts.dot, route.dot);
     const size = { width: parts.label.width, height: parts.label.height };
     const anchor = startLabelAnchor(route, size);
@@ -523,7 +536,7 @@ export const connect: Handler = async (args) => {
         await setLabelText(parts.label, label);
         parts.vector.name = `Arrow · ${label}`;
     }
-    const blocked = await applyRoute(parts, route, style, groups);
+    const blocked = await applyRoute(parts, route, groups);
     const fixedLabels = (await Promise.all(existing.filter((a) => a !== match).map((a) => partsOf(a.meta)))).flatMap((p) => (p ? [p.label] : []));
     const crowded = (await separateBoardLabels([{ id: 'new', route, label: parts.label }], fixedLabels, groups)).length > 0;
     await drawChevrons([{ vector: parts.vector, route }], [...fixedLabels, parts.label], style);
@@ -584,15 +597,25 @@ export async function boardsFor(args: JsonObject): Promise<Board[]> {
 }
 
 /** Redraws the arrows of the given boards from the current screen and trigger positions. Shared by reroute_flow and the grid tools. */
-export async function rerouteBoards(boards: Board[], only: Set<string> | null = null): Promise<JsonObject> {
+export type RerouteOptions = {
+    /** Redraw every planned arrow even when it already matches its plan (reroute_flow `full`). */
+    force?: boolean;
+};
+
+/**
+ * Plans every arrow, then writes only those whose drawn route differs from the plan (`changed`); the rest count
+ * as `unchanged` and act as fixed obstacles for label separation. `rerouted` and `reroutedIds` list the changed ones.
+ */
+export async function rerouteBoards(boards: Board[], only: Set<string> | null = null, options: RerouteOptions = {}): Promise<JsonObject> {
     const rerouted: string[] = [];
+    let unchanged = 0;
     const backwards: JsonObject[] = [];
     const deleted: JsonObject[] = [];
     const errors: JsonObject[] = [];
     const warnings: JsonObject[] = [];
     let obstacleCount = 0;
     for (const board of boards) {
-        board.node.locked = true;
+        if (!board.node.locked) board.node.locked = true;
         if (board.recovered) warnings.push({ boardId: board.node.id, warning: board.recovered });
         const entries = listArrows(board);
         await migrateLabels(board, entries.map((e) => e.meta));
@@ -624,7 +647,12 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
                 errors.push({ arrowGroupId: l.entry.group.id, error: 'vector, dot or label is missing from the arrow group' });
                 continue;
             }
-            const blocked = await applyRoute(parts, plan.route, board.meta.arrowStyle, groups);
+            if (!options.force && sameRoute(drawnRouteOf(parts), plan.route)) {
+                unchanged++;
+                kept.push(parts.label);
+                continue;
+            }
+            const blocked = await applyRoute(parts, plan.route, groups);
             if (blocked) warnings.push({ arrowGroupId: l.entry.group.id, label: l.entry.meta.label, warning: `label overlaps a group box: ${blocked}` });
             rerouted.push(l.entry.group.id);
             drawn.push({ id: l.entry.group.id, route: plan.route, label: parts.label, vector: parts.vector });
@@ -637,14 +665,14 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         await drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle);
         raiseArrows(board);
     }
-    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
+    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
 }
 
 export const rerouteFlow: Handler = async (args) => {
     const only = Array.isArray(args.arrowIds) ? new Set(args.arrowIds.filter((x): x is string => typeof x === 'string').map(norm)) : null;
     const boards = await boardsFor(args);
     if (!boards.length) return fail('No adopted boards on this page. Run adopt_board first, or pass boardId.');
-    return ok(await rerouteBoards(boards, only));
+    return ok(await rerouteBoards(boards, only, { force: args.full === true }));
 };
 
 type Reason = 'no-arrowhead' | 'tail-outside-board' | 'no-source-screen' | 'no-target-screen' | 'ambiguous-source' | 'ambiguous-target' | 'same-screen' | 'incomplete-group' | 'no-start-dot' | 'no-label';
