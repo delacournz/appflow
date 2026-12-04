@@ -1,11 +1,21 @@
 ---
 name: flow-layout
-description: Lay out screen flows in Figma so they read left to right, with no arrows pointing or running back on themselves. Use before placing, moving or copying screens or drawing flow arrows. Use the board tools (adopt_board, move_screen, duplicate_screen, connect, reroute_flow) instead of hand-drawing vectors, and finish with lint_flow_layout and describe_board.
+description: Lay out screen flows in Figma so they read left to right, with no arrows pointing or running back on themselves. Use before placing, moving or copying screens or drawing flow arrows. Use the board tools (adopt_board, move_screen, duplicate_screen, connect, reroute_flow) instead of hand-drawing vectors, and finish with lint_flow_layout (ids of what you changed) and describe_board.
 ---
 
 # Flow layout: read left to right
 
 A flow board should read like a sentence: start at the top left, follow the main path to the right, and drop to a new row for branches. A reader should never have to follow an arrow backwards.
+
+## Change only what the request needs
+
+Every board tool plans globally and writes minimally: it rewrites only the screens, arrows and boxes whose geometry or data changes. Keep that true of your own calls.
+
+- Don't compact, regroup, re-adopt, restyle, re-sync or reroute screens the request doesn't concern. Never run a board-wide tool as a tidy-up.
+- Read `touched` (`{ screens, arrows, groups, boardResized, rippled }`) in every mutating reply. If it is bigger than the request implies, stop and tell the user before the next call.
+- Preview risky moves (`move_screen`, `insert_columns`, `insert_rows`, `compact_board`, `create_flow_group`) with `dryRun: true`: it returns the planned `touched` and writes nothing.
+- `rippled` lists arrows that were re-planned because a change made them clash. Report them to the user.
+- Stale screens elsewhere on the board are reported with `fixed: false` and left alone. Tell the user; fix them with `repair_board` or `reroute_flow { full: true }` only when they agree.
 
 ## Workflow
 
@@ -23,16 +33,16 @@ Use the tools in this order. Don't draw arrows or move screens with `use_figma` 
    ```
 
 4. **Place screens.**
-   - `move_screen` moves a screen into a cell, together with its route text and badge, and reroutes its arrows. Use `swap: true` to trade two cells.
-   - `insert_columns` or `insert_rows` make room, and `compact_board` closes up gaps.
+   - `move_screen` moves a screen into a cell, together with its route text and badge, and reroutes its arrows (only those it affects). Use `swap: true` to trade two cells.
+   - `insert_columns` or `insert_rows` make room, and `compact_board` closes up gaps (the only tool that shrinks the board; use it only when the user asks or the request is to tidy).
    - `duplicate_screen` adds a copy of a screen for another state. It can also change the screen's banner.
    - Never copy a screen in Figma by hand. A hand copy keeps the original's flow data and points at the wrong route text and badge.
 5. **Connect.**
    - `connect({ from, to, trigger, label })` draws the arrow from the triggering control and points the trigger's prototype at the target.
    - Leave out `trigger` only for automatic transitions (a webhook, a timer, a redirect).
    - Use `exit: 'bottom'` for a target below and to the right when the gutter between them is busy.
-6. **Reroute.** After any move outside these tools, run `reroute_flow`.
-7. **Check.** Run `lint_flow_layout`, then `describe_board`, then one screenshot of the board region. Stop when all three are clean.
+6. **Reroute.** The board tools reroute their own arrows, so don't follow them with `reroute_flow`. Run `reroute_flow` (incremental: redraws only arrows whose route changed, keeping drawn lanes) after edits made outside the tools. Target with `reroute_flow { arrowIds }`. Use `full: true` (redraw and repair everything) only when the user asks, or after `repair_board` or a stale report.
+7. **Check.** Run `lint_flow_layout { ids }` with the screens and arrows you changed, then `describe_board`, then one screenshot of the board region. Both tools are read-only. Stop when all three are clean for what you changed.
 
 ## Data model
 
@@ -71,15 +81,15 @@ Long runs carry direction chevrons: small V marks in the arrow's own vector, poi
 10. **Arrows into one target merge.** Each runs into one shared trunk lane in the gutter before the target, then one shared final run into the left edge, so the heads coincide. Merged runs are not `lines-overlap`. Labels sit on each arrow's own first segment next to its source, never on shared runs.
 11. **Start only on a bottom or right edge; end only on a left or top edge.** A target in the same column that is not directly below (above it, far below it, or to the left) is reached by leaving the source's bottom (at the trigger's x, else the centre), dropping into the row gap below the source, running left along the gap into the gutter left of the target, running up or down to the target's middle and entering its left edge.
 12. **Arrows and prototype agree.** Prototype links don't need arrows; only a trigger whose arrow and prototype disagree is an error. A triggered arrow's trigger navigates to the arrow's target (`prototype-mismatch`, an error). A NAVIGATE reaction between two board screens with no arrow (`prototype-without-arrow`) and an arrow with no trigger whose source has no frame-level AFTER_TIMEOUT or reaction to its target (`auto-arrow-no-prototype`) are informational: they never fail `passed`. Back links like Close, Go to wallet and Edit may stay prototype-only. Overlays, back actions and other pages are ignored. Tab bars are exempt (a layer named tab bar, bottom nav or navigation bar, or a reaction to a tab root). Fix a mismatch by pointing the reaction or reconnecting the arrow with `connect`, never by deleting the arrow.
-13. **Arrows from one dot fork.** Arrows that leave the same dot (one source with several auto arrows, or one control with several targets) for different targets must not share a first run. Each keeps a short stub (about 8 to 24 px) from the dot, turns to a row of its own, 48 px from the next (above the centre for arrows that go up, below it for arrows that go down; a straight arrow keeps the centre row), and runs along that row to its lane. The branch whose lane is furthest out takes the outermost row, so branches never cross. Each label sits on its own branch row, never on the shared stub. Branches stay separate until the shared trunk of rule 10 at the target. Two arrows from one dot that share more than 48 px of their first run to different targets are a `shared-start` error: reroute with `reroute_flow`.
+13. **Arrows from one dot fork.** Arrows that leave the same dot (one source with several auto arrows, or one control with several targets) for different targets must not share a first run. Each keeps a short stub (about 8 to 24 px) from the dot, turns to a row of its own, 48 px from the next (above the centre for arrows that go up, below it for arrows that go down; a straight arrow keeps the centre row), and runs along that row to its lane. The branch whose lane is furthest out takes the outermost row, so branches never cross. Each label sits on its own branch row, never on the shared stub. Branches stay separate until the shared trunk of rule 10 at the target. Two arrows from one dot that share more than 48 px of their first run to different targets are a `shared-start` error: reroute those arrows with `reroute_flow { arrowIds }`.
 
 ## Grid
 
 - Use a fixed grid: one column per screen (screen width + a 300 px gutter) and one row per screen height + about 260 px for the route text and arrows.
-- Never edit the board's pitch data by hand: cells are re-derived from positions and screens would stack. If the stored pitch no longer matches where the screens sit, `reroute_flow` repairs a uniform board from the positions or stops with `pitch-mismatch`; restore the board instead of forcing it.
+- Never edit the board's pitch data by hand: cells are re-derived from positions and screens would stack. If the stored pitch no longer matches where the screens sit, `reroute_flow { full: true }` repairs a uniform board from the positions or stops with `pitch-mismatch`; restore the board instead of forcing it.
 - Start the main path in the top-left cell. Put entry points (where the user arrives from) in the first column.
 - When a branch needs room, push the later columns right. Grow the board to fit. Don't squeeze a screen into a gap on the left.
-- After moving screens, close up any empty rows and columns the move leaves behind.
+- Empty rows and columns a move leaves behind are harmless. Close them with `compact_board` only when the user asks.
 - On a grouped board (`reroute_flow { spacing: "grouped" }`) there is no single grid: each group, nested ones included, has its own grid (same pitch, own origin), and ungrouped screens share the board grid. `col` and `row` are local to a screen's grid, so screens in different groups need not share rows or columns. `move_screen` moves within the grid (with `group` it moves into that group's grid), `insert_rows`/`insert_columns` take `groupId` and shift only that grid, `compact_board` compacts each grid. A screen off its grid's pitch is an `off-grid` lint error: fix with `move_screen`. `describe_board` shows one table per grid with its origin.
 
 ## Groups
@@ -87,10 +97,10 @@ Long runs carry direction chevrons: small V marks in the arrow's own vector, poi
 Wrap related screens (a feature, a sub-flow such as "Passkeys" or "Device signing") in a labelled box so the board reads when zoomed out. Group when 2+ screens form a named unit; do not box every screen.
 
 - `create_flow_group { name, screenIds | cells }` (defaults to the selection), `update_flow_group { groupId, name?, add?, remove?, parentId?, style? }`, `delete_flow_group { groupId }` (screens stay). `move_screen` and `duplicate_screen` take `group` to join or leave one; a duplicate joins its source's group.
-- Spacing and refit are automatic. By default spacing is uniform: one column pitch and one row pitch for the whole board, grown to fit the widest group boundary (title bar, 12 px line, 160 px padding), so every column shares one x and every row one y and all gaps are equal. `reroute_flow { spacing: "banded" }` switches to per-region extras instead (`"uniform"` switches back and clears them). Screens shift to make room, and every box refits when screens are added, moved or removed, then arrows reroute. Never hand-size or hand-move a box, never edit the gaps yourself.
+- Spacing and refit are automatic. By default spacing is uniform: one column pitch and one row pitch for the whole board, grown to fit the widest group boundary (title bar, 12 px line, 160 px padding), so every column shares one x and every row one y and all gaps are equal. `reroute_flow { spacing: "banded" }` switches to per-region extras instead (`"uniform"` switches back and clears them). Screens shift to make room, and a box refits only when a screen in it is added, moved or removed (and, on grouped boards, neighbours it pushes), then the affected arrows reroute. Other boxes stay as they are. Never hand-size or hand-move a box, never edit the gaps yourself.
 - Grouped spacing: groups stay where they are. A box that grows pushes neighbouring groups right or down (never up or left); a nested group moves with its parent. Convert with `reroute_flow { spacing: "grouped", dryRun: true }` first: it reports the grids and the planned moves. Screens on their group's pitch stay; a member that banded gaps left off the pitch snaps once to the nearest free cell (ties go right, then down). Adding a screen to a group keeps it in place (cell taken from its position); one that is off the pitch snaps and is reported in `snapped`. Grouped boards cannot go back to uniform or banded.
 - Never draw boxes by hand and never use `group_screens` for this (it breaks prototype Play). Screens stay top-level frames.
-- Arrow lines may cross only the boxes of groups that hold their source or target. Long arrows travel the gutters between groups and drop down the channel beside the target's group, never through another group. The router does this automatically; fix any remaining `line-crosses-group` (an error) by moving screens or groups, then `reroute_flow`. A box and its title never cross screens, route text, badges, arrow labels or other boxes.
+- Arrow lines may cross only the boxes of groups that hold their source or target. Long arrows travel the gutters between groups and drop down the channel beside the target's group, never through another group. The router does this automatically; fix any remaining `line-crosses-group` (an error) by moving screens or groups (the tool reroutes its own arrows). A box and its title never cross screens, route text, badges, arrow labels or other boxes.
 - One level of nesting: a child group sits fully inside a parent (`parentId`). A child of a child is rejected.
 - Delivery scope: mark what is being built now with `scope: "in-scope"` (solid green box). Mark what is designed but not built until a later milestone with `scope: { kind: "deferred", milestone: "M3", note? }` (dashed orange box and a `Deferred` tag in the title bar). Set it on `create_flow_group` or `update_flow_group`; `scope: null` clears it. A child group with no scope inherits its parent's. Members' badges read `Deferred`, or `Built · Deferred` / `Drift · Deferred`. `describe_board` shows the scope in `groups[].scope` and `groupTree`, and `deferred: true` on those screens. Never draw your own "not building" labels.
 - A tool says the board background is missing (someone deleted it): run `repair_board` (dry run first). Never redraw the background by hand.
@@ -107,7 +117,7 @@ The rules cover forward flow. When a screen returns the user to an earlier step 
 
 ## Checklist before you finish
 
-1. Run `lint_flow_layout` on the page or the board. Fix every `points-left` and `runs-left` issue by moving screens with `move_screen`, and every `layoutIssues` entry by fixing group membership with `update_flow_group` (boxes refit themselves), then run it again.
+1. Run `lint_flow_layout { ids }` with the screens and arrows you changed (it also reports `globalErrorCount`, errors elsewhere that you leave alone and mention to the user). Fix every `points-left` and `runs-left` issue by moving screens with `move_screen`, and every `layoutIssues` entry by fixing group membership with `update_flow_group` (boxes refit themselves), then run it again. Both checks are read-only: they never fix anything.
 2. Run `describe_board` and fix every item under `issues`: stale screen data, two screens in one cell, missing endpoints.
 3. Take one screenshot of the board region (`get_screenshot` with `nodeIds` or `region`). Check that nothing sits on a label, that no two arrows share an arrowhead, that crossings happen only where they can't be avoided, and that the main path is a single row.
-4. Report which screens moved, any arrow you could not make point forwards, and any crossing that remains.
+4. Report which screens moved (from `touched`), any arrow you could not make point forwards, and any crossing that remains.

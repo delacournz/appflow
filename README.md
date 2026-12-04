@@ -47,9 +47,11 @@ Screens stay top-level frames so prototype Play and flow starting points work. A
    r2 | Couldn't   | Expired        | Bastion·new link
    ```
 
-4. **Place screens.** `move_screen` (with `swap`), `insert_columns` / `insert_rows`, `compact_board`, and `duplicate_screen` for state copies.
+4. **Place screens.** `move_screen` (with `swap`), `insert_columns` / `insert_rows`, `compact_board`, and `duplicate_screen` for state copies. Each reroutes its own arrows and rewrites only what changed; read `touched` in the reply and preview with `dryRun`.
 5. **Connect.** `connect({ from, to, trigger, label })`. Leave out `trigger` only for automatic transitions (timer, webhook, redirect).
-6. **Check.** `lint_flow_layout`, `describe_board`, one screenshot. Done when all three are clean.
+6. **Check.** `lint_flow_layout { ids }` for what you changed, `describe_board`, one screenshot. Done when all three are clean.
+
+Change only what the request needs: every mutating reply carries `touched: { screens, arrows, groups, boardResized, rippled }`. If it is larger than the request implies, stop and tell the user.
 
 The full rules are in the `flow-layout` skill (`skill://appflow/flow-layout/SKILL.md`).
 
@@ -72,16 +74,16 @@ The `verify-built` skill compares each screen's route code and the running app w
 | `create_board` | Empty board: heading, background sized for cols × rows, and an arrows frame kept above the screens. Copies styles from an existing board on the page. |
 | `adopt_board` | Makes a hand-built board manageable: infers the grid, records each screen, and groups each arrow with its start dot and label, linked to its screens and trigger. |
 | `describe_board` | The board as text: ASCII grid with build marks (✓ built, ~ drift, · not built), screens with routes and status, arrows, flow groups as a tree, and issues. |
-| `move_screen` | Moves a screen (with route and badge) to a cell, or swaps two. Grows the board and reroutes arrows. |
-| `insert_columns` / `insert_rows` | Shift later columns right or rows down to make room. |
-| `compact_board` | Closes empty columns and rows and shrinks the board. |
+| `move_screen` | Moves a screen (with route and badge) to a cell, or swaps two. Reroutes only its own arrows. Grows the board, never shrinks it. `dryRun` returns the planned `touched`. |
+| `insert_columns` / `insert_rows` | Shift later columns right or rows down to make room. `dryRun` supported. |
+| `compact_board` | Closes empty columns and rows and shrinks the board (the only tool that shrinks it). `dryRun` supported. |
 | `duplicate_screen` | Copies a screen into a free cell for another state, optionally changing its banner. The copy starts Not built. |
 | `connect` | Draws an arrow from the triggering control and points its prototype at the target. |
-| `reroute_flow` | Redraws arrows from current positions after moves outside the board tools. Reports backwards and dangling arrows. |
-| `create_flow_group` / `update_flow_group` / `delete_flow_group` | Labelled box (stroked rectangle plus bold title) around a set of screens, one level of nesting. Boundaries widen and boxes refit automatically when screens are added, moved or removed. |
+| `reroute_flow` | Incremental by default: redraws only arrows whose route changed, keeping drawn lanes; `arrowIds` targets some. Use after edits outside the board tools. `full: true` redraws and repairs everything (on request, or after `repair_board`). Reports backwards and dangling arrows. |
+| `create_flow_group` / `update_flow_group` / `delete_flow_group` | Labelled box (stroked rectangle plus bold title) around a set of screens, one level of nesting. Boundaries widen and a box refits when its screens change; other boxes stay put. `dryRun` supported on create. |
 | `repair_board` | Rebuilds a deleted board background and relinks its screens, arrows and groups. |
 | `adopt_flow_groups` | Converts hand-drawn boxes and Section Heading instances into flow groups. Dry run by default. |
-| `lint_flow_layout` | Reports arrows whose head points left or whose path runs left, and flow group boxes that cross screens, labels or each other. |
+| `lint_flow_layout` | Reports arrows whose head points left or whose path runs left, and flow group boxes that cross screens, labels or each other. `ids` limits it to those screens and arrows and adds `globalErrorCount` for the rest. Read-only. |
 | `set_screen_status` | Records `built` / `drift` / `not-built` and shows the badge. Follow `verify-built` first. |
 | `badge_screens` | Adds or refreshes the badge on every screen of a board. |
 | `ungroup_screens` | Migrates older boards whose screens sit in `Screen · …` groups back to top-level frames. |

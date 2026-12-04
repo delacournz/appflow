@@ -30,6 +30,14 @@ Code is the source of truth. Figma variables, text styles and component variants
 4. **Confirm.** Run the dry run again. Only `?` orphans should be left. If creates or updates remain, read the errors and fix the cause (a mapping, a font, a layer name).
 5. **Orphans.** Report them. Pass `prune: true` only when the user says to delete those exact items. Figma-only components and axes are never deleted.
 
+## Change only what the diff says
+
+Syncs are diff-based: the plan lists only items that differ from code, and apply writes only those ops. Keep it that way.
+
+- Always dry run first and apply only what the plan lists. Re-sync a kind (tokens, text styles, components) only when its code source changed.
+- Never prune unasked: orphans stay until the user names them.
+- Don't touch the board or screens as part of a sync.
+
 ## Rules
 
 - Never pass `prune: true` without the user's explicit say-so.
