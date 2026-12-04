@@ -270,15 +270,8 @@ function shiftOffTitles(
  * that cannot move (straight, fanned, title-shifted) stay; the arrow they collide with moves instead. Mutates `routes`.
  */
 function separateLines(routes: Routed[], builders: (((lane: number) => Routed) | null)[], titles: readonly Rect[], edges: readonly Edge[]): void {
-    const cost = (i: number, pts: readonly Pt[]): number => {
-        let c = 100 * titleHitCount(pts, titles) + (edges.length && laneConflicts(pts, edges) ? 50 : 0);
-        routes.forEach((o, j) => {
-            if (j === i || !o.ok) return;
-            if (sharedRunLength(pts, o.points) > 1) c += 1000;
-            else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
-        });
-        return c;
-    };
+    const terms: CostTerms = { screens: [], except: [], titles, edges };
+    const cost = (i: number, pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
     for (let pass = 0; pass < 3; pass++) {
         let moved = false;
         routes.forEach((r, i) => {
@@ -331,18 +324,9 @@ function separateFans(
     for (const [g, idx] of ordered) {
         const members = new Set(idx);
         for (const i of idx) pending.delete(i);
-        const costOf = (rs: Routed[]): number =>
-            rs.reduce((sum, r, n) => {
-                if (!r.ok) return sum;
-                let c = 100 * titleHitCount(r.points, titles) + (edges.length && laneConflicts(r.points, edges) ? 50 : 0);
-                routes.forEach((o, j) => {
-                    if (members.has(j) || pending.has(j) || !o.ok) return;
-                    if (sharedRunLength(r.points, o.points) > 1) c += 1000;
-                    else if (crowdedRunLength(r.points, o.points, LANE_STEP) > 0) c += 0.5;
-                });
-                void n;
-                return sum + c;
-            }, 0);
+        const terms: CostTerms = { screens: [], except: [], titles, edges };
+        const outside = routes.flatMap((o, j): CostOther[] => (members.has(j) || pending.has(j) ? [] : [{ route: o }]));
+        const costOf = (rs: Routed[]): number => rs.reduce((sum, r) => sum + (r.ok ? lineCost(r.points, terms, outside) : 0), 0);
         const base = shifts.get(g) ?? 0;
         let best: { rs: Routed[]; c: number } | null = null;
         for (let k = 0; k <= MAX_NUDGE; k++) {
@@ -356,6 +340,30 @@ function separateFans(
 }
 
 const SCREEN_COST = 10_000;
+
+/** What a planner pass weighs a candidate line against; see `lineCost`. */
+type CostTerms = { screens: readonly Rect[]; except: readonly Rect[]; titles: readonly Rect[]; edges: readonly Edge[] };
+type CostOther = { route: Routed; ignore?: { v?: number; h?: number } };
+
+/**
+ * The one cost every planner pass scores a candidate line `pts` with, highest weight first: a screen crossed (other than
+ * `except`), a shared collinear run with another line, a title hit, a lane along a group stroke, crowding. `others` are the
+ * lines it is weighed against; `ignore` leaves out a deliberately merged trunk and final run.
+ */
+function lineCost(pts: readonly Pt[], terms: CostTerms, others: Iterable<CostOther>): number {
+    let c = SCREEN_COST * screensCrossed(pts, terms.screens, terms.except) + 100 * titleHitCount(pts, terms.titles) + (terms.edges.length && laneConflicts(pts, terms.edges) ? 50 : 0);
+    for (const { route: o, ignore } of others) {
+        if (!o.ok) continue;
+        if (sharedRunLength(pts, o.points, ignore ?? {}) > 1) c += 1000;
+        else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
+    }
+    return c;
+}
+
+/** Every route except index `i`, as cost partners. */
+function* othersOf(routes: readonly Routed[], i: number): Iterable<CostOther> {
+    for (let j = 0; j < routes.length; j++) if (j !== i) yield { route: routes[j] as Routed };
+}
 
 /**
  * A line that passes through a screen other than its source and target (a straight run across occupied cells, or a long
@@ -378,15 +386,8 @@ function detourAroundScreens(
         const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
         if (target.x < source.x + source.width) return;
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
-        const cost = (pts: readonly Pt[]): number => {
-            let c = SCREEN_COST * screensCrossed(pts, screens, [source, target]) + 100 * titleHitCount(pts, titles) + (edges.length && laneConflicts(pts, edges) ? 50 : 0);
-            routes.forEach((o, j) => {
-                if (j === i || !o.ok) return;
-                if (sharedRunLength(pts, o.points) > 1) c += 1000;
-                else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
-            });
-            return c;
-        };
+        const terms: CostTerms = { screens, except: [source, target], titles, edges };
+        const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
         const bands: number[] = [];
         for (let k = 0; k <= 8; k++) bands.push(target.y - 72 - 32 - k * LANE_STEP);
         for (let k = 0; k <= 8; k++) bands.push(target.y + target.height + 24 + k * LANE_STEP);
@@ -430,15 +431,8 @@ function clearGapRuns(
         if (!r.ok || (r.kind !== 'around' && r.kind !== 'backwards')) return;
         const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
-        const cost = (pts: readonly Pt[]): number => {
-            let c = SCREEN_COST * screensCrossed(pts, screens, [source, target]) + 100 * titleHitCount(pts, titles) + (edges.length && laneConflicts(pts, edges) ? 50 : 0);
-            routes.forEach((o, j) => {
-                if (j === i || !o.ok) return;
-                if (sharedRunLength(pts, o.points) > 1) c += 1000;
-                else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
-            });
-            return c;
-        };
+        const terms: CostTerms = { screens, except: [source, target], titles, edges };
+        const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
         let best: { route: Routed; c: number; gapY: number } | null = null;
         const base = source.y + source.height + BACKWARDS_DROP;
         for (let k = 0; k <= GAP_RUN_STEPS && (!best || best.c >= 1); k++) {
@@ -506,18 +500,14 @@ function joinPass(
             let total = 0;
             for (const i of ordered) {
                 const { source, trigger } = (items[i] as (typeof items)[number]).ends;
+                const terms: CostTerms = { screens, except: [source, target], titles, edges };
                 const cost = (pts: readonly Pt[]): number => {
-                    let c = SCREEN_COST * screensCrossed(pts, screens, [source, target]) + 100 * titleHitCount(pts, titles) + (edges.length && laneConflicts(pts, edges) ? 50 : 0);
-                    const against = (o: Routed, ignore: { v?: number; h?: number }) => {
-                        if (!o.ok) return;
-                        if (sharedRunLength(pts, o.points, ignore) > 1) c += 1000;
-                        else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
-                    };
+                    const against: CostOther[] = [];
                     routes.forEach((o, j) => {
-                        if (j !== i && !members.has(j) && !pending.has(j)) against(o, {});
+                        if (j !== i && !members.has(j) && !pending.has(j)) against.push({ route: o });
                     });
-                    for (const [j, o] of trial) if (j !== i) against(o, { v: trunkX, h: ey });
-                    return c;
+                    for (const [j, o] of trial) if (j !== i) against.push({ route: o, ignore: { v: trunkX, h: ey } });
+                    return lineCost(pts, terms, against);
                 };
                 const around = relation(source, target) !== 'right';
                 const plain = around ? routeViaGap(source, target, trigger, gutter, 0, { laneX: trunkX, shared: true, ...(relation(source, target) === 'left' ? { kind: 'backwards' as const, backwards: true } : {}) }) : routeJoin(source, target, trigger, trunkX, null);
