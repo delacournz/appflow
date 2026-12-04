@@ -17,7 +17,8 @@ import { loadScreens } from './board-ops';
 import { connect, loadBoard, raiseArrows, rerouteBoards, rerouteFlow } from './flow';
 import { createFlowGroup, refitGroups } from './flow-groups';
 import { lintFlowLayout } from './flowlint';
-import { moveScreen } from './gridtools';
+import { compactBoard, insertColumns, moveScreen } from './gridtools';
+import { rerouteFlowWithGroups } from './flow-groups';
 import { sharedRunLength } from './route-avoid';
 import { buildFixture, type ArrowFx, type Fixture, type ScreenKey, type Variant } from './test-utils/board-fixture';
 import { drawnPoints } from './test-utils/figma-recorder';
@@ -26,7 +27,7 @@ import type { MainReply } from './types';
 type Phase = 'P2' | 'P3' | 'P4' | 'P5';
 
 /** Phases whose acceptance tests run. Add a phase here when it is implemented. */
-const LIVE: readonly Phase[] = ['P2', 'P3', 'P4'];
+const LIVE: readonly Phase[] = ['P2', 'P3', 'P4', 'P5'];
 
 const live = (phase: Phase): boolean => LIVE.includes(phase) || (process.env.AFMIN_PHASES ?? '').split(',').includes(phase);
 const accept = (phase: Phase, name: string, fn: () => Promise<void>): void => {
@@ -283,6 +284,59 @@ describe('P5 touched report and scope flags', () => {
         f.world.expectUntouched([...f.allScreenIds(), ...nodesOf(f, f.arrows)]);
         expect(typeof reply.globalErrorCount).toBe('number');
         const scoped = new Set([f.screens.E.frameId, ...arrowsTouching(f, 'E').flatMap((a) => [a.groupId, a.vectorId])]);
-        for (const issue of (reply.issues as JsonObject[]).concat(reply.layoutIssues as JsonObject[])) expect(scoped.has(String(issue.id ?? issue.arrowGroupId ?? issue.screenId))).toBe(true);
+        for (const issue of (reply.issues as JsonObject[]).concat(reply.layoutIssues as JsonObject[])) expect(scoped.has(String(issue.id ?? issue.arrowId ?? issue.arrowGroupId ?? issue.screenId))).toBe(true);
+    });
+    accept('P5', 'dryRun on insert_columns, compact_board and create_flow_group writes nothing and reports touched', async () => {
+        for (const variant of ['uniform', 'grouped'] as const) {
+            const f = await fixture(variant);
+            const inserted = touchedOf(resultOf(await insertColumns({ boardId: f.boardId, after: 0, count: 1, dryRun: true })));
+            expect(inserted.screens.length).toBeGreaterThan(0);
+            const compacted = touchedOf(resultOf(await compactBoard({ boardId: f.boardId, dryRun: true })));
+            expect(compacted.rippled).toEqual([]);
+            const created = touchedOf(resultOf(await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId], dryRun: true })));
+            expect(created.screens).toContain(f.screens.F.frameId);
+            expect(f.world.writes()).toEqual([]);
+        }
+    });
+
+    accept('P5', 'insert_columns replies with the screens it shifted and the arrows it redrew', async () => {
+        const f = await fixture('uniform');
+        const dry = touchedOf(resultOf(await insertColumns({ boardId: f.boardId, after: 0, count: 1, dryRun: true })));
+        const real = touchedOf(resultOf(await insertColumns({ boardId: f.boardId, after: 0, count: 1 })));
+        expect(real.screens).toEqual(dry.screens);
+        expect(real.screens).toEqual(sorted(f.touched().screens.map((k) => f.screens[k].frameId)));
+        expect(real.screens).not.toContain(f.screens.A.frameId);
+    });
+
+    accept('P5', 'reroute_flow on a grouped board is diff-only by default and reports touched; full true repaints every arrow', async () => {
+        const f = await fixture('grouped');
+        const none = touchedOf(resultOf(await rerouteFlowWithGroups({ boardId: f.boardId })));
+        expect(none.arrows).toEqual([]);
+        expect(f.world.writes({ effective: true })).toEqual([]);
+        f.world.reset();
+        const full = touchedOf(resultOf(await rerouteFlowWithGroups({ boardId: f.boardId, full: true })));
+        expect(full.arrows).toEqual(sorted(f.arrows.map((a) => a.groupId)));
+    });
+
+    accept('P5', 'a group box that grows over an arrow nobody asked about re-plans that arrow (group tools plan every arrow)', async () => {
+        const f = await fixture('grouped');
+        const idle = f.arrowFx('A', 'B');
+        const net = f.world.node(idle.vectorId);
+        const fr = f.screen('F');
+        net.x = fr.x - 60;
+        net.y = fr.y - 300;
+        net.vectorNetwork = {
+            vertices: [
+                { x: 0, y: 0, strokeCap: 'NONE', strokeJoin: 'MITER', cornerRadius: 20 },
+                { x: 0, y: 600, strokeCap: 'ARROW_LINES', strokeJoin: 'MITER', cornerRadius: 20 },
+            ],
+            segments: [{ start: 0, end: 1 }],
+            regions: [],
+        };
+        f.world.reset();
+        const reply = touchedOf(resultOf(await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId] })));
+        expect(reply.arrows).toContain(idle.groupId);
+        const points = drawnPoints(f.world.node(idle.vectorId));
+        expect(points.every((p) => Math.abs(p.x - (fr.x - 60)) > 1 || p.y < fr.y - 400 || p.y > fr.y + 800)).toBe(true);
     });
 });

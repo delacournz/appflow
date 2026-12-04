@@ -7,6 +7,7 @@ import { fitRoute } from './anatomy';
 import { badgeName } from './screen-status';
 import { ARROW_KEY, BOARD_KEY, FLOW_NAMESPACE, SCREEN_KEY, parseBoardMeta, parseScreenMeta, type ScreenMeta } from './flowmeta';
 import type { Rect } from './rect';
+import { emptyTouched, touchedJson, type Touched } from './touched';
 import { checkGroupArg, groupGrids, joinAndRefit, loadGroups } from './flow-groups';
 import { fail, ok, str, type Handler } from './types';
 
@@ -238,15 +239,18 @@ export const duplicateScreen: Handler = async (args) => {
     const bannerUpdated = banner ? await updateBanner(copy, banner) : false;
 
     const bounds = rectOf(boardNode);
+    let resized = false;
     const grown = growBounds(bounds, [target, ...[label, routeText].flatMap((t) => (t ? [rectOf(t)] : []))], board.margin);
     if (grown.x !== bounds.x || grown.y !== bounds.y || grown.width !== bounds.width || grown.height !== bounds.height) {
         if (!('resize' in boardNode)) return fail(`The board ${boardNode.name} cannot be resized.`);
         boardNode.x += grown.x - bounds.x;
         boardNode.y += grown.y - bounds.y;
         boardNode.resize(grown.width, grown.height);
+        resized = true;
     }
 
     const refit = await joinAndRefit(meta.boardId, copy.id, flowGroupId);
+    const touched: Touched = refit && 'touched' in refit ? { ...refit.touched, screens: [...new Set([copy.id, ...refit.touched.screens])], boardResized: resized || refit.touched.boardResized } : { ...emptyTouched(), screens: [copy.id], boardResized: resized };
     return ok({
         id: copy.id,
         name: copy.name,
@@ -258,6 +262,7 @@ export const duplicateScreen: Handler = async (args) => {
         badgeId: badgeCopy?.id ?? null,
         bannerUpdated,
         flowGroupId,
-        ...(refit ? { groups: refit } : {}),
+        ...(refit ? { groups: 'summary' in refit ? refit.summary : refit } : {}),
+        touched: touchedJson(touched),
     });
 };

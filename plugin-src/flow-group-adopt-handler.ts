@@ -9,6 +9,7 @@ import { boardsFor, rectOf, sceneById, type Board } from './flow';
 import { createGroupsBatch, type GroupSpec } from './flow-groups';
 import { planAdopt, type AdoptPlan, type Candidate, type PlannedGroup } from './flow-group-adopt';
 import type { Rect } from './rect';
+import { emptyTouched, touchedJson } from './touched';
 import { fail, ok, bool, type Handler } from './types';
 
 const MAX_DEPTH = 4;
@@ -122,6 +123,7 @@ async function adoptBoard(board: Board, dryRun: boolean, removeOld: boolean): Pr
         errors: batch.errors,
         removed,
         ...(batch.fit ? { issues: json(batch.fit.issues), nesting: json(batch.fit.nesting) } : {}),
+        touched: touchedJson(batch.touched ?? emptyTouched()),
     };
 }
 

@@ -1,3 +1,4 @@
+import { emptyTouched, touchedJson } from './touched';
 import type { JsonObject, JsonValue } from '../shared/protocol';
 import { assignScreenTexts, extrasFor, inferGrid, longestSegmentMid, matchTrigger, modeOf, type TriggerCandidate } from './adopt';
 import { boardMissingMessage } from './board-missing';
@@ -606,6 +607,7 @@ export const connect: Handler = async (args) => {
         backwards: route.backwards,
         updated: !!match,
         rippled,
+        touched: touchedJson({ ...emptyTouched(), arrows: [...new Set([group.id, ...rippled])].sort(), rippled: [...rippled].sort() }),
         ...(blocked || crowded || mine.warning || board.recovered
             ? { warnings: [...(board.recovered ? [board.recovered] : []), ...(blocked ? [`label overlaps a group box: ${blocked}`] : []), ...(crowded ? ['label overlaps another arrow label and no spot on its path is clear'] : []), ...(mine.warning ? [mine.warning] : [])] }
             : {}),
@@ -701,7 +703,8 @@ export const rerouteFlow: Handler = async (args) => {
     const only = Array.isArray(args.arrowIds) ? new Set(args.arrowIds.filter((x): x is string => typeof x === 'string').map(norm)) : null;
     const boards = await boardsFor(args);
     if (!boards.length) return fail('No adopted boards on this page. Run adopt_board first, or pass boardId.');
-    return ok(await rerouteBoards(boards, only, { force: args.full === true }));
+    const reply = await rerouteBoards(boards, only, { force: args.full === true });
+    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...(reply.changed as string[])].sort(), rippled: [...(reply.rippled as string[])].sort() }) });
 };
 
 type Reason = 'no-arrowhead' | 'tail-outside-board' | 'no-source-screen' | 'no-target-screen' | 'ambiguous-source' | 'ambiguous-target' | 'same-screen' | 'incomplete-group' | 'no-start-dot' | 'no-label';

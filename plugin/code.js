@@ -2534,7 +2534,28 @@ ${logs.join(`
   }
 
   // plugin-src/board-ops.ts
-  var writeScreen = (node, meta) => node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+  var newDirty = (seed = {}) => ({
+    screens: new Set(seed.screens ?? []),
+    arrows: new Set(seed.arrows ?? []),
+    groups: new Set(seed.groups ?? [])
+  });
+  function arrowScope(board, dirty) {
+    if (!dirty)
+      return null;
+    const out = new Set(dirty.arrows);
+    for (const a of listArrows(board))
+      if (dirty.screens.has(a.meta.from) || dirty.screens.has(a.meta.to))
+        out.add(a.group.id);
+    return out;
+  }
+  function setPluginDataIfChanged(node, key, value, namespace = FLOW_NAMESPACE) {
+    if (node.getSharedPluginData(namespace, key) === value)
+      return false;
+    node.setSharedPluginData(namespace, key, value);
+    return true;
+  }
+  var writeScreen = (node, meta) => void setPluginDataIfChanged(node, SCREEN_KEY, JSON.stringify(meta));
+  var writeBoardMeta = (board) => void setPluginDataIfChanged(board.node, BOARD_KEY, JSON.stringify(board.meta));
   function guardPitch(board, entries) {
     const screens = entries.flatMap((e) => {
       const stored = readMeta(e.frame, SCREEN_KEY, parseScreenMeta);
@@ -2552,7 +2573,7 @@ ${logs.join(`
     const base = board.meta.baseColWidth !== undefined && board.meta.baseRowHeight !== undefined && board.meta.baseColWidth <= verdict.pitch.colWidth && board.meta.baseRowHeight <= verdict.pitch.rowHeight;
     const { baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
     board.meta = { ...base ? board.meta : rest, colWidth: verdict.pitch.colWidth, rowHeight: verdict.pitch.rowHeight };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     return { from, to: verdict.pitch };
   }
   var isGrouped = (board) => board.meta.spacing === "grouped";
@@ -2579,7 +2600,7 @@ ${logs.join(`
     const { colExtra: _c, rowExtra: _r, ...rest } = meta;
     return { ...rest, originX: grid.originX, originY: grid.originY, colWidth: grid.colWidth, rowHeight: grid.rowHeight };
   };
-  async function loadScreens(board) {
+  async function loadScreens(board, scope = {}) {
     const parent = board.node.parent;
     if (!parent || !("children" in parent))
       return { screens: [], stale: [] };
@@ -2591,6 +2612,7 @@ ${logs.join(`
     const hasGrid = (stored) => !stored.flowGroupId || layouts.some((g) => g.id === stored.flowGroupId && !!g.layout);
     const screens = [];
     const stale = [];
+    const repairs = (id) => !!scope.full || !!scope.dirty?.screens.has(id);
     for (const entry of collectScreens(parent.children)) {
       const c = entry.frame;
       const stored = readMeta(c, SCREEN_KEY, parseScreenMeta);
@@ -2608,23 +2630,32 @@ ${logs.join(`
           screens.push({ node: c, meta: stored });
         } else {
           const meta = { ...stored, groupId };
-          writeScreen(c, meta);
+          if (repairs(c.id))
+            writeScreen(c, meta);
           screens.push({ node: c, meta });
         }
         continue;
       }
       const cell = grouped && grid ? cellOfIn(grid, rect) : cellOf(rect, board.meta);
       const meta = { ...stored, ...cell, ...assignScreenTexts(rect, texts), groupId, ...await ownBadge(stored, groupId, rect) };
-      writeScreen(c, meta);
-      stale.push({ id: c.id, name: c.name, reason, fixedTo: cell });
+      const fixed = repairs(c.id);
+      if (fixed)
+        writeScreen(c, meta);
+      stale.push({ id: c.id, name: c.name, reason, fixedTo: cell, fixed });
       screens.push({ node: c, meta });
     }
-    await healBadges(screens, collectBadges(parent.children));
+    const unlinked = await healBadges(screens, collectBadges(parent.children), (s) => repairs(s.node.id));
+    for (const s of unlinked) {
+      if (stale.some((x) => x.id === s.node.id))
+        continue;
+      stale.push({ id: s.node.id, name: s.node.name, reason: "its badge is not linked", fixedTo: { col: s.meta.col, row: s.meta.row }, fixed: false });
+    }
     return { screens, stale, ...pitchRepaired ? { pitchRepaired } : {} };
   }
-  async function healBadges(screens, badgeNodes) {
+  async function healBadges(screens, badgeNodes, mayWrite) {
+    const skipped = [];
     if (!badgeNodes.length)
-      return;
+      return skipped;
     const missing = [];
     const claimed = new Set;
     for (const s of screens) {
@@ -2635,19 +2666,25 @@ ${logs.join(`
         missing.push(s);
     }
     if (!missing.length)
-      return;
+      return skipped;
     const links = linkBadges(missing.map((s) => ({ id: s.node.id, name: s.node.name, rect: rectOf(s.node) })), badgeNodes.map((n) => ({ id: n.id, name: n.name, rect: rectOf(n) })), claimed);
     for (const s of missing) {
       const badgeId = links.get(s.node.id);
       if (!badgeId)
         continue;
       s.meta = { ...s.meta, badgeId };
-      writeScreen(s.node, s.meta);
+      if (mayWrite(s))
+        writeScreen(s.node, s.meta);
+      else
+        skipped.push(s);
     }
+    return skipped;
   }
-  async function snapBadges(screens) {
+  async function snapBadges(screens, only = null) {
     let moved = 0;
     for (const s of screens) {
+      if (only && !only.has(s.node.id))
+        continue;
       const badge = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
       if (!badge || !("width" in badge))
         continue;
@@ -2673,8 +2710,10 @@ ${logs.join(`
   function shiftNode(node, dx, dy) {
     if (!node || !("x" in node))
       return;
-    node.x += dx;
-    node.y += dy;
+    if (dx !== 0)
+      node.x += dx;
+    if (dy !== 0)
+      node.y += dy;
   }
   async function shiftScreen(s, dx, dy) {
     if (dx === 0 && dy === 0)
@@ -2699,7 +2738,7 @@ ${logs.join(`
       shiftNode(await sceneById(id), dx, dy);
     await snapBadges([s]);
   }
-  async function applyMoves(board, screens, moves, grids) {
+  async function applyMoves(board, screens, moves, grids, shifted) {
     const out = [];
     for (const m of moves) {
       const s = screens.find((x) => x.node.id === m.id);
@@ -2708,6 +2747,8 @@ ${logs.join(`
       const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, { width: board.meta.screenW, height: board.meta.screenH }) : cellRect2(board.meta, m.to.col, m.to.row);
       const have = rectOf(s.node);
       await shiftScreen(s, want.x - have.x, want.y - have.y);
+      if (shifted && (want.x !== have.x || want.y !== have.y))
+        shifted.add(s.node.id);
       s.meta = { ...s.meta, col: m.to.col, row: m.to.row, ...m.to.layoutId !== undefined ? { layoutId: m.to.layoutId } : {} };
       writeScreen(s.node, s.meta);
       out.push({ id: s.node.id, name: s.node.name, from: { ...m.from }, to: { ...m.to } });
@@ -2745,28 +2786,28 @@ ${logs.join(`
   function applyExtras(board, extras) {
     const { colExtra: _c, rowExtra: _r, ...rest } = board.meta;
     board.meta = { ...rest, ...extras.colExtra.length ? { colExtra: extras.colExtra } : {}, ...extras.rowExtra.length ? { rowExtra: extras.rowExtra } : {} };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
   }
   function setGapExtra(board, gap) {
     const { gapExtra: _drop, ...rest } = board.meta;
     board.meta = { ...rest, ...gap && (gap.colExtra.length || gap.rowExtra.length) ? { gapExtra: gap } : {} };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
   }
   function applyPitch(board, base, effective, keepBase) {
     const { colExtra: _c, rowExtra: _r, gapExtra: _g, baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
     board.meta = keepBase ? { ...rest, ...uniformFields(base, effective) } : { ...rest, colWidth: base.colWidth, rowHeight: base.rowHeight, spacing: "uniform" };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
   }
   function applyBanded(board) {
     const { baseColWidth, baseRowHeight, ...rest } = board.meta;
     const had = baseColWidth !== undefined || baseRowHeight !== undefined || board.meta.spacing !== "banded";
     board.meta = { ...rest, colWidth: baseColWidth ?? board.meta.colWidth, rowHeight: baseRowHeight ?? board.meta.rowHeight, spacing: "banded" };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     return had;
   }
   function setSpacing(board, mode) {
     board.meta = { ...board.meta, spacing: mode };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
   }
 
   // plugin-src/group-place.ts
@@ -3022,7 +3063,9 @@ ${logs.join(`
       holder.y = at.y;
       holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
     }
-    holder.name = holderName(boardNameOf(board));
+    const name = holderName(boardNameOf(board));
+    if (holder.name !== name)
+      holder.name = name;
     placeHolder(board, holder);
     return holder;
   }
@@ -3058,7 +3101,7 @@ ${logs.join(`
       await refreshBadge(s.node, s.meta, !!s.meta.flowGroupId && deferred.has(s.meta.flowGroupId));
   }
   var TAG_EXTRA_CHARS = 3;
-  var writeGroup = (g) => g.rect.setSharedPluginData(FLOW_NAMESPACE, GROUP_KEY, JSON.stringify(g.meta));
+  var writeGroup = (g) => void setPluginDataIfChanged(g.rect, GROUP_KEY, JSON.stringify(g.meta));
   function setGroupLayout(g, layout) {
     g.meta = { ...g.meta, layout };
     writeGroup(g);
@@ -3101,59 +3144,68 @@ ${logs.join(`
     const badgeRect = badge ? rectOf(badge) : null;
     return { frame, route: text, badge: badgeRect, content: memberContentRect(frame, text ?? undefined, badgeRect ?? undefined) };
   }
+  function put(node, key, value) {
+    if (JSON.stringify(node[key]) === JSON.stringify(value))
+      return;
+    node[key] = value;
+  }
+  function fitSize(node, width, height) {
+    if (Math.abs(node.width - width) > 0.5 || Math.abs(node.height - height) > 0.5)
+      node.resize(width, height);
+  }
   function place(holder, node, at) {
     const p = toLocal(holder, at);
-    node.x = p.x;
-    node.y = p.y;
+    put(node, "x", p.x);
+    put(node, "y", p.y);
   }
   async function paintGroup(holder, g, fit, look) {
     const { style, name } = g.meta;
     const rect = g.rect;
-    rect.visible = true;
-    rect.name = rectName(name);
-    rect.fills = [];
-    rect.strokes = [{ type: "SOLID", color: hexToRgb(look.stroke) }];
-    rect.strokeWeight = style.strokeWeight;
-    rect.dashPattern = look.dash;
-    rect.strokeAlign = "INSIDE";
-    rect.resize(fit.box.width, fit.box.height);
+    put(rect, "visible", true);
+    put(rect, "name", rectName(name));
+    put(rect, "fills", []);
+    put(rect, "strokes", [{ type: "SOLID", color: hexToRgb(look.stroke) }]);
+    put(rect, "strokeWeight", style.strokeWeight);
+    put(rect, "dashPattern", look.dash);
+    put(rect, "strokeAlign", "INSIDE");
+    fitSize(rect, fit.box.width, fit.box.height);
     place(holder, rect, fit.box);
     const height = titleHeightOf(style.titleSize);
     const bar = await titleBarFor(holder, g);
-    bar.visible = true;
-    bar.name = titleName(name);
-    bar.fills = [{ type: "SOLID", color: hexToRgb(style.titleFill) }];
-    bar.layoutMode = "HORIZONTAL";
-    bar.primaryAxisSizingMode = "FIXED";
-    bar.counterAxisSizingMode = "FIXED";
-    bar.primaryAxisAlignItems = "MIN";
-    bar.counterAxisAlignItems = "CENTER";
-    bar.paddingLeft = TITLE_PAD_X;
-    bar.paddingRight = TITLE_PAD_X;
-    bar.paddingTop = Math.round((height - titleLineOf(style.titleSize)) / 2);
-    bar.paddingBottom = bar.paddingTop;
-    bar.itemSpacing = Math.round(style.titleSize * 0.5);
-    bar.clipsContent = true;
-    bar.resize(fit.box.width, height);
+    put(bar, "visible", true);
+    put(bar, "name", titleName(name));
+    put(bar, "fills", [{ type: "SOLID", color: hexToRgb(style.titleFill) }]);
+    put(bar, "layoutMode", "HORIZONTAL");
+    put(bar, "primaryAxisSizingMode", "FIXED");
+    put(bar, "counterAxisSizingMode", "FIXED");
+    put(bar, "primaryAxisAlignItems", "MIN");
+    put(bar, "counterAxisAlignItems", "CENTER");
+    put(bar, "paddingLeft", TITLE_PAD_X);
+    put(bar, "paddingRight", TITLE_PAD_X);
+    put(bar, "paddingTop", Math.round((height - titleLineOf(style.titleSize)) / 2));
+    put(bar, "paddingBottom", bar.paddingTop);
+    put(bar, "itemSpacing", Math.round(style.titleSize * 0.5));
+    put(bar, "clipsContent", true);
+    fitSize(bar, fit.box.width, height);
     const text = bar.children.find((c) => c.type === "TEXT") ?? figma.createText();
     if (text.parent !== bar)
       bar.appendChild(text);
     await figma.loadFontAsync(TITLE_FONT);
-    text.fontName = TITLE_FONT;
-    text.fontSize = style.titleSize;
-    text.lineHeight = { unit: "PIXELS", value: titleLineOf(style.titleSize) };
-    text.fills = [{ type: "SOLID", color: hexToRgb(style.titleColor) }];
-    text.textAlignHorizontal = "LEFT";
-    text.textTruncation = "ENDING";
-    text.maxLines = 1;
+    put(text, "fontName", TITLE_FONT);
+    put(text, "fontSize", style.titleSize);
+    put(text, "lineHeight", { unit: "PIXELS", value: titleLineOf(style.titleSize) });
+    put(text, "fills", [{ type: "SOLID", color: hexToRgb(style.titleColor) }]);
+    put(text, "textAlignHorizontal", "LEFT");
+    put(text, "textTruncation", "ENDING");
+    put(text, "maxLines", 1);
     if (text.characters !== name)
       text.characters = name;
-    text.layoutGrow = 0;
-    text.textAutoResize = "NONE";
+    put(text, "layoutGrow", 0);
+    put(text, "textAutoResize", "NONE");
     const tagWidth = await paintTag(bar, look, style);
     const room = fit.box.width - TITLE_PAD_X * 2 - (tagWidth ? tagWidth + bar.itemSpacing : 0);
-    text.resize(Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
-    text.name = name;
+    fitSize(text, Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
+    put(text, "name", name);
     const at = { x: fit.box.x, y: fit.box.y - height };
     place(holder, bar, at);
     return { x: at.x, y: at.y, width: fit.box.width, height };
@@ -3170,26 +3222,26 @@ ${logs.join(`
     const line = titleLineOf(style.titleSize);
     const size = Math.round(style.titleSize * 0.7);
     const padX = Math.round(style.titleSize * 0.35);
-    pill.name = `Group tag · ${look.tag}`;
-    pill.layoutMode = "NONE";
-    pill.fills = [{ type: "SOLID", color: hexToRgb(look.stroke) }];
-    pill.cornerRadius = Math.round(line / 2);
-    pill.clipsContent = false;
-    pill.layoutGrow = 0;
+    put(pill, "name", `Group tag · ${look.tag}`);
+    put(pill, "layoutMode", "NONE");
+    put(pill, "fills", [{ type: "SOLID", color: hexToRgb(look.stroke) }]);
+    put(pill, "cornerRadius", Math.round(line / 2));
+    put(pill, "clipsContent", false);
+    put(pill, "layoutGrow", 0);
     const label = pill.children.find((c) => c.type === "TEXT") ?? figma.createText();
     if (label.parent !== pill)
       pill.appendChild(label);
-    label.fontName = TITLE_FONT;
-    label.fontSize = size;
-    label.fills = [{ type: "SOLID", color: hexToRgb(TAG_TEXT) }];
-    label.textAutoResize = "WIDTH_AND_HEIGHT";
+    put(label, "fontName", TITLE_FONT);
+    put(label, "fontSize", size);
+    put(label, "fills", [{ type: "SOLID", color: hexToRgb(TAG_TEXT) }]);
+    put(label, "textAutoResize", "WIDTH_AND_HEIGHT");
     if (label.characters !== look.tag)
       label.characters = look.tag;
-    label.name = look.tag;
+    put(label, "name", look.tag);
     const width = Math.ceil(label.width) + padX * 2;
-    pill.resize(width, line);
-    label.x = padX;
-    label.y = Math.round((line - label.height) / 2);
+    fitSize(pill, width, line);
+    put(label, "x", padX);
+    put(label, "y", Math.round((line - label.height) / 2));
     return width;
   }
   var TAG_TEXT = "#1A1A1A";
@@ -3211,7 +3263,7 @@ ${logs.join(`
     writeGroup(g);
     return bar;
   }
-  function wrapGroups(layer, groups) {
+  function wrapGroups(layer, groups, force = false) {
     const byId = new Map(groups.map((g) => [g.id, g]));
     const wrappers = new Map;
     for (const step of wrapPlan(groups.map(recOf))) {
@@ -3222,24 +3274,62 @@ ${logs.join(`
         const w = wrappers.get(id);
         return w ? [w] : [];
       });
-      const wrapper = figma.group([g.rect, ...g.title ? [g.title] : [], ...kids], layer);
+      const members = [g.rect, ...g.title ? [g.title] : [], ...kids];
+      const have = g.rect.parent;
+      if (!force && have && have.type === "GROUP" && have.children.length === members.length && members.every((m) => m.parent === have)) {
+        wrappers.set(g.id, have);
+        continue;
+      }
+      for (const m of members)
+        layer.appendChild(m);
+      const wrapper = figma.group(members, layer);
       wrapper.name = wrapperName(g.meta.name);
       wrappers.set(g.id, wrapper);
     }
   }
-  var INACTIVE = { active: false, extent: null, extrasChanged: false, shifted: 0, snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
+  function wrappersIntact(layer, fitted) {
+    const byId = new Map(fitted.map((g) => [g.id, g]));
+    for (const g of fitted) {
+      const wrapper = g.rect.parent;
+      if (!wrapper || wrapper.type !== "GROUP")
+        return false;
+      if (g.title && g.title.parent !== wrapper)
+        return false;
+      const parent = g.meta.parentId ? byId.get(g.meta.parentId) : undefined;
+      if (wrapper.parent !== (parent ? parent.rect.parent : layer))
+        return false;
+    }
+    for (const g of fitted) {
+      const wrapper = g.rect.parent;
+      const name = wrapperName(g.meta.name);
+      if (wrapper.name !== name)
+        wrapper.name = name;
+    }
+    return true;
+  }
+  var closeTo = (a, b) => Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5 && Math.abs(a.width - b.width) <= 0.5 && Math.abs(a.height - b.height) <= 0.5;
+  var drawnAt = (g, fit) => g.rect.visible && !!g.title && g.title.type === "FRAME" && g.title.visible && closeTo(rectOf(g.rect), fit.box) && closeTo(rectOf(g.title), fit.title);
+  var INACTIVE = { active: false, extent: null, extrasChanged: false, shifted: 0, moved: [], painted: [], pushed: [], snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
   var json = (v) => v;
   async function refitGroups(board, screens, opts = {}) {
     const groups = await loadGroups(board);
     const holder = findHolder(board);
+    const dirty = opts.dirty;
+    const movedIds = new Set;
+    const touchedByCall = (g) => !!dirty && (dirty.groups.has(g.id) || g.meta.screenIds.some((id) => dirty.screens.has(id)));
+    const untouchedBefore = new Set(groups.filter((g) => !touchedByCall(g)).map((g) => g.id));
     const leftovers = !!(board.meta.colExtra || board.meta.rowExtra || board.meta.gapExtra || board.meta.baseColWidth !== undefined);
     await syncScopeBadges(screens, groups);
     if (!groups.length && isGrouped(board)) {
       const orphans = screens.some((s) => (s.meta.layoutId ?? BOARD_GRID) !== layoutOfScreen(s.meta));
       const snapped = orphans ? await regridBoard(board, groups, screens) : [];
+      for (const m of snapped)
+        movedIds.add(m.id);
       if (holder && !holder.children.length)
         holder.remove();
-      return { ...INACTIVE, shifted: snapped.length, snapped };
+      for (const id of movedIds)
+        dirty?.screens.add(id);
+      return { ...INACTIVE, shifted: snapped.length, moved: [...movedIds], snapped };
     }
     if (!groups.length && !(opts.releaseExtras && leftovers)) {
       if (holder && !holder.children.length)
@@ -3252,10 +3342,19 @@ ${logs.join(`
     let shifted = 0;
     const allMoves = () => cells.map((c) => ({ id: c.id, from: { col: c.col, row: c.row }, to: { col: c.col, row: c.row } }));
     let snapped = [];
+    const pushed = new Set;
     if (isGrouped(board)) {
       if (groups.length) {
         snapped = await regridBoard(board, groups, screens);
-        shifted = snapped.length + await placeGroups(board, groups, screens);
+        for (const m of snapped)
+          movedIds.add(m.id);
+        const placed = await placeGroups(board, groups, screens);
+        for (const id of placed.screenIds)
+          movedIds.add(id);
+        for (const id of placed.groupIds)
+          if (untouchedBefore.has(id))
+            pushed.add(id);
+        shifted = snapped.length + placed.screenIds.size;
       }
     } else if (spacingOf(board.meta) === "uniform") {
       const base = basePitchOf(board.meta);
@@ -3266,7 +3365,7 @@ ${logs.join(`
       const dirty = !samePitch(pitch, { colWidth: m.colWidth, rowHeight: m.rowHeight }) || !!(m.colExtra || m.rowExtra || m.gapExtra) || m.spacing !== "uniform";
       if (dirty) {
         applyPitch(board, base, pitch, groups.length > 0);
-        shifted = (await applyMoves(board, screens, allMoves())).length;
+        shifted = (await applyMoves(board, screens, allMoves(), undefined, movedIds)).length;
         extrasChanged = true;
       }
     } else {
@@ -3279,43 +3378,65 @@ ${logs.join(`
       if (restored || !sameExtras(board.meta.colExtra, desired.colExtra) || !sameExtras(board.meta.rowExtra, desired.rowExtra)) {
         const moves = restored ? allMoves() : extrasMoves(cells, board.meta, desired);
         applyExtras(board, desired);
-        shifted = (await applyMoves(board, screens, moves)).length;
+        shifted = (await applyMoves(board, screens, moves, undefined, movedIds)).length;
         extrasChanged = true;
       }
     }
     if (!groups.length) {
       if (holder && !holder.children.length)
         holder.remove();
-      return { ...INACTIVE, extrasChanged, shifted, snapped };
+      for (const id of movedIds)
+        dirty?.screens.add(id);
+      return { ...INACTIVE, extrasChanged, shifted, moved: [...movedIds], snapped };
     }
     const layer = ensureHolder(board);
-    board.node.locked = true;
+    if (!board.node.locked)
+      board.node.locked = true;
     unlockLayers([layer]);
-    layer.setSharedPluginData(FLOW_NAMESPACE, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
-    await snapBadges(screens);
+    setPluginDataIfChanged(layer, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
+    for (const id of movedIds)
+      dirty?.screens.add(id);
+    await snapBadges(screens, dirty ? dirty.screens : null);
     const { prints, fitted } = await measureBoxes(board, groups, screens);
     const children = groups.filter((g) => g.meta.parentId);
     const tops = groups.filter((g) => !g.meta.parentId);
     const emptyGroups = [];
     const boxes = [];
     const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
+    const painted = [];
     for (const g of [...tops, ...children]) {
       const fit = fitted.get(g.id);
       if (!fit) {
-        g.rect.visible = false;
-        if (g.title)
+        if (g.rect.visible)
+          g.rect.visible = false;
+        if (g.title && g.title.visible)
           g.title.visible = false;
         emptyGroups.push(g.id);
         continue;
       }
-      const title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
       unlockLayers([g.rect, g.title]);
+      let title = fit.title;
+      if (!dirty || dirty.groups.has(g.id) || !drawnAt(g, fit)) {
+        title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
+        unlockLayers([g.rect, g.title]);
+        painted.push(g.id);
+      }
       boxes.push({ id: g.id, name: g.meta.name, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, box: fit.box, title, strokeWeight: g.meta.style.strokeWeight });
-      layer.appendChild(g.rect);
-      if (g.title)
-        layer.appendChild(g.title);
     }
-    wrapGroups(layer, groups.filter((g) => fitted.has(g.id)));
+    const wrapped = groups.filter((g) => fitted.has(g.id));
+    wrapGroups(layer, wrapped);
+    if (!wrappersIntact(layer, wrapped)) {
+      for (const g of [...tops, ...children]) {
+        if (!fitted.has(g.id))
+          continue;
+        layer.appendChild(g.rect);
+        if (g.title)
+          layer.appendChild(g.title);
+      }
+      wrapGroups(layer, wrapped, true);
+    }
+    for (const id of painted)
+      dirty?.groups.add(id);
     const contents = [];
     for (const s of screens) {
       const p = prints.get(s.node.id);
@@ -3356,7 +3477,10 @@ ${logs.join(`
       ...nesting.length ? { nesting: json(nesting) } : {},
       ...emptyGroups.length ? { emptyGroups } : {}
     };
-    return { active: true, extent, extrasChanged, shifted, snapped, issues, nesting, emptyGroups, deficits, boxes, summary: hasDeficits(deficits) ? { ...summary, gapDeficits: json(deficits) } : summary };
+    const pushedIds = [...pushed];
+    if (pushedIds.length)
+      summary.pushed = pushedIds;
+    return { active: true, extent, extrasChanged, shifted, moved: [...movedIds], painted, pushed: pushedIds, snapped, issues, nesting, emptyGroups, deficits, boxes, summary: hasDeficits(deficits) ? { ...summary, gapDeficits: json(deficits) } : summary };
   }
   async function measureBoxes(board, groups, screens) {
     const prints = new Map;
@@ -3419,7 +3543,8 @@ ${logs.join(`
     return out;
   }
   async function placeGroups(board, groups, screens) {
-    let moved = 0;
+    const screenIds = new Set;
+    const groupIds = new Set;
     for (let pass = 0;pass < MAX_PLACE_PASSES; pass++) {
       const { fitted } = await measureBoxes(board, groups, screens);
       const boxes = groups.flatMap((g) => {
@@ -3436,7 +3561,8 @@ ${logs.join(`
         if (!s)
           continue;
         await shiftScreen(s, d.dx, d.dy);
-        moved++;
+        if (d.dx !== 0 || d.dy !== 0)
+          screenIds.add(id);
       }
       for (const [id, layout] of plan.layouts) {
         const g = groups.find((x) => x.id === id);
@@ -3444,9 +3570,10 @@ ${logs.join(`
           continue;
         g.meta = { ...g.meta, layout };
         writeGroup(g);
+        groupIds.add(id);
       }
     }
-    return moved;
+    return { screenIds, groupIds };
   }
   async function internalArrowsOf(board) {
     const out = [];
@@ -3456,51 +3583,55 @@ ${logs.join(`
     }
     return out;
   }
-  async function settleBoard(board, screens, first, reroute) {
+  async function settleBoard(board, screens, first, reroute, dirty, tally) {
     if (isGrouped(board))
-      return settleGrouped(board, screens, first, reroute);
+      return settleGrouped(board, screens, first, reroute, dirty, tally);
+    const scoped = dirty ? { dirty } : {};
     const uniform = spacingOf(board.meta) === "uniform";
     const out = await runSettle({
       uniform,
       base: basePitchOf(board.meta),
       bonus: board.meta.gapExtra ?? { colExtra: [], rowExtra: [] },
       setBonus: (b) => setGapExtra(board, b),
-      refit: (g) => refitGroups(board, screens, uniform ? { pitchExtra: g.more } : { bonus: g.bonus }),
+      refit: (g) => refitGroups(board, screens, { ...uniform ? { pitchExtra: g.more } : { bonus: g.bonus }, ...scoped }),
       redraw: async (f) => {
         await resizeBoard(board, screens, false, f.extent);
-        return rerouteBoards([board]);
+        return tallyReroute(tally, await rerouteBoards([board]));
       },
       sameBoxes: (a, b) => sameBoxes(a.boxes, b.boxes)
     }, first, reroute);
     if (out.fit.active)
-      await resizeBoard(board, screens, true, out.fit.extent);
+      await resizeBoard(board, screens, false, out.fit.extent);
     return out;
   }
   var MAX_GROUPED_PASSES = 3;
-  async function settleGrouped(board, screens, first, reroute) {
+  async function settleGrouped(board, screens, first, reroute, dirty, tally) {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
     while (passes < MAX_GROUPED_PASSES) {
-      const next = await refitGroups(board, screens);
+      const next = await refitGroups(board, screens, dirty ? { dirty } : {});
       passes++;
       const same = sameBoxes(fit.boxes, next.boxes);
       fit = next;
       if (same && next.shifted === 0)
         break;
       await resizeBoard(board, screens, false, next.extent);
-      drawn = await rerouteBoards([board]);
+      drawn = tallyReroute(tally, await rerouteBoards([board]));
     }
     if (fit.active)
-      await resizeBoard(board, screens, true, fit.extent);
+      await resizeBoard(board, screens, false, fit.extent);
     return { fit, reroute: drawn, passes };
   }
-  async function syncBoard(board, screens, opts = {}) {
-    const first = await refitGroups(board, screens, opts);
-    const size = await resizeBoard(board, screens, false, first.extent);
-    const rerouted = await rerouteBoards([board]);
-    const { fit, reroute } = await settleBoard(board, screens, first, rerouted);
-    return { fit, size: await resizeBoard(board, screens, false, fit.extent), reroute };
+  async function syncBoard(board, screens, dirty, opts = {}) {
+    const before = boardFrameOf(board);
+    const tally = newTally();
+    const first = await refitGroups(board, screens, { ...opts, dirty });
+    await resizeBoard(board, screens, false, first.extent);
+    const rerouted = tallyReroute(tally, await rerouteBoards([board]));
+    const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty, tally);
+    const size = await resizeBoard(board, screens, false, fit.extent);
+    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit, tally }) };
   }
   var rerouteBrief = (r) => ({ rerouted: r.rerouted ?? 0, errors: r.errors ?? [], warnings: r.warnings ?? [] });
   var strList = (args, key) => {
@@ -3584,6 +3715,10 @@ ${logs.join(`
     if (!scoped.ok)
       return fail(scoped.error);
     if (dryRun) {
+      const planned = (shifted, resized) => {
+        const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ["new", ...plan.parentId ? [plan.parentId] : []] });
+        return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), boardResized: resized, rippled: [] });
+      };
       const next = [
         ...groups.map(recOf).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
         { id: "new", name: plan.name, ...plan.parentId ? { parentId: plan.parentId } : {}, screenIds: plan.screenIds, style: styled.style }
@@ -3597,7 +3732,8 @@ ${logs.join(`
           screens: describeScreens(screens, plan.screenIds),
           movedFromParent: plan.takeFromParent,
           spacing: "grouped",
-          screensShifted: 0
+          screensShifted: 0,
+          touched: planned([], false)
         });
       }
       const base = { ...basePitchOf(board.meta), screenW: board.meta.screenW, screenH: board.meta.screenH };
@@ -3612,7 +3748,8 @@ ${logs.join(`
           movedFromParent: plan.takeFromParent,
           spacing: "uniform",
           pitch: { colWidth: pitch.colWidth, rowHeight: pitch.rowHeight },
-          screensShifted: samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }) ? 0 : screens.length
+          screensShifted: samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }) ? 0 : screens.length,
+          touched: planned(samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }) ? [] : screens.map((s) => s.node.id), !samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }))
         });
       }
       const extras = groupBoundaryExtras(next, cellsOf(screens), board.meta);
@@ -3624,7 +3761,8 @@ ${logs.join(`
         screens: describeScreens(screens, plan.screenIds),
         movedFromParent: plan.takeFromParent,
         extras: { colExtra: bandsJson(extras.colExtra), rowExtra: bandsJson(extras.rowExtra) },
-        screensShifted: extrasMoves(cellsOf(screens), board.meta, extras).length
+        screensShifted: extrasMoves(cellsOf(screens), board.meta, extras).length,
+        touched: planned(extrasMoves(cellsOf(screens), board.meta, extras).map((m) => m.id), extrasMoves(cellsOf(screens), board.meta, extras).length > 0)
       });
     }
     const layer = ensureHolder(board);
@@ -3650,7 +3788,7 @@ ${logs.join(`
       if (s)
         setFlowGroup(s, rect.id);
     }
-    const { fit, size, reroute } = await syncBoard(board, screens);
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [rect.id, ...plan.parentId ? [plan.parentId] : []] }));
     return ok({
       groupId: rect.id,
       titleId: title.id,
@@ -3666,7 +3804,8 @@ ${logs.join(`
       board: size,
       issues: json(fit.issues),
       nesting: json(fit.nesting),
-      reroute: rerouteBrief(reroute)
+      reroute: rerouteBrief(reroute),
+      touched: touchedJson(touched)
     });
   };
   async function groupContext(groupId) {
@@ -3701,6 +3840,8 @@ ${logs.join(`
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok)
       return fail(scoped.error);
+    const before = group.meta.screenIds;
+    const parentBefore = group.meta.parentId;
     const { parentId: _old, scope: oldScope, ...rest } = group.meta;
     const scope = scoped.value === undefined ? oldScope : scoped.value ?? undefined;
     group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...plan.parentId ? { parentId: plan.parentId } : {}, ...scope ? { scope } : {}, style: styled.style };
@@ -3716,7 +3857,8 @@ ${logs.join(`
       if (s)
         setFlowGroup(s, group.id);
     }
-    const { fit, size, reroute } = await syncBoard(board, screens);
+    const changed = [...plan.removed, ...plan.screenIds.filter((id) => !before.includes(id))];
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...plan.parentId ? [plan.parentId] : [], ...parentBefore ? [parentBefore] : [], ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
     return ok({
       groupId: group.id,
       boardId: board.node.id,
@@ -3731,7 +3873,8 @@ ${logs.join(`
       board: size,
       issues: json(fit.issues),
       nesting: json(fit.nesting),
-      reroute: rerouteBrief(reroute)
+      reroute: rerouteBrief(reroute),
+      touched: touchedJson(touched)
     });
   };
   var deleteFlowGroup = async (args) => {
@@ -3762,7 +3905,7 @@ ${logs.join(`
     if (group.title)
       group.title.remove();
     const remaining = groups.length - 1;
-    const { fit, size, reroute } = await syncBoard(board, screens, { releaseExtras: remaining === 0 });
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
     return ok({
       deleted: group.id,
       boardId: board.node.id,
@@ -3772,7 +3915,8 @@ ${logs.join(`
       screensShifted: fit.shifted,
       board: size,
       issues: json(fit.issues),
-      reroute: rerouteBrief(reroute)
+      reroute: rerouteBrief(reroute),
+      touched: touchedJson(touched)
     });
   };
   async function checkGroupArg(boardId, raw) {
@@ -3785,7 +3929,7 @@ ${logs.join(`
       return { ok: false, error: `${raw} is not a flow group on board ${boardId}.` };
     return { ok: true, groupId: id };
   }
-  async function setScreenGroup(board, screens, screenId, groupId) {
+  async function setScreenGroup(board, screens, screenId, groupId, dirty) {
     const groups = await loadGroups(board);
     reconcile(groups, screens, true);
     const plan = planAssign(groups.map(recOf), screenId, groupId);
@@ -3801,6 +3945,13 @@ ${logs.join(`
     const s = screens.find((x) => x.node.id === screenId);
     if (s)
       setFlowGroup(s, groupId);
+    if (dirty) {
+      dirty.screens.add(screenId);
+      for (const c of plan.changes)
+        dirty.groups.add(c.id);
+      if (groupId)
+        dirty.groups.add(groupId);
+    }
     return { ok: true };
   }
   async function joinAndRefit(boardId, screenId, groupId) {
@@ -3813,8 +3964,8 @@ ${logs.join(`
       if (!r.ok)
         return { error: r.error };
     }
-    const { fit, size, reroute } = await syncBoard(board, screens);
-    return { ...fit.summary, board: size, reroute: rerouteBrief(reroute) };
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: [screenId], groups: groupId ? [groupId] : [] }));
+    return { summary: { ...fit.summary, board: size, reroute: rerouteBrief(reroute) }, touched };
   }
   async function convertToGrouped(board, screens, groups, dryRun) {
     const plan = migrateToGrouped(board.meta, screens.map((s) => {
@@ -3844,7 +3995,7 @@ ${logs.join(`
     const loose = plan.grids.find((g) => g.id === BOARD_GRID);
     const { colExtra: _c, rowExtra: _r, gapExtra: _g, baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
     board.meta = { ...rest, spacing: "grouped", ...loose ? { originX: loose.originX, originY: loose.originY } : {} };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     for (const s of screens) {
       const cell = plan.cells.get(s.node.id);
       if (!cell)
@@ -3873,7 +4024,7 @@ ${logs.join(`
         const groups = await loadGroups(board);
         if (!groups.length)
           return fail(`Board ${board.node.id} has no flow groups: spacing "grouped" lays each group out on its own grid. Create groups first.`);
-        const { screens } = await loadScreens(board);
+        const { screens } = await loadScreens(board, { full: !dryRun });
         reconcile(groups, screens, !dryRun);
         conversions.push(await convertToGrouped(board, screens, groups, dryRun));
       }
@@ -3885,29 +4036,41 @@ ${logs.join(`
       for (const board of boards)
         setSpacing(board, mode);
     }
+    const full = args.full === true;
+    const only = strList(args, "arrowIds");
     const fits = [];
+    const stale = [];
     const first = new Map;
     for (const board of boards) {
       if (!(await loadGroups(board)).length)
         continue;
-      const { screens } = await loadScreens(board);
-      const fit = await refitGroups(board, screens);
-      await resizeBoard(board, screens, false, fit.extent);
-      first.set(board.node.id, fit);
+      const dirty = newDirty({ arrows: only ?? [] });
+      const before = boardFrameOf(board);
+      const loaded = await loadScreens(board, full ? { full: true } : { dirty });
+      stale.push(...loaded.stale.filter((s) => !s.fixed).map((s) => ({ boardId: board.node.id, ...s, fixedTo: { ...s.fixedTo } })));
+      const fit = await refitGroups(board, loaded.screens, full ? {} : { dirty });
+      await resizeBoard(board, loaded.screens, false, fit.extent);
+      first.set(board.node.id, { fit, dirty, before, tally: newTally() });
     }
     const reply = await rerouteFlow(args);
+    const touched = [];
     for (const board of boards) {
-      const fit0 = first.get(board.node.id);
-      if (!fit0)
+      const start = first.get(board.node.id);
+      if (!start)
         continue;
-      const { screens } = await loadScreens(board);
-      const settled = await settleBoard(board, screens, fit0, {});
+      const { screens } = await loadScreens(board, full ? { full: true } : { dirty: start.dirty });
+      const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally);
       await resizeBoard(board, screens, false, settled.fit.extent);
+      touched.push(buildTouched({ board, before: start.before, dirty: start.dirty, fit: settled.fit, tally: start.tally }));
       fits.push({ boardId: board.node.id, spacing: spacingOf(board.meta), pitch: { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }, settlePasses: settled.passes, ...settled.fit.summary });
     }
-    if (!reply.ok || !fits.length || typeof reply.result !== "object" || reply.result === null || Array.isArray(reply.result))
+    if (!reply.ok || typeof reply.result !== "object" || reply.result === null || Array.isArray(reply.result))
       return reply;
-    return ok({ ...reply.result, groups: fits, ...conversions.length ? { conversions } : {} });
+    const base = reply.result;
+    const own = typeof base.touched === "object" && base.touched !== null && !Array.isArray(base.touched) ? base.touched : {};
+    const ownIds = (k) => Array.isArray(own[k]) ? own[k].filter((x) => typeof x === "string") : [];
+    const merged = mergeTouched({ screens: [], arrows: ownIds("arrows"), groups: [], boardResized: false, rippled: ownIds("rippled") }, ...touched);
+    return ok({ ...base, ...fits.length ? { groups: fits } : {}, ...conversions.length ? { conversions } : {}, ...stale.length ? { stale } : {}, touched: touchedJson(merged) });
   };
   var connectWithGroups = async (args) => {
     const reply = await connect(args);
@@ -3922,14 +4085,22 @@ ${logs.join(`
     if (!(await loadGroups(board)).length)
       return reply;
     const { screens } = await loadScreens(board);
-    let fit = await refitGroups(board, screens);
+    const arrowId = typeof reply.result.arrowGroupId === "string" ? reply.result.arrowGroupId : null;
+    const dirty = newDirty({ arrows: arrowId ? [arrowId] : [] });
+    const before = boardFrameOf(board);
+    const tally = newTally();
+    let fit = await refitGroups(board, screens, { dirty });
     let reroute = null;
     if (fit.extrasChanged) {
       await resizeBoard(board, screens, false, fit.extent);
-      reroute = await rerouteBoards([board]);
+      reroute = tallyReroute(tally, await rerouteBoards([board]));
     }
-    fit = (await settleBoard(board, screens, fit, {})).fit;
-    return ok({ ...reply.result, groups: fit.summary, ...reroute ? { reroute: rerouteBrief(reroute) } : {} }, { logs: reply.logs });
+    fit = (await settleBoard(board, screens, fit, {}, dirty, tally)).fit;
+    const own = reply.result.touched;
+    const connected = typeof own === "object" && own !== null && !Array.isArray(own) ? own : {};
+    const ids = (k) => Array.isArray(connected[k]) ? connected[k].filter((x) => typeof x === "string") : [];
+    const touched = buildTouched({ board, before, dirty, fit, tally, extraArrows: [...ids("arrows"), ...arrowId ? [arrowId] : []] });
+    return ok({ ...reply.result, groups: fit.summary, ...reroute ? { reroute: rerouteBrief(reroute) } : {}, touched: touchedJson({ ...touched, rippled: [...new Set([...touched.rippled, ...ids("rippled")])].sort() }) }, { logs: reply.logs });
   };
   async function createGroupsBatch(board, screens, specs) {
     const groups = await loadGroups(board);
@@ -3968,9 +4139,10 @@ ${logs.join(`
       created.push({ key: spec.key, groupId: rect.id, titleId: title.id, name: plan.name });
     }
     if (!created.length)
-      return { created, errors, fit: null, reroute: null };
-    const { fit, reroute } = await syncBoard(board, screens);
-    return { created, errors, fit, reroute };
+      return { created, errors, fit: null, reroute: null, touched: null };
+    const picked = specs.flatMap((sp) => sp.screenIds);
+    const { fit, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: picked, groups: created.map((c) => c.groupId) }));
+    return { created, errors, fit, reroute, touched };
   }
 
   // plugin-src/group-lint.ts
@@ -4662,10 +4834,25 @@ ${logs.join(`
       issues.push("runs-left");
     return { heading, issues };
   }
+  var strings = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && x !== "").map((x) => x.replace("-", ":")) : [];
+  async function scopeOf(boardNodes, ids) {
+    const scope = new Set(ids);
+    for (const node of boardNodes) {
+      for (const a of listArrows(await loadBoard(node.id))) {
+        const mine = [a.group.id, a.meta.vectorId, a.meta.dotId, a.meta.labelId];
+        if (ids.includes(a.meta.from) || ids.includes(a.meta.to) || mine.some((id) => ids.includes(id)))
+          for (const id of mine)
+            scope.add(id);
+      }
+    }
+    return scope;
+  }
+  var inScope = (issue, scope) => Object.entries(issue).some(([k, v]) => k !== "boardId" && typeof v === "string" && scope.has(v));
   var lintFlowLayout = async (args) => {
     const id = str(args, "nodeId");
     const root = id ? await requireNode(id) : figma.currentPage;
     const tolerance = num(args, "tolerance") ?? 1;
+    const wanted = strings(args.ids);
     const issues = [];
     let checked = 0;
     const boardMetas = ("children" in root ? [root, ...root.children] : [root]).flatMap((n) => readMeta(n, BOARD_KEY, parseBoardMeta) ?? []);
@@ -4696,8 +4883,24 @@ ${logs.join(`
       for (const [k, v] of Object.entries(r.counts))
         counts[k] = (counts[k] ?? 0) + v;
     }
+    const globalErrorCount = issues.length + layoutIssues.filter((i) => i.severity !== "info").length;
+    let scope = null;
+    if (wanted.length) {
+      scope = await scopeOf(boardNodes, wanted);
+      const keep = scope;
+      const inside = issues.filter((i) => keep.has(String(i.id)));
+      const insideLayout = layoutIssues.filter((i) => inScope(i, keep));
+      issues.splice(0, issues.length, ...inside);
+      layoutIssues.splice(0, layoutIssues.length, ...insideLayout);
+      for (const k of Object.keys(counts))
+        delete counts[k];
+      for (const i of insideLayout)
+        counts[String(i.kind)] = (counts[String(i.kind)] ?? 0) + 1;
+    }
     return ok({
       checked,
+      ...scope ? { scopedTo: wanted } : {},
+      globalErrorCount,
       passed: issues.length === 0 && layoutIssues.every((i) => i.severity === "info"),
       issues,
       layoutIssues,
@@ -5016,6 +5219,17 @@ ${logs.join(`
   function leadRoute(route, anchor) {
     const end = Math.max(1, route.trunkFrom ?? route.points.length - 1);
     return { ...route, points: route.points.slice(0, end + 1), labelAnchor: anchor };
+  }
+
+  // plugin-src/route-diff.ts
+  var SAME_TOLERANCE = 0.5;
+  var near = (a, b, tol) => Math.abs(a.x - b.x) <= tol && Math.abs(a.y - b.y) <= tol;
+  function sameRoute(drawn, planned, tol = SAME_TOLERANCE) {
+    if (!drawn || drawn.points.length !== planned.points.length)
+      return false;
+    if (!near(drawn.dot, planned.dot, tol))
+      return false;
+    return planned.points.every((p, i) => near(drawn.points[i], p, tol));
   }
 
   // plugin-src/route-plan.ts
@@ -5352,6 +5566,16 @@ ${logs.join(`
       if (j !== i)
         yield { route: routes[j] };
   }
+  function detourBands(target, rowGap) {
+    const bands = [];
+    for (let k = 0;k <= 8; k++)
+      bands.push(target.y - 72 - 32 - k * LANE_STEP);
+    for (let k = 0;k <= 8; k++)
+      bands.push(target.y + target.height + 24 + k * LANE_STEP);
+    const lo = target.y - rowGap + 8;
+    const hi = target.y + target.height + rowGap - 8;
+    return bands.filter((y) => y >= lo && y <= hi);
+  }
   function detourAroundScreens(routes, items, screens, rowGap, titles, edges, builders, grp) {
     if (!screens.length)
       return;
@@ -5365,18 +5589,10 @@ ${logs.join(`
         return;
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
       const cost = (pts) => lineCost(pts, terms, othersOf(routes, i));
-      const bands = [];
-      for (let k = 0;k <= 8; k++)
-        bands.push(target.y - 72 - 32 - k * LANE_STEP);
-      for (let k = 0;k <= 8; k++)
-        bands.push(target.y + target.height + 24 + k * LANE_STEP);
-      const lo = target.y - rowGap + 8;
-      const hi = target.y + target.height + rowGap - 8;
+      const bands = detourBands(target, rowGap);
       let best = null;
       for (let lane = 0;lane <= 4 && (!best || best.c >= 1); lane++) {
         for (const y of bands) {
-          if (y < lo || y > hi)
-            continue;
           const cand = routeViaBand(source, target, trigger, y, lane);
           const c = cost(cand.points);
           if (!best || c < best.c)
@@ -5720,6 +5936,127 @@ ${logs.join(`
         break;
     }
   }
+  var round2 = (n) => Math.round(n * 100) / 100;
+  var ENDPOINT_SLACK = 5 * LANE_STEP;
+  var atEnd = (drawn, planned, slackY) => Math.abs(drawn.x - planned.x) <= SAME_TOLERANCE && Math.abs(drawn.y - planned.y) <= slackY;
+  var runsLeft = (pts) => pts.some((p, i) => i > 0 && p.x < pts[i - 1].x - SAME_TOLERANCE);
+  var CLASH_RUN = 1;
+  function planRoutesSticky(cfg, items, hints) {
+    const fresh = planRoutes(cfg, items);
+    if (!hints.size)
+      return { plans: fresh, rippled: [], kept: [] };
+    const screens = cfg.screens ?? [];
+    const groupList = cfg.groups ?? [];
+    const titles = cfg.titles ?? [];
+    const edges = (cfg.boxes ?? []).flatMap(boxEdges);
+    const grp = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
+    const at = (xs, i) => xs[i];
+    const terms = (i) => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
+    const crossings = (i, pts) => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set) : 0);
+    const freshRoute = (i) => at(fresh, i).route;
+    const budget = items.map((_, i) => {
+      const r = freshRoute(i);
+      return r ? crossings(i, r.points) : 0;
+    });
+    const drawn = items.map((it) => {
+      const h = hints.get(it.id);
+      return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
+    });
+    const stillValid = (i) => {
+      const h = drawn[i];
+      const f = freshRoute(i);
+      if (!h || !f || h.points.length < 2)
+        return false;
+      const startSlack = at(items, i).ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
+      if (!atEnd(h.points[0], f.points[0], startSlack) || !atEnd(h.points[h.points.length - 1], f.points[f.points.length - 1], ENDPOINT_SLACK) || !atEnd(h.dot, f.dot, startSlack))
+        return false;
+      if (crossings(i, h.points) > at(budget, i))
+        return false;
+      if (titleHitCount(h.points, titles) > titleHitCount(f.points, titles))
+        return false;
+      return !(runsLeft(h.points) && !runsLeft(f.points));
+    };
+    const candidate = items.map((_, i) => stillValid(i));
+    const keptClash = (i, j) => {
+      const a = at(drawn, i);
+      const b = at(drawn, j);
+      const fa = freshRoute(i);
+      const fb = freshRoute(j);
+      if (!a || !b || !fa || !fb)
+        return false;
+      return sharedRunLength(a.points, b.points) > Math.max(CLASH_RUN, sharedRunLength(fa.points, fb.points));
+    };
+    const rippled = new Set;
+    const forced = new Set;
+    let chosen = [];
+    let kept = [];
+    for (let round = 0;round <= items.length + 1; round++) {
+      kept = items.map(() => false);
+      chosen = items.map(() => null);
+      items.forEach((_, i) => {
+        if (!at(candidate, i) || rippled.has(i))
+          return;
+        for (let j = 0;j < i; j++)
+          if (at(kept, j) && keptClash(i, j))
+            return;
+        const f = freshRoute(i);
+        const h = at(drawn, i);
+        kept[i] = true;
+        chosen[i] = { ...f, points: h.points, dot: h.dot };
+      });
+      const placedOthers = (i) => chosen.flatMap((r, j) => r && j !== i ? [{ route: r }] : []);
+      const sharesWith = (i, pts) => chosen.flatMap((r, j) => r && j !== i && sharedRunLength(pts, r.points) > CLASH_RUN ? [j] : []);
+      let clashing = false;
+      for (let i = 0;i < items.length && !clashing; i++) {
+        const f = freshRoute(i);
+        if (kept[i] || !f)
+          continue;
+        const alternatives = [];
+        if (!forced.has(i)) {
+          const { source, target, trigger } = at(items, i).ends;
+          const limit = at(cfg.limits, i);
+          const withEdges = (r) => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
+          for (let lane = 1;lane <= MAX_NUDGE; lane++) {
+            const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...limit === undefined ? {} : { labelLimitX: limit } });
+            if (cand.ok)
+              alternatives.push(withEdges(cand));
+          }
+          if (target.x >= source.x + source.width) {
+            for (let lane = 0;lane <= 4; lane++)
+              for (const y of detourBands(target, cfg.rowGap ?? 260))
+                alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
+          }
+        }
+        const options = [f, ...alternatives];
+        const scored = options.map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * at(budget, i) }));
+        const plain = scored[0];
+        const pick = plain.c < 1000 ? plain : scored.reduce((best, s) => !best || s.c < best.c ? s : best, null);
+        if (pick && pick.c < 1000) {
+          chosen[i] = pick.o;
+          continue;
+        }
+        chosen[i] = f;
+        const hit = sharesWith(i, f.points);
+        if (!hit.length)
+          continue;
+        for (const j of hit) {
+          if (kept[j])
+            rippled.add(j);
+          else if (chosen[j] !== freshRoute(j))
+            forced.add(j);
+        }
+        if (hit.some((j) => kept[j] || chosen[j] !== freshRoute(j)))
+          clashing = true;
+      }
+      if (!clashing)
+        break;
+    }
+    const plans = fresh.map((p, i) => {
+      const r = chosen[i];
+      return r ? { ...p, route: r } : p;
+    });
+    return { plans, rippled: items.flatMap((it, i) => rippled.has(i) && !kept[i] ? [it.id] : []), kept: items.flatMap((it, i) => kept[i] ? [it.id] : []) };
+  }
 
   // plugin-src/flow.ts
   var norm2 = (id) => id.replace("-", ":");
@@ -5874,8 +6211,18 @@ ${logs.join(`
     const trig = meta.trigger ? await sceneById(meta.trigger) : null;
     return { source: rectOf(from), target: rectOf(to), trigger: trig ? rectOf(trig) : null, triggerMissing: !!meta.trigger && !trig, exit: meta.exit ?? "side" };
   }
-  function planRoutes2(meta, items, groups = [], screens = []) {
-    return planRoutes({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items);
+  function planRoutes2(meta, items, groups = [], screens = [], hints = new Map) {
+    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints);
+  }
+  async function drawnHints(entries) {
+    const out = new Map;
+    for (const e of entries) {
+      const parts = await partsOf(e.meta);
+      const drawn = parts ? drawnRouteOf(parts) : null;
+      if (drawn)
+        out.set(e.group.id, drawn);
+    }
+    return out;
   }
   var loadGroupObstacles = null;
   function setGroupObstacleLoader(loader) {
@@ -5911,13 +6258,26 @@ ${logs.join(`
     }
     await v.setVectorNetworkAsync({ vertices, segments, regions: [] });
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
-    v.x = at.x;
-    v.y = at.y;
+    if (v.x !== at.x)
+      v.x = at.x;
+    if (v.y !== at.y)
+      v.y = at.y;
   }
   function centre(node, anchor) {
     const at = toLocal(node.parent ?? figma.currentPage, { x: anchor.x - node.width / 2, y: anchor.y - node.height / 2 });
-    node.x = at.x;
-    node.y = at.y;
+    if (node.x !== at.x)
+      node.x = at.x;
+    if (node.y !== at.y)
+      node.y = at.y;
+  }
+  function drawnRouteOf(parts) {
+    const net = parts.vector.vectorNetwork;
+    const t = parts.vector.absoluteTransform;
+    if (!net || !t)
+      return null;
+    const points = net.vertices.filter((v) => v.strokeCap !== "ROUND").map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+    const d = rectOf(parts.dot);
+    return { points, dot: { x: d.x + d.width / 2, y: d.y + d.height / 2 } };
   }
   async function labelFont() {
     for (const font of [{ family: "Archivo", style: "Medium" }, { family: "Inter", style: "Medium" }]) {
@@ -5999,8 +6359,7 @@ ${logs.join(`
       return null;
     return { vector, dot, label };
   }
-  async function applyRoute(parts, route, style, groups = []) {
-    await writeVector(parts.vector, route.points, style);
+  async function applyRoute(parts, route, groups = []) {
     centre(parts.dot, route.dot);
     const size = { width: parts.label.width, height: parts.label.height };
     const anchor = startLabelAnchor(route, size);
@@ -6129,7 +6488,8 @@ ${logs.join(`
     const ends = { source: rectOf(from), target: rectOf(to), trigger: trigger ? rectOf(trigger) : null, triggerMissing: false, exit };
     const others = (await orderedEntries(existing.filter((a) => a !== match))).flatMap((o) => o.ends ? [{ id: o.entry.group.id, ends: o.ends }] : []);
     const groups = await obstaclesOf(board);
-    const plans = planRoutes2(board.meta, [...others, { id: "new", ends }], groups, boardScreenRects(board));
+    const hints = await drawnHints(existing.filter((a) => a !== match));
+    const { plans, rippled } = planRoutes2(board.meta, [...others, { id: "new", ends }], groups, boardScreenRects(board), hints);
     const mine = plans[plans.length - 1];
     if (!mine.route)
       return fail(mine.error ?? "Could not route the arrow.");
@@ -6153,10 +6513,21 @@ ${logs.join(`
       await setLabelText(parts.label, label);
       parts.vector.name = `Arrow · ${label}`;
     }
-    const blocked = await applyRoute(parts, route, style, groups);
-    const fixedLabels = (await Promise.all(existing.filter((a) => a !== match).map((a) => partsOf(a.meta)))).flatMap((p) => p ? [p.label] : []);
-    const crowded = (await separateBoardLabels([{ id: "new", route, label: parts.label }], fixedLabels, groups)).length > 0;
-    await drawChevrons([{ vector: parts.vector, route }], [...fixedLabels, parts.label], style);
+    const blocked = await applyRoute(parts, route, groups);
+    const moved = [{ id: "new", route, label: parts.label, vector: parts.vector }];
+    for (const id of rippled) {
+      const entry = existing.find((a) => a.group.id === id);
+      const plan = plans.find((p) => p.id === id);
+      const other = entry ? await partsOf(entry.meta) : null;
+      if (!entry || !plan?.route || !other)
+        continue;
+      await applyRoute(other, plan.route, groups);
+      moved.push({ id, route: plan.route, label: other.label, vector: other.vector });
+    }
+    const movedIds = new Set(moved.map((m) => m.id));
+    const fixedLabels = (await Promise.all(existing.filter((a) => a !== match && !movedIds.has(a.group.id)).map((a) => partsOf(a.meta)))).flatMap((p) => p ? [p.label] : []);
+    const crowded = (await separateBoardLabels(moved, fixedLabels, groups)).includes("new");
+    await drawChevrons(moved, [...fixedLabels, ...moved.map((m) => m.label)], style);
     const meta = {
       v: 1,
       kind: "arrow",
@@ -6195,6 +6566,8 @@ ${logs.join(`
       prototypeUpdated,
       backwards: route.backwards,
       updated: !!match,
+      rippled,
+      touched: touchedJson({ ...emptyTouched(), arrows: [...new Set([group.id, ...rippled])].sort(), rippled: [...rippled].sort() }),
       ...blocked || crowded || mine.warning || board.recovered ? { warnings: [...board.recovered ? [board.recovered] : [], ...blocked ? [`label overlaps a group box: ${blocked}`] : [], ...crowded ? ["label overlaps another arrow label and no spot on its path is clear"] : [], ...mine.warning ? [mine.warning] : []] } : {}
     });
   };
@@ -6209,15 +6582,18 @@ ${logs.join(`
     }
     return boards;
   }
-  async function rerouteBoards(boards, only = null) {
+  async function rerouteBoards(boards, only = null, options = {}) {
     const rerouted = [];
+    const rippled = [];
+    let unchanged = 0;
     const backwards = [];
     const deleted = [];
     const errors = [];
     const warnings = [];
     let obstacleCount = 0;
     for (const board of boards) {
-      board.node.locked = true;
+      if (!board.node.locked)
+        board.node.locked = true;
       if (board.recovered)
         warnings.push({ boardId: board.node.id, warning: board.recovered });
       const entries = listArrows(board);
@@ -6230,7 +6606,9 @@ ${logs.join(`
       const live = ordered.flatMap((o) => o.ends ? [{ entry: o.entry, ends: o.ends }] : []);
       const groups = await obstaclesOf(board);
       obstacleCount += groups.length;
-      const plans = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board));
+      const hints = options.force ? new Map : await drawnHints(live.map((l) => l.entry));
+      const { plans, rippled: rippledHere } = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints);
+      rippled.push(...rippledHere);
       const drawn = [];
       const kept = [];
       for (const [i, l] of live.entries()) {
@@ -6254,7 +6632,12 @@ ${logs.join(`
           errors.push({ arrowGroupId: l.entry.group.id, error: "vector, dot or label is missing from the arrow group" });
           continue;
         }
-        const blocked = await applyRoute(parts, plan.route, board.meta.arrowStyle, groups);
+        if (!options.force && sameRoute(drawnRouteOf(parts), plan.route)) {
+          unchanged++;
+          kept.push(parts.label);
+          continue;
+        }
+        const blocked = await applyRoute(parts, plan.route, groups);
         if (blocked)
           warnings.push({ arrowGroupId: l.entry.group.id, label: l.entry.meta.label, warning: `label overlaps a group box: ${blocked}` });
         rerouted.push(l.entry.group.id);
@@ -6269,14 +6652,15 @@ ${logs.join(`
       await drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle);
       raiseArrows(board);
     }
-    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
+    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
   }
   var rerouteFlow = async (args) => {
     const only = Array.isArray(args.arrowIds) ? new Set(args.arrowIds.filter((x) => typeof x === "string").map(norm2)) : null;
     const boards = await boardsFor(args);
     if (!boards.length)
       return fail("No adopted boards on this page. Run adopt_board first, or pass boardId.");
-    return ok(await rerouteBoards(boards, only));
+    const reply = await rerouteBoards(boards, only, { force: args.full === true });
+    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...reply.changed].sort(), rippled: [...reply.rippled].sort() }) });
   };
   var inside = (p, r, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
   function hasNavigate(n) {
@@ -6654,6 +7038,38 @@ ${logs.join(`
     return { strokeVariableId: null, color: { r: 0.576, g: 0.839, b: 0.933 }, weight: 2, cornerRadius: 20 };
   }
 
+  // plugin-src/touched.ts
+  var emptyTouched = () => ({ screens: [], arrows: [], groups: [], boardResized: false, rippled: [] });
+  var newTally = () => ({ changed: new Set, rippled: new Set });
+  var idsOf = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  function tallyReroute(tally, result) {
+    if (!tally)
+      return result;
+    for (const id of idsOf(result.changed))
+      tally.changed.add(id);
+    for (const id of idsOf(result.rippled))
+      tally.rippled.add(id);
+    return result;
+  }
+  var boardFrameOf = (board) => ({ ...rectOf(board.node) });
+  var moved = (a, b) => Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
+  function buildTouched(parts) {
+    const { board, before, dirty, fit, tally } = parts;
+    const sorted = (xs) => [...new Set(xs)].sort();
+    return {
+      screens: sorted(dirty?.screens ?? []),
+      arrows: sorted([...tally?.changed ?? [], ...parts.extraArrows ?? []]),
+      groups: sorted([...dirty?.groups ?? [], ...fit?.painted ?? [], ...fit?.pushed ?? []]),
+      boardResized: moved(before, rectOf(board.node)),
+      rippled: sorted(tally?.rippled ?? [])
+    };
+  }
+  function mergeTouched(...all) {
+    const union = (pick) => [...new Set(all.flatMap(pick))].sort();
+    return { screens: union((t) => t.screens), arrows: union((t) => t.arrows), groups: union((t) => t.groups), boardResized: all.some((t) => t.boardResized), rippled: union((t) => t.rippled) };
+  }
+  var touchedJson = (t) => ({ screens: t.screens, arrows: t.arrows, groups: t.groups, boardResized: t.boardResized, rippled: t.rippled });
+
   // plugin-src/badge.ts
   var PAD_X = 8;
   var HEIGHT = 20;
@@ -6791,7 +7207,7 @@ ${logs.join(`
     }
     for (const b of boards.values())
       raiseArrows(b);
-    return ok({ updated: done, errors });
+    return ok({ updated: done, errors, touched: touchedJson({ ...emptyTouched(), screens: done.map((d) => String(d.id)) }) });
   };
   var badgeScreens = async (args) => {
     const dryRun = bool(args, "dryRun", false);
@@ -7085,7 +7501,8 @@ ${logs.join(`
       created: json2(batch.created),
       errors: batch.errors,
       removed,
-      ...batch.fit ? { issues: json2(batch.fit.issues), nesting: json2(batch.fit.nesting) } : {}
+      ...batch.fit ? { issues: json2(batch.fit.issues), nesting: json2(batch.fit.nesting) } : {},
+      touched: touchedJson(batch.touched ?? emptyTouched())
     };
   }
   var adoptFlowGroups = async (args) => {
@@ -7132,19 +7549,66 @@ ${logs.join(`
   var DEFAULT_ARROW_STYLE = { strokeVariableId: null, color: { r: 0.576, g: 0.839, b: 0.933 }, weight: 2, cornerRadius: 20 };
   var DARK_FILL = { type: "SOLID", color: { r: 0.067, g: 0.067, b: 0.067 } };
   var gridScreens = (screens) => screens.map((s) => ({ id: s.node.id, layoutId: layoutOfScreen(s.meta), col: s.meta.col, row: s.meta.row }));
-  async function finish(board, screens, stale, moves, shrink, extras, grids) {
+  async function planTouched(board, screens, moves, shrink, extras, grids, seed) {
+    const meta = extras ? { ...board.meta, colExtra: extras.colExtra, rowExtra: extras.rowExtra } : board.meta;
+    const size = { width: board.meta.screenW, height: board.meta.screenH };
+    const dirty = newDirty({ screens: seed.screens, groups: seed.groups, arrows: seed.arrows });
+    const rects = new Map(screens.map((s) => [s.node.id, rectOf(s.node)]));
+    const cells = new Map(screens.map((s) => [s.node.id, { col: s.meta.col, row: s.meta.row }]));
+    for (const m of moves) {
+      const have = rects.get(m.id);
+      if (!have)
+        continue;
+      const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, size) : cellRect2(meta, m.to.col, m.to.row);
+      if (want.x !== have.x || want.y !== have.y)
+        dirty.screens.add(m.id);
+      rects.set(m.id, { ...want });
+      cells.set(m.id, { col: m.to.col, row: m.to.row });
+    }
+    const frame = rectOf(board.node);
+    const need = isGrouped(board) ? boundsOfRects(meta, [...rects.values()]) : boardBounds(meta, [...cells.values()]);
+    const width = shrink ? need.x + need.width - frame.x : Math.max(frame.width, need.x + need.width - frame.x);
+    const height = shrink ? need.y + need.height - frame.y : Math.max(frame.height, need.y + need.height - frame.y);
+    for (const g of await loadGroups(board))
+      if (g.meta.screenIds.some((id) => dirty.screens.has(id)))
+        dirty.groups.add(g.id);
+    return {
+      screens: [...dirty.screens].sort(),
+      arrows: [...arrowScope(board, dirty) ?? []].sort(),
+      groups: [...dirty.groups].sort(),
+      boardResized: Math.abs(width - frame.width) > 0.5 || Math.abs(height - frame.height) > 0.5,
+      rippled: []
+    };
+  }
+  async function finish(board, screens, stale, moves, shrink, extras, grids, seed, dryRun = false) {
+    const dirty = seed ?? newDirty();
+    const staleOut = stale.map((s) => ({ ...s, fixedTo: { ...s.fixedTo } }));
+    if (dryRun) {
+      const planned = await planTouched(board, screens, moves, shrink, extras, grids, dirty);
+      return ok({ dryRun: true, boardId: board.node.id, moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })), stale: staleOut, touched: touchedJson(planned) });
+    }
+    const before = boardFrameOf(board);
+    const tally = newTally();
     if (extras)
       applyExtras(board, extras);
-    const moved = await applyMoves(board, screens, moves, grids);
-    const fit = await refitGroups(board, screens);
+    const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
+    const fit = await refitGroups(board, screens, { dirty });
     const size = await resizeBoard(board, screens, shrink, fit.extent);
-    const reroute = await rerouteBoards([board]);
-    return ok({ boardId: board.node.id, moved, stale: stale.map((s) => ({ ...s, fixedTo: { ...s.fixedTo } })), board: size, reroute, ...fit.active ? { groups: fit.summary } : {} });
+    const reroute = tallyReroute(tally, await rerouteBoards([board]));
+    const touched = buildTouched({ board, before, dirty, fit, tally });
+    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...fit.active ? { groups: fit.summary } : {}, touched: touchedJson(touched) });
   }
   var wholeNumber = (v, fallback, min) => {
     const n = v ?? fallback;
     return Number.isInteger(n) && n >= min ? n : null;
   };
+  function noteGroupChange(dirty, screens, screenId, groupId) {
+    const old = screens.find((s) => s.node.id === screenId)?.meta.flowGroupId;
+    if (old)
+      dirty.groups.add(old);
+    if (groupId)
+      dirty.groups.add(groupId);
+  }
   var moveScreen = async (args) => {
     const id = str(args, "id");
     const col = num(args, "col");
@@ -7158,7 +7622,9 @@ ${logs.join(`
     if (!stored)
       return fail(`${node.name} (${node.id}) is not an adopted screen. Run adopt_board first.`);
     const board = await loadBoard(stored.boardId);
-    const { screens, stale } = await loadScreens(board);
+    const dryRun = bool(args, "dryRun", false);
+    const dirty = newDirty({ screens: [node.id] });
+    const { screens, stale } = await loadScreens(board, dryRun ? {} : { dirty });
     const swap = bool(args, "swap", false);
     const groupArg = str(args, "group");
     const target = groupArg !== undefined ? await checkGroupArg(board.node.id, groupArg) : null;
@@ -7169,11 +7635,13 @@ ${logs.join(`
       if (!plan.ok)
         return fail(plan.error);
       if (target) {
-        const set = await setScreenGroup(board, screens, node.id, target.groupId);
+        const set = dryRun ? { ok: true } : await setScreenGroup(board, screens, node.id, target.groupId, dirty);
         if (!set.ok)
           return fail(set.error);
+        if (dryRun)
+          noteGroupChange(dirty, screens, node.id, target.groupId);
       }
-      return finish(board, screens, stale, plan.moves, false);
+      return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty, dryRun);
     }
     const groups = await loadGroups(board);
     const toLayout = target ? target.groupId ?? BOARD_GRID : undefined;
@@ -7184,17 +7652,19 @@ ${logs.join(`
       return fail("A swap across two groups would change both screens' groups. Move them one at a time.");
     const grids = groupGrids(board, groups);
     const into = toLayout ? groups.find((g) => g.id === toLayout) : undefined;
-    if (into && !into.meta.layout) {
+    if (into && !into.meta.layout && !dryRun) {
       const at = rectOf(node);
       const pitch = grids(BOARD_GRID);
       setGroupLayout(into, { originX: at.x - col * pitch.colWidth, originY: at.y - row * pitch.rowHeight });
     }
     if (target) {
-      const set = await setScreenGroup(board, screens, node.id, target.groupId);
+      const set = dryRun ? { ok: true } : await setScreenGroup(board, screens, node.id, target.groupId, dirty);
       if (!set.ok)
         return fail(set.error);
+      if (dryRun)
+        noteGroupChange(dirty, screens, node.id, target.groupId);
     }
-    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups));
+    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty, dryRun);
   };
   async function insertAlong(args, axis) {
     const tool = axis === "col" ? "insert_columns" : "insert_rows";
@@ -7207,20 +7677,21 @@ ${logs.join(`
       return fail("count must be a whole number from 1 to 50.");
     if (!Number.isInteger(after) || after < -1)
       return fail("after must be a whole number, -1 or more (-1 inserts before the first).");
+    const dryRun = bool(args, "dryRun", false);
     const board = await loadBoard(boardId);
     const { screens, stale } = await loadScreens(board);
     const groupArg = str(args, "groupId");
     if (!isGrouped(board)) {
       if (groupArg !== undefined)
         return fail(`${tool}: groupId only applies to a board with spacing "grouped".`);
-      return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count));
+      return finish(board, screens, stale, shiftPlan(cellsOf(screens), axis, after, count), false, shiftedExtras(board.meta, axis, after, count), undefined, undefined, dryRun);
     }
     const target = groupArg !== undefined ? await checkGroupArg(board.node.id, groupArg) : null;
     if (target && !target.ok)
       return fail(target.error);
     const layoutId = target?.ok ? target.groupId ?? BOARD_GRID : BOARD_GRID;
     const grids = groupGrids(board, await loadGroups(board));
-    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids);
+    return finish(board, screens, stale, shiftGridPlan(gridScreens(screens), layoutId, axis, after, count), false, undefined, grids, undefined, dryRun);
   }
   var insertColumns = (args) => insertAlong(args, "col");
   var insertRows = (args) => insertAlong(args, "row");
@@ -7229,10 +7700,11 @@ ${logs.join(`
     if (!boardId)
       return fail("compact_board needs boardId.");
     const board = await loadBoard(boardId);
-    const { screens, stale } = await loadScreens(board);
+    const dryRun = bool(args, "dryRun", false);
+    const { screens, stale } = await loadScreens(board, dryRun ? {} : { full: true });
     if (isGrouped(board))
-      return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)));
-    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)));
+      return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)), undefined, dryRun);
+    return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)), undefined, undefined, dryRun);
   };
   async function fontFor2(text) {
     const current = text.fontName;
@@ -8394,6 +8866,7 @@ ${v.grid}`).join(`
       await ensureBadge(copy, fresh, fresh.build);
     const bannerUpdated = banner ? await updateBanner(copy, banner) : false;
     const bounds = rectOf2(boardNode);
+    let resized = false;
     const grown = growBounds(bounds, [target, ...[label, routeText].flatMap((t) => t ? [rectOf2(t)] : [])], board.margin);
     if (grown.x !== bounds.x || grown.y !== bounds.y || grown.width !== bounds.width || grown.height !== bounds.height) {
       if (!("resize" in boardNode))
@@ -8401,8 +8874,10 @@ ${v.grid}`).join(`
       boardNode.x += grown.x - bounds.x;
       boardNode.y += grown.y - bounds.y;
       boardNode.resize(grown.width, grown.height);
+      resized = true;
     }
     const refit = await joinAndRefit(meta.boardId, copy.id, flowGroupId);
+    const touched = refit && "touched" in refit ? { ...refit.touched, screens: [...new Set([copy.id, ...refit.touched.screens])], boardResized: resized || refit.touched.boardResized } : { ...emptyTouched(), screens: [copy.id], boardResized: resized };
     return ok({
       id: copy.id,
       name: copy.name,
@@ -8414,7 +8889,8 @@ ${v.grid}`).join(`
       badgeId: badgeCopy?.id ?? null,
       bannerUpdated,
       flowGroupId,
-      ...refit ? { groups: refit } : {}
+      ...refit ? { groups: "summary" in refit ? refit.summary : refit } : {},
+      touched: touchedJson(touched)
     });
   };
 
@@ -9519,7 +9995,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "41902a07", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "f604e9b3", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9527,7 +10003,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"41902a07"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"f604e9b3"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

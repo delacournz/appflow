@@ -16,6 +16,7 @@ import { resolveOverlaps, type PlaceBox } from './group-place';
 import { BOARD_GRID, cellRectIn, migrateToGrouped } from './layout-grid';
 import { basePitchOf, pitchFromNeeds, samePitch, spacingOf } from './pitch';
 import { runSettle } from './settle';
+import { buildTouched, boardFrameOf, mergeTouched, newTally, tallyReroute, touchedJson, type Tally, type Touched } from './touched';
 import { addBands, gapDeficits, hasDeficits, type Block, type Deficits } from './gap-fix';
 import { boardsFor, connect, listArrows, loadBoard, readMeta, rectOf, rerouteBoards, rerouteFlow, sceneById, toLocal, type Board } from './flow';
 import {
@@ -714,8 +715,8 @@ async function internalArrowsOf(board: Board): Promise<{ from: string; to: strin
  * the board by whatever the drawn boxes still lack (gap-fix.ts); the growth is recomputed from the base on every call, so
  * the pitch neither ratchets up across calls nor stays grown once the need is gone. Returns the last fit.
  */
-async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
-    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute, dirty);
+async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute, dirty, tally);
     const scoped = dirty ? { dirty } : {};
     const uniform = spacingOf(board.meta) === 'uniform';
     const out = await runSettle<RefitResult, JsonObject>(
@@ -727,7 +728,7 @@ async function settleBoard(board: Board, screens: Screen[], first: RefitResult, 
             refit: (g) => refitGroups(board, screens, { ...(uniform ? { pitchExtra: g.more } : { bonus: g.bonus }), ...scoped }),
             redraw: async (f) => {
                 await resizeBoard(board, screens, false, f.extent);
-                return rerouteBoards([board], arrowScope(board, dirty));
+                return tallyReroute(tally, await rerouteBoards([board]));
             },
             sameBoxes: (a, b) => sameBoxes(a.boxes, b.boxes),
         },
@@ -744,7 +745,7 @@ const MAX_GROUPED_PASSES = 3;
  * Grouped boards have no pitch or extras to converge: after the arrows are drawn, refit once more so boxes wrap the labels
  * that landed inside them (and a box that grew pushes its neighbours), and redraw only when a box changed.
  */
-async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
@@ -755,22 +756,27 @@ async function settleGrouped(board: Board, screens: Screen[], first: RefitResult
         fit = next;
         if (same && next.shifted === 0) break;
         await resizeBoard(board, screens, false, next.extent);
-        drawn = await rerouteBoards([board], arrowScope(board, dirty));
+        drawn = tallyReroute(tally, await rerouteBoards([board]));
     }
     if (fit.active) await resizeBoard(board, screens, false, fit.extent);
     return { fit, reroute: drawn, passes };
 }
 
 /**
- * Refit, grow the background (never shrink it), redraw the arrows `dirty` reaches (see `arrowScope`), then settle. The tail
- * of every group tool.
+ * Refit, grow the background (never shrink it), then plan every arrow around the new boxes and write only the ones whose route
+ * changed. It plans all of them, not just the arrows `dirty` reaches, so a grown box cannot end up across an arrow nobody asked
+ * about: `rerouteBoards` keeps every drawn route that is still valid and skips its write. Then settle. The tail of every group
+ * tool. Returns what it wrote as `touched`.
  */
-async function syncBoard(board: Board, screens: Screen[], dirty: Dirty, opts: { releaseExtras?: boolean } = {}): Promise<{ fit: RefitResult; size: { width: number; height: number }; reroute: JsonObject }> {
+async function syncBoard(board: Board, screens: Screen[], dirty: Dirty, opts: { releaseExtras?: boolean } = {}): Promise<{ fit: RefitResult; size: { width: number; height: number }; reroute: JsonObject; touched: Touched }> {
+    const before = boardFrameOf(board);
+    const tally = newTally();
     const first = await refitGroups(board, screens, { ...opts, dirty });
-    const size = await resizeBoard(board, screens, false, first.extent);
-    const rerouted = await rerouteBoards([board], arrowScope(board, dirty));
-    const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty);
-    return { fit, size: await resizeBoard(board, screens, false, fit.extent), reroute };
+    await resizeBoard(board, screens, false, first.extent);
+    const rerouted = tallyReroute(tally, await rerouteBoards([board]));
+    const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty, tally);
+    const size = await resizeBoard(board, screens, false, fit.extent);
+    return { fit, size, reroute, touched: buildTouched({ board, before, dirty, fit, tally }) };
 }
 
 const rerouteBrief = (r: JsonObject): JsonObject => ({ rerouted: r.rerouted ?? 0, errors: r.errors ?? [], warnings: r.warnings ?? [] });
@@ -856,6 +862,10 @@ export const createFlowGroup: Handler = async (args) => {
     if (!scoped.ok) return fail(scoped.error);
 
     if (dryRun) {
+        const planned = (shifted: readonly string[], resized: boolean): JsonObject => {
+            const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ['new', ...(plan.parentId ? [plan.parentId] : [])] });
+            return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), boardResized: resized, rippled: [] });
+        };
         const next: GroupRec[] = [
             ...groups.map(recOf).map((g) => (g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
             { id: 'new', name: plan.name, ...(plan.parentId ? { parentId: plan.parentId } : {}), screenIds: plan.screenIds, style: styled.style },
@@ -870,6 +880,7 @@ export const createFlowGroup: Handler = async (args) => {
                 movedFromParent: plan.takeFromParent,
                 spacing: 'grouped',
                 screensShifted: 0,
+                touched: planned([], false),
             });
         }
         const base = { ...basePitchOf(board.meta), screenW: board.meta.screenW, screenH: board.meta.screenH };
@@ -885,6 +896,7 @@ export const createFlowGroup: Handler = async (args) => {
                 spacing: 'uniform',
                 pitch: { colWidth: pitch.colWidth, rowHeight: pitch.rowHeight },
                 screensShifted: samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }) ? 0 : screens.length,
+                touched: planned(samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }) ? [] : screens.map((s) => s.node.id), !samePitch(pitch, { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight })),
             });
         }
         const extras = groupBoundaryExtras(next, cellsOf(screens), board.meta);
@@ -897,6 +909,7 @@ export const createFlowGroup: Handler = async (args) => {
             movedFromParent: plan.takeFromParent,
             extras: { colExtra: bandsJson(extras.colExtra), rowExtra: bandsJson(extras.rowExtra) },
             screensShifted: extrasMoves(cellsOf(screens), board.meta, extras).length,
+            touched: planned(extrasMoves(cellsOf(screens), board.meta, extras).map((m) => m.id), extrasMoves(cellsOf(screens), board.meta, extras).length > 0),
         });
     }
 
@@ -923,7 +936,7 @@ export const createFlowGroup: Handler = async (args) => {
         if (s) setFlowGroup(s, rect.id);
     }
 
-    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] }));
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] }));
     return ok({
         groupId: rect.id,
         titleId: title.id,
@@ -940,6 +953,7 @@ export const createFlowGroup: Handler = async (args) => {
         issues: json(fit.issues),
         nesting: json(fit.nesting),
         reroute: rerouteBrief(reroute),
+        touched: touchedJson(touched),
     });
 };
 
@@ -993,7 +1007,7 @@ export const updateFlowGroup: Handler = async (args) => {
     }
 
     const changed = [...plan.removed, ...plan.screenIds.filter((id) => !before.includes(id))];
-    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(parentBefore ? [parentBefore] : []), ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(parentBefore ? [parentBefore] : []), ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
     return ok({
         groupId: group.id,
         boardId: board.node.id,
@@ -1009,6 +1023,7 @@ export const updateFlowGroup: Handler = async (args) => {
         issues: json(fit.issues),
         nesting: json(fit.nesting),
         reroute: rerouteBrief(reroute),
+        touched: touchedJson(touched),
     });
 };
 
@@ -1036,7 +1051,7 @@ export const deleteFlowGroup: Handler = async (args) => {
     if (group.title) group.title.remove();
 
     const remaining = groups.length - 1;
-    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
     return ok({
         deleted: group.id,
         boardId: board.node.id,
@@ -1047,6 +1062,7 @@ export const deleteFlowGroup: Handler = async (args) => {
         board: size,
         issues: json(fit.issues),
         reroute: rerouteBrief(reroute),
+        touched: touchedJson(touched),
     });
 };
 
@@ -1089,7 +1105,7 @@ export async function setScreenGroup(board: Board, screens: Screen[], screenId: 
  * After duplicate_screen: files the copy in `groupId` (when given), then refits, grows the background and reroutes. Skips
  * everything on a board without groups, so such boards behave as before. Returns null when skipped.
  */
-export async function joinAndRefit(boardId: string, screenId: string, groupId: string | null): Promise<JsonObject | null> {
+export async function joinAndRefit(boardId: string, screenId: string, groupId: string | null): Promise<{ summary: JsonObject; touched: Touched } | { error: string } | null> {
     const board = await loadBoard(boardId);
     if (!(await loadGroups(board)).length) return null;
     const { screens } = await loadScreens(board);
@@ -1097,8 +1113,8 @@ export async function joinAndRefit(boardId: string, screenId: string, groupId: s
         const r = await setScreenGroup(board, screens, screenId, groupId);
         if (!r.ok) return { error: r.error };
     }
-    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: [screenId], groups: groupId ? [groupId] : [] }));
-    return { ...fit.summary, board: size, reroute: rerouteBrief(reroute) };
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: [screenId], groups: groupId ? [groupId] : [] }));
+    return { summary: { ...fit.summary, board: size, reroute: rerouteBrief(reroute) }, touched };
 }
 
 /** reroute_flow: refits every grouped board first, so a hand-moved screen pulls its box along. */
@@ -1172,26 +1188,38 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
         if (boards.some((b) => isGrouped(b))) return fail('A grouped board cannot go back to uniform or banded spacing: its screens have group-local cells.');
         for (const board of boards) setSpacing(board, mode);
     }
+    const full = args.full === true;
+    const only = strList(args, 'arrowIds');
     const fits: JsonObject[] = [];
-    const first = new Map<string, RefitResult>();
+    const stale: JsonObject[] = [];
+    const first = new Map<string, { fit: RefitResult; dirty: Dirty; before: Rect; tally: Tally }>();
     for (const board of boards) {
         if (!(await loadGroups(board)).length) continue;
-        const { screens } = await loadScreens(board, { full: true });
-        const fit = await refitGroups(board, screens);
-        await resizeBoard(board, screens, false, fit.extent);
-        first.set(board.node.id, fit);
+        const dirty = newDirty({ arrows: only ?? [] });
+        const before = boardFrameOf(board);
+        const loaded = await loadScreens(board, full ? { full: true } : { dirty });
+        stale.push(...loaded.stale.filter((s) => !s.fixed).map((s) => ({ boardId: board.node.id, ...s, fixedTo: { ...s.fixedTo } })));
+        const fit = await refitGroups(board, loaded.screens, full ? {} : { dirty });
+        await resizeBoard(board, loaded.screens, false, fit.extent);
+        first.set(board.node.id, { fit, dirty, before, tally: newTally() });
     }
     const reply = await rerouteFlow(args);
+    const touched: Touched[] = [];
     for (const board of boards) {
-        const fit0 = first.get(board.node.id);
-        if (!fit0) continue;
-        const { screens } = await loadScreens(board, { full: true });
-        const settled = await settleBoard(board, screens, fit0, {}, null);
+        const start = first.get(board.node.id);
+        if (!start) continue;
+        const { screens } = await loadScreens(board, full ? { full: true } : { dirty: start.dirty });
+        const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally);
         await resizeBoard(board, screens, false, settled.fit.extent);
+        touched.push(buildTouched({ board, before: start.before, dirty: start.dirty, fit: settled.fit, tally: start.tally }));
         fits.push({ boardId: board.node.id, spacing: spacingOf(board.meta), pitch: { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }, settlePasses: settled.passes, ...settled.fit.summary });
     }
-    if (!reply.ok || !fits.length || typeof reply.result !== 'object' || reply.result === null || Array.isArray(reply.result)) return reply;
-    return ok({ ...reply.result, groups: fits, ...(conversions.length ? { conversions } : {}) });
+    if (!reply.ok || typeof reply.result !== 'object' || reply.result === null || Array.isArray(reply.result)) return reply;
+    const base = reply.result;
+    const own = typeof base.touched === 'object' && base.touched !== null && !Array.isArray(base.touched) ? (base.touched as JsonObject) : {};
+    const ownIds = (k: string): string[] => (Array.isArray(own[k]) ? (own[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []);
+    const merged = mergeTouched({ screens: [], arrows: ownIds('arrows'), groups: [], boardResized: false, rippled: ownIds('rippled') }, ...touched);
+    return ok({ ...base, ...(fits.length ? { groups: fits } : {}), ...(conversions.length ? { conversions } : {}), ...(stale.length ? { stale } : {}), touched: touchedJson(merged) });
 };
 
 /** connect: after the arrow and its label exist, refit and report any box the label now crosses. */
@@ -1207,14 +1235,20 @@ export const connectWithGroups: Handler = async (args) => {
     const { screens } = await loadScreens(board);
     const arrowId = typeof reply.result.arrowGroupId === 'string' ? reply.result.arrowGroupId : null;
     const dirty = newDirty({ arrows: arrowId ? [arrowId] : [] });
+    const before = boardFrameOf(board);
+    const tally = newTally();
     let fit = await refitGroups(board, screens, { dirty });
     let reroute: JsonObject | null = null;
     if (fit.extrasChanged) {
         await resizeBoard(board, screens, false, fit.extent);
-        reroute = await rerouteBoards([board], arrowScope(board, dirty));
+        reroute = tallyReroute(tally, await rerouteBoards([board]));
     }
-    fit = (await settleBoard(board, screens, fit, {}, dirty)).fit;
-    return ok({ ...reply.result, groups: fit.summary, ...(reroute ? { reroute: rerouteBrief(reroute) } : {}) }, { logs: reply.logs });
+    fit = (await settleBoard(board, screens, fit, {}, dirty, tally)).fit;
+    const own = reply.result.touched;
+    const connected = typeof own === 'object' && own !== null && !Array.isArray(own) ? (own as JsonObject) : {};
+    const ids = (k: string): string[] => (Array.isArray(connected[k]) ? (connected[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []);
+    const touched = buildTouched({ board, before, dirty, fit, tally, extraArrows: [...ids('arrows'), ...(arrowId ? [arrowId] : [])] });
+    return ok({ ...reply.result, groups: fit.summary, ...(reroute ? { reroute: rerouteBrief(reroute) } : {}), touched: touchedJson({ ...touched, rippled: [...new Set([...touched.rippled, ...ids('rippled')])].sort() }) }, { logs: reply.logs });
 };
 
 export type GroupSpec = { key: string; name: string; screenIds: string[]; parentKey?: string };
@@ -1224,7 +1258,7 @@ export type BatchCreated = { key: string; groupId: string; titleId: string; name
  * Creates several groups (parents before children) with one refit and reroute at the end, for adopt_flow_groups.
  * A spec the membership rules refuse is reported in `errors` and skipped.
  */
-export async function createGroupsBatch(board: Board, screens: Screen[], specs: readonly GroupSpec[]): Promise<{ created: BatchCreated[]; errors: string[]; fit: RefitResult | null; reroute: JsonObject | null }> {
+export async function createGroupsBatch(board: Board, screens: Screen[], specs: readonly GroupSpec[]): Promise<{ created: BatchCreated[]; errors: string[]; fit: RefitResult | null; reroute: JsonObject | null; touched: Touched | null }> {
     const groups = await loadGroups(board);
     reconcile(groups, screens, true);
     const onBoard = new Set(screens.map((s) => s.node.id));
@@ -1259,8 +1293,8 @@ export async function createGroupsBatch(board: Board, screens: Screen[], specs: 
         idOf.set(spec.key, rect.id);
         created.push({ key: spec.key, groupId: rect.id, titleId: title.id, name: plan.name });
     }
-    if (!created.length) return { created, errors, fit: null, reroute: null };
+    if (!created.length) return { created, errors, fit: null, reroute: null, touched: null };
     const picked = specs.flatMap((sp) => sp.screenIds);
-    const { fit, reroute } = await syncBoard(board, screens, newDirty({ screens: picked, groups: created.map((c) => c.groupId) }));
-    return { created, errors, fit, reroute };
+    const { fit, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: picked, groups: created.map((c) => c.groupId) }));
+    return { created, errors, fit, reroute, touched };
 }

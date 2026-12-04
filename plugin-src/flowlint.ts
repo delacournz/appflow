@@ -1,5 +1,5 @@
 import type { JsonObject } from '../shared/protocol';
-import { loadBoard, readMeta } from './flow';
+import { listArrows, loadBoard, readMeta } from './flow';
 import { BOARD_KEY, parseBoardMeta } from './flowmeta';
 import { boardLayoutLint } from './layout-lint';
 import { isScene, requireNode, walk } from './nodes';
@@ -68,11 +68,35 @@ export function classifyArrow(points: readonly Pt[], tolerance = 1): { heading: 
     return { heading, issues };
 }
 
-/** Reports every arrow vector under a node (or the current page) that points or runs left. */
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '').map((x) => x.replace('-', ':')) : []);
+
+/**
+ * The ids a scoped lint reports on: the given screens and arrows, plus every arrow with an end on a given screen (its group, line,
+ * dot and label). A layout issue is in scope when any id it names is in this set.
+ */
+async function scopeOf(boardNodes: readonly BaseNode[], ids: readonly string[]): Promise<Set<string>> {
+    const scope = new Set(ids);
+    for (const node of boardNodes) {
+        for (const a of listArrows(await loadBoard(node.id))) {
+            const mine = [a.group.id, a.meta.vectorId, a.meta.dotId, a.meta.labelId];
+            if (ids.includes(a.meta.from) || ids.includes(a.meta.to) || mine.some((id) => ids.includes(id))) for (const id of mine) scope.add(id);
+        }
+    }
+    return scope;
+}
+
+const inScope = (issue: JsonObject, scope: Set<string>): boolean => Object.entries(issue).some(([k, v]) => k !== 'boardId' && typeof v === 'string' && scope.has(v));
+
+/**
+ * Reports every arrow vector under a node (or the current page) that points or runs left, plus the board layout checks. With `ids`
+ * (screen or arrow ids) only the issues that name one of them, or an arrow ending on one, are returned; `globalErrorCount` is the
+ * number of errors on the whole page either way, so a scoped call still shows whether anything is broken elsewhere. Read-only.
+ */
 export const lintFlowLayout: Handler = async (args: JsonObject) => {
     const id = str(args, 'nodeId');
     const root = id ? await requireNode(id) : figma.currentPage;
     const tolerance = num(args, 'tolerance') ?? 1;
+    const wanted = strings(args.ids);
     const issues: JsonObject[] = [];
     let checked = 0;
     const boardMetas = ('children' in root ? [root, ...root.children] : [root]).flatMap((n) => readMeta(n, BOARD_KEY, parseBoardMeta) ?? []);
@@ -99,8 +123,22 @@ export const lintFlowLayout: Handler = async (args: JsonObject) => {
         layoutIssues.push(...r.issues.map((i) => ({ boardId: r.boardId, ...i })));
         for (const [k, v] of Object.entries(r.counts)) counts[k] = (counts[k] ?? 0) + v;
     }
+    const globalErrorCount = issues.length + layoutIssues.filter((i) => i.severity !== 'info').length;
+    let scope: Set<string> | null = null;
+    if (wanted.length) {
+        scope = await scopeOf(boardNodes, wanted);
+        const keep = scope;
+        const inside = issues.filter((i) => keep.has(String(i.id)));
+        const insideLayout = layoutIssues.filter((i) => inScope(i, keep));
+        issues.splice(0, issues.length, ...inside);
+        layoutIssues.splice(0, layoutIssues.length, ...insideLayout);
+        for (const k of Object.keys(counts)) delete counts[k];
+        for (const i of insideLayout) counts[String(i.kind)] = (counts[String(i.kind)] ?? 0) + 1;
+    }
     return ok({
         checked,
+        ...(scope ? { scopedTo: wanted } : {}),
+        globalErrorCount,
         passed: issues.length === 0 && layoutIssues.every((i) => i.severity === 'info'),
         issues,
         layoutIssues,

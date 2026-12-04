@@ -150,6 +150,17 @@ describe('protocol', () => {
         expect(promptText(await mc.getPrompt({ name: 'verify_built' }))).toContain('set_screen_status');
     });
 
+    test('AFMIN scope flags: full, ids and dryRun are in the schemas and touched is documented', async () => {
+        const tools = await listTools();
+        const props = (n: string): string[] => Object.keys((tools.find((t) => t.name === n)?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {});
+        expect(props('reroute_flow')).toContain('full');
+        expect(props('lint_flow_layout')).toContain('ids');
+        for (const n of ['move_screen', 'insert_columns', 'insert_rows', 'compact_board', 'create_flow_group']) expect(props(n)).toContain('dryRun');
+        for (const n of ['move_screen', 'insert_columns', 'insert_rows', 'compact_board', 'create_flow_group', 'update_flow_group', 'delete_flow_group', 'connect', 'set_screen_status', 'reroute_flow']) {
+            expect(tools.find((t) => t.name === n)?.description ?? '').toContain('touched');
+        }
+    });
+
     test('ungrouped screens: ungroup_screens exists and the layout skill says screens are top-level', async () => {
         const mc = await client();
         const tools = await listTools();

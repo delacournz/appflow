@@ -1,3 +1,4 @@
+import { emptyTouched, touchedJson } from './touched';
 import type { JsonObject } from '../shared/protocol';
 import { boardsFor, collectBadges, collectScreens, raiseArrows, readMeta, rectOf, sceneById, type Board } from './flow';
 import { orphanBadges } from './badge-link';
@@ -155,7 +156,7 @@ export const setScreenStatus: Handler = async (args) => {
         }
     }
     for (const b of boards.values()) raiseArrows(b);
-    return ok({ updated: done, errors });
+    return ok({ updated: done, errors, touched: touchedJson({ ...emptyTouched(), screens: done.map((d) => String(d.id)) }) });
 };
 
 export const badgeScreens: Handler = async (args) => {
