@@ -151,6 +151,39 @@ describe('case G: arrows sharing a corridor keep a lane step apart', () => {
         const edges = GROUPS.flatMap((g) => boxEdges(g.box));
         for (const id of ['flow2', 'flow1', 'code']) expect(laneConflicts(routeOf(plans, id).points, edges)).toBe(false);
     });
+
+    test('no arrow runs through a screen that is not its own end', () => {
+        for (const it of items) expect(screensCrossed(routeOf(plans, it.id).points, [...SCREENS, codeTarget], [it.ends.source, it.ends.target])).toBe(0);
+    });
+});
+
+describe('case H: an entry band blocked only far from the target still serves', () => {
+    const button = rect(10160, 3300, 333, 100);
+    const flow1Low = group(rect(19680, 14988, 4237, 2408));
+    const paymentsTall = group(rect(19508, 9792, 4581, 7776));
+    const groups = [tabs, groupA, groupB, groupC, groupD, paymentsTall, flow2, flow1Low];
+    const merchant = rect(19852, 15260, 393, 852);
+    const codeTarget = rect(20552, 15260, 393, 852);
+    const farAbove = rect(12000, 14980, 393, 852);
+    const farBelow = rect(12000, 16000, 393, 852);
+    const screens = [tab, target2, merchant, codeTarget, farAbove, farBelow];
+    const items = [
+        { id: 'flow1', ends: ends(tab, merchant) },
+        { id: 'code', ends: ends(tab, codeTarget, button) },
+        { id: 'merchant', ends: ends(merchant, codeTarget) },
+    ];
+    const plans = planRoutes(cfgOf(3, { groups, screens }), items);
+
+    test('the code arrow goes over the screen in front of its target, not through it', () => {
+        const it = items[1] as (typeof items)[number];
+        const r = routeOf(plans, 'code');
+        expect(screensCrossed(r.points, screens, [it.ends.source, it.ends.target])).toBe(0);
+        expect(plans.find((p) => p.id === 'code')?.warning).toBeUndefined();
+    });
+
+    test('it does not share the flow1 arrow line', () => {
+        expect(sharedRunLength(routeOf(plans, 'code').points, routeOf(plans, 'flow1').points)).toBeLessThanOrEqual(1);
+    });
 });
 
 describe('case D: an arrow inside one group never detours', () => {

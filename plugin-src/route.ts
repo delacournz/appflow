@@ -325,9 +325,10 @@ const CORRIDOR_STEPS = 5;
  * `bands` are ys just above and below each group that overlaps the source-target x-range, `drops` are xs just left and
  * right of each group plus the gutter in front of the target, and `entryBands` are the target's own row-gap bands.
  * Bands outside the start..entry y-span (plus one source row) and drops not strictly between the source's right edge
- * and the target's left edge are dropped, so no candidate ever makes a run go left. Entry bands that cut through a screen in `screens` (every screen rect) are dropped too.
+ * and the target's left edge are dropped, so no candidate ever makes a run go left. Entry bands are never pruned for screens
+ * here: an entry leg runs only from its drop to the target, so the search checks each one against the screens it passes.
  */
-export function corridorCandidates(source: Rect, target: Rect, groups: readonly Rect[], screens: readonly Rect[], rowGap = DEFAULT_ROW_GAP): { bands: number[]; drops: number[]; entryBands: number[] } {
+export function corridorCandidates(source: Rect, target: Rect, groups: readonly Rect[], rowGap = DEFAULT_ROW_GAP): { bands: number[]; drops: number[]; entryBands: number[] } {
     const x0 = right(source);
     const x1 = target.x;
     const sy = midY(source);
@@ -345,8 +346,7 @@ export function corridorCandidates(source: Rect, target: Rect, groups: readonly 
             for (const x of [g.x - GROUP_CLEAR - step, right(g) + GROUP_CLEAR + step]) if (x > x0 && x < x1) drops.add(x);
         }
     }
-    const entryBands = bandsFor(target, rowGap).filter((y) => !screens.some((r) => y > r.y && y < bottom(r) && right(r) > x0 && r.x < x1));
-    return { bands: [...bands], drops: [...drops], entryBands };
+    return { bands: [...bands], drops: [...drops], entryBands: bandsFor(target, rowGap) };
 }
 
 /**

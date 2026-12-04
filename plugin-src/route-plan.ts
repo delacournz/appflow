@@ -452,6 +452,8 @@ type CorridorSearch = {
 };
 type CorridorPick = { route: Route; c: number; opts: CorridorOptions };
 
+const sameRect = (a: Rect, b: Rect): boolean => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
 /** True when the values never run against `dir` (+1 rising, -1 falling). */
 const monotone = (ys: readonly number[], dir: number): boolean => ys.slice(1).every((y, k) => (y - (ys[k] as number)) * dir >= 0);
 
@@ -478,7 +480,7 @@ function searchCorridors(q: CorridorSearch): CorridorPick | null {
     const { source, target, trigger, groups, own } = q;
     const rects = groups.map(groupRectOf);
     const foreign = rects.filter((_, i) => !own.has(i));
-    const cand = corridorCandidates(source, target, rects, q.screens, q.rowGap);
+    const cand = corridorCandidates(source, target, rects, q.rowGap);
     const start = trigger ? triggerDot(trigger, source) : { x: source.x + source.width, y: source.y + source.height / 2 };
     const ey = Math.min(Math.max(target.y + target.height / 2, target.y + EDGE_MARGIN), target.y + target.height - EDGE_MARGIN);
     const dir = ey >= start.y ? 1 : -1;
@@ -498,6 +500,19 @@ function searchCorridors(q: CorridorSearch): CorridorPick | null {
             if (!found.best || c < found.best.c) found.best = { route, c, opts: row.opts };
             if (found.best.c < 1) return;
         }
+    };
+    /** The least drop x whose entry leg along height `y` (from the drop to `entryX`) passes no screen but the source or target. */
+    const entryFrom = new Map<number, number>();
+    const clearFrom = (y: number): number => {
+        const known = entryFrom.get(y);
+        if (known !== undefined) return known;
+        let from = -Infinity;
+        for (const r of q.screens) {
+            if (sameRect(r, source) || sameRect(r, target)) continue;
+            if (y > r.y + 1 && y < r.y + r.height - 1 && r.x + 1 < entryX) from = Math.max(from, r.x + r.width - 1);
+        }
+        entryFrom.set(y, from);
+        return from;
     };
     const entryTail = new Map<number, boolean>();
     const entryClear = (entryBandY: number): boolean => {
@@ -520,7 +535,7 @@ function searchCorridors(q: CorridorSearch): CorridorPick | null {
                     for (const dropX of cand.drops) {
                         if (dropX <= x1 || dropX >= maxDrop || dropX > limit) continue;
                         for (const entryBandY of entryBands) {
-                            if (entryBandY !== undefined && dropX >= entryX) continue;
+                            if (entryBandY !== undefined && (dropX >= entryX || dropX < clearFrom(entryBandY))) continue;
                             const ys = entryBandY === undefined ? [start.y, bandY, ey] : [start.y, bandY, entryBandY, ey];
                             if (monotone(ys, dir) !== upright) continue;
                             const opts: CorridorOptions = entryBandY === undefined ? { bandY, dropX, lane } : { bandY, dropX, lane, entryBandY, entryX };

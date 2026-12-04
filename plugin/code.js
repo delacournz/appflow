@@ -4959,7 +4959,7 @@ ${logs.join(`
   }
   var DEFAULT_ROW_GAP2 = 260;
   var CORRIDOR_STEPS = 5;
-  function corridorCandidates(source, target, groups, screens, rowGap = DEFAULT_ROW_GAP2) {
+  function corridorCandidates(source, target, groups, rowGap = DEFAULT_ROW_GAP2) {
     const x0 = right3(source);
     const x1 = target.x;
     const sy = midY(source);
@@ -4981,8 +4981,7 @@ ${logs.join(`
             drops.add(x);
       }
     }
-    const entryBands = bandsFor(target, rowGap).filter((y) => !screens.some((r) => y > r.y && y < bottom3(r) && right3(r) > x0 && r.x < x1));
-    return { bands: [...bands], drops: [...drops], entryBands };
+    return { bands: [...bands], drops: [...drops], entryBands: bandsFor(target, rowGap) };
   }
   function routeJoinViaCorridor(source, target, trigger, trunkX, opts) {
     const r = routeViaCorridor(source, target, trigger, { ...opts, entryX: trunkX });
@@ -5380,6 +5379,7 @@ ${logs.join(`
   var CORRIDOR_POOL = 64;
   var CORRIDOR_LANES = 5;
   var CORRIDOR_BUDGET = 192;
+  var sameRect2 = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
   var monotone = (ys, dir) => ys.slice(1).every((y, k) => (y - ys[k]) * dir >= 0);
   var cornersOf = (start, x1, ey, targetX, o) => [
     start,
@@ -5394,7 +5394,7 @@ ${logs.join(`
     const { source, target, trigger, groups, own } = q;
     const rects = groups.map(groupRectOf);
     const foreign = rects.filter((_, i) => !own.has(i));
-    const cand = corridorCandidates(source, target, rects, q.screens, q.rowGap);
+    const cand = corridorCandidates(source, target, rects, q.rowGap);
     const start = trigger ? triggerDot(trigger, source) : { x: source.x + source.width, y: source.y + source.height / 2 };
     const ey = Math.min(Math.max(target.y + target.height / 2, target.y + EDGE_MARGIN), target.y + target.height - EDGE_MARGIN);
     const dir = ey >= start.y ? 1 : -1;
@@ -5415,6 +5415,21 @@ ${logs.join(`
         if (found.best.c < 1)
           return;
       }
+    };
+    const entryFrom = new Map;
+    const clearFrom = (y) => {
+      const known = entryFrom.get(y);
+      if (known !== undefined)
+        return known;
+      let from = -Infinity;
+      for (const r of q.screens) {
+        if (sameRect2(r, source) || sameRect2(r, target))
+          continue;
+        if (y > r.y + 1 && y < r.y + r.height - 1 && r.x + 1 < entryX)
+          from = Math.max(from, r.x + r.width - 1);
+      }
+      entryFrom.set(y, from);
+      return from;
     };
     const entryTail = new Map;
     const entryClear = (entryBandY) => {
@@ -5441,7 +5456,7 @@ ${logs.join(`
               if (dropX <= x1 || dropX >= maxDrop || dropX > limit)
                 continue;
               for (const entryBandY of entryBands) {
-                if (entryBandY !== undefined && dropX >= entryX)
+                if (entryBandY !== undefined && (dropX >= entryX || dropX < clearFrom(entryBandY)))
                   continue;
                 const ys = entryBandY === undefined ? [start.y, bandY, ey] : [start.y, bandY, entryBandY, ey];
                 if (monotone(ys, dir) !== upright)
@@ -9488,7 +9503,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "fdc34ccf", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "ace1a4fa", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9496,7 +9511,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"fdc34ccf"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"ace1a4fa"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

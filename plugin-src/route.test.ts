@@ -569,26 +569,26 @@ describe('corridorCandidates', () => {
 
     test('bands hug group edges inside the y-span and drop those outside', () => {
         const g: Rect = { x: 3000, y: 2000, width: 1000, height: 1000 };
-        const { bands } = corridorCandidates(src, tgt, [g], []);
+        const { bands } = corridorCandidates(src, tgt, [g]);
         expect(bands).toContain(2000 - 48);
         expect(bands).toContain(3000 + 48);
         expect(bands).toContain(3000 + 48 + 4 * LANE_STEP);
         const far: Rect = { x: 3000, y: -9000, width: 1000, height: 1000 };
-        const out = corridorCandidates(src, tgt, [far], []).bands;
+        const out = corridorCandidates(src, tgt, [far]).bands;
         expect(out.every((y) => y >= sy - H && y <= ey + H)).toBe(true);
         expect(out).not.toContain(-8000 + 48);
     });
 
     test('a group outside the x-range contributes no bands', () => {
         const g: Rect = { x: 20000, y: 2000, width: 1000, height: 1000 };
-        expect(corridorCandidates(src, tgt, [g], []).bands).toEqual([]);
+        expect(corridorCandidates(src, tgt, [g]).bands).toEqual([]);
     });
 
     test('drops stay strictly between the source right edge and the target', () => {
         const g1: Rect = { x: 3000, y: 2000, width: 1000, height: 1000 };
         const g2: Rect = { x: 8990, y: 2000, width: 1000, height: 1000 };
         const g3: Rect = { x: 100, y: 2000, width: 200, height: 1000 };
-        const { drops } = corridorCandidates(src, tgt, [g1, g2, g3], []);
+        const { drops } = corridorCandidates(src, tgt, [g1, g2, g3]);
         expect(drops).toContain(3000 - 48);
         expect(drops).toContain(4000 + 48);
         expect(drops.every((x) => x > W && x < tgt.x)).toBe(true);
@@ -597,19 +597,18 @@ describe('corridorCandidates', () => {
     });
 
     test('target.x - FAN_EDGE is always a drop', () => {
-        expect(corridorCandidates(src, tgt, [], []).drops).toEqual([tgt.x - FAN_EDGE]);
+        expect(corridorCandidates(src, tgt, []).drops).toEqual([tgt.x - FAN_EDGE]);
     });
 
-    test('entryBands are the target row-gap bands', () => {
-        const { entryBands } = corridorCandidates(src, tgt, [], [tgt]);
+    test('entryBands are the target row-gap bands (screens are checked per entry leg by the search)', () => {
+        const { entryBands } = corridorCandidates(src, tgt, []);
         expect(entryBands).toEqual(bandsFor(tgt, 260));
         expect(entryBands.length).toBeGreaterThan(0);
-        const blocker: Rect = { x: 5000, y: entryBands[0] as number - 10, width: 400, height: 20 };
-        expect(corridorCandidates(src, tgt, [], [blocker]).entryBands).not.toContain(entryBands[0]);
+
     });
 
     test('entryBands follow the rowGap given', () => {
-        expect(corridorCandidates(src, tgt, [], [], 100).entryBands).toEqual(bandsFor(tgt, 100));
+        expect(corridorCandidates(src, tgt, [], 100).entryBands).toEqual(bandsFor(tgt, 100));
     });
 });
 
