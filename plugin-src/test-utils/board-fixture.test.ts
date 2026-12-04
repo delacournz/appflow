@@ -90,6 +90,7 @@ describe('grouped fixture', () => {
         const fit = await refitGroups(board, screens);
         expect(fit.active).toBe(true);
         expect(fit.boxes.map((b) => b.id).sort()).toEqual(f.groups.map((g) => g.rectId).sort());
-        expect(f.touched().groups.sort()).toEqual(['G1', 'G2']);
+        expect([...fit.painted].sort()).toEqual(f.groups.map((g) => g.rectId).sort());
+        expect(f.touched().groups).toEqual([]);
     });
 });

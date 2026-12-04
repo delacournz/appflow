@@ -10,7 +10,7 @@
  * `finish` or `rerouteBoards`, so hooks can call it freely; callers reroute afterwards when `extrasChanged`.
  */
 import type { JsonObject, JsonValue } from '../shared/protocol';
-import { applyBanded, applyExtras, applyMoves, applyPitch, gridLookup, isGrouped, layoutOfScreen, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeScreen, type GridLookup, type Screen } from './board-ops';
+import { applyBanded, applyExtras, applyMoves, applyPitch, arrowScope, gridLookup, isGrouped, layoutOfScreen, newDirty, setPluginDataIfChanged, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeBoardMeta, writeScreen, type Dirty, type GridLookup, type Screen } from './board-ops';
 import { planBlockShifts, planRegrid } from './grid-plan';
 import { resolveOverlaps, type PlaceBox } from './group-place';
 import { BOARD_GRID, cellRectIn, migrateToGrouped } from './layout-grid';
@@ -59,7 +59,7 @@ import {
     titleName,
     type GroupRec,
 } from './flow-group-plan';
-import { BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type GroupMeta, type GroupStyle } from './flowmeta';
+import { FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type GroupMeta, type GroupStyle } from './flowmeta';
 import { defaultMetrics } from './flow-group';
 import { deferredGroupIds, effectiveScope, scopeFromInput, scopeLook, type ScopeLook } from './scope';
 import { refreshBadge } from './badge';
@@ -112,7 +112,8 @@ function ensureHolder(board: Board): FrameNode {
         holder.y = at.y;
         holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
     }
-    holder.name = holderName(boardNameOf(board));
+    const name = holderName(boardNameOf(board));
+    if (holder.name !== name) holder.name = name;
     placeHolder(board, holder);
     return holder;
 }
@@ -155,7 +156,7 @@ async function syncScopeBadges(screens: readonly Screen[], groups: readonly Load
 /** Room the tag pill takes in the title bar beyond its text, in title characters (padding plus the gap before it). */
 const TAG_EXTRA_CHARS = 3;
 
-const writeGroup = (g: LoadedGroup): void => g.rect.setSharedPluginData(FLOW_NAMESPACE, GROUP_KEY, JSON.stringify(g.meta));
+const writeGroup = (g: LoadedGroup): void => void setPluginDataIfChanged(g.rect, GROUP_KEY, JSON.stringify(g.meta));
 
 /** Stores where a group's own grid starts (its cell 0,0). */
 export function setGroupLayout(g: LoadedGroup, layout: { originX: number; originY: number }): void {
@@ -201,61 +202,72 @@ export async function footprintOf(s: Screen): Promise<Footprint> {
     return { frame, route: text, badge: badgeRect, content: memberContentRect(frame, text ?? undefined, badgeRect ?? undefined) };
 }
 
+/** Assigns a node property only when its value differs, so a repaint of an unchanged box writes nothing. */
+function put<N extends object, K extends keyof N>(node: N, key: K, value: N[K]): void {
+    if (JSON.stringify(node[key]) === JSON.stringify(value)) return;
+    node[key] = value;
+}
+
+/** Resizes a node only when its size differs by more than half a pixel. */
+function fitSize(node: SceneNode & LayoutMixin, width: number, height: number): void {
+    if (Math.abs(node.width - width) > 0.5 || Math.abs(node.height - height) > 0.5) node.resize(width, height);
+}
+
 function place(holder: FrameNode, node: SceneNode & LayoutMixin, at: { x: number; y: number }): void {
     const p = toLocal(holder, at);
-    node.x = p.x;
-    node.y = p.y;
+    put(node, 'x', p.x);
+    put(node, 'y', p.y);
 }
 
 /** Draws one group's box and title at `fit`. Returns the title's real rect (its height is known only after rendering). */
 async function paintGroup(holder: FrameNode, g: LoadedGroup, fit: FittedBox, look: ScopeLook): Promise<Rect> {
     const { style, name } = g.meta;
     const rect = g.rect;
-    rect.visible = true;
-    rect.name = rectName(name);
-    rect.fills = [];
-    rect.strokes = [{ type: 'SOLID', color: hexToRgb(look.stroke) }];
-    rect.strokeWeight = style.strokeWeight;
-    rect.dashPattern = look.dash;
-    rect.strokeAlign = 'INSIDE';
-    rect.resize(fit.box.width, fit.box.height);
+    put(rect, 'visible', true);
+    put(rect, 'name', rectName(name));
+    put(rect, 'fills', []);
+    put(rect, 'strokes', [{ type: 'SOLID', color: hexToRgb(look.stroke) }]);
+    put(rect, 'strokeWeight', style.strokeWeight);
+    put(rect, 'dashPattern', look.dash);
+    put(rect, 'strokeAlign', 'INSIDE');
+    fitSize(rect, fit.box.width, fit.box.height);
     place(holder, rect, fit.box);
 
     const height = titleHeightOf(style.titleSize);
     const bar = await titleBarFor(holder, g);
-    bar.visible = true;
-    bar.name = titleName(name);
-    bar.fills = [{ type: 'SOLID', color: hexToRgb(style.titleFill) }];
-    bar.layoutMode = 'HORIZONTAL';
-    bar.primaryAxisSizingMode = 'FIXED';
-    bar.counterAxisSizingMode = 'FIXED';
-    bar.primaryAxisAlignItems = 'MIN';
-    bar.counterAxisAlignItems = 'CENTER';
-    bar.paddingLeft = TITLE_PAD_X;
-    bar.paddingRight = TITLE_PAD_X;
-    bar.paddingTop = Math.round((height - titleLineOf(style.titleSize)) / 2);
-    bar.paddingBottom = bar.paddingTop;
-    bar.itemSpacing = Math.round(style.titleSize * 0.5);
-    bar.clipsContent = true;
-    bar.resize(fit.box.width, height);
+    put(bar, 'visible', true);
+    put(bar, 'name', titleName(name));
+    put(bar, 'fills', [{ type: 'SOLID', color: hexToRgb(style.titleFill) }]);
+    put(bar, 'layoutMode', 'HORIZONTAL');
+    put(bar, 'primaryAxisSizingMode', 'FIXED');
+    put(bar, 'counterAxisSizingMode', 'FIXED');
+    put(bar, 'primaryAxisAlignItems', 'MIN');
+    put(bar, 'counterAxisAlignItems', 'CENTER');
+    put(bar, 'paddingLeft', TITLE_PAD_X);
+    put(bar, 'paddingRight', TITLE_PAD_X);
+    put(bar, 'paddingTop', Math.round((height - titleLineOf(style.titleSize)) / 2));
+    put(bar, 'paddingBottom', bar.paddingTop);
+    put(bar, 'itemSpacing', Math.round(style.titleSize * 0.5));
+    put(bar, 'clipsContent', true);
+    fitSize(bar, fit.box.width, height);
     const text = bar.children.find((c): c is TextNode => c.type === 'TEXT') ?? figma.createText();
     if (text.parent !== bar) bar.appendChild(text);
     await figma.loadFontAsync(TITLE_FONT);
-    text.fontName = TITLE_FONT;
-    text.fontSize = style.titleSize;
-    text.lineHeight = { unit: 'PIXELS', value: titleLineOf(style.titleSize) };
-    text.fills = [{ type: 'SOLID', color: hexToRgb(style.titleColor) }];
-    text.textAlignHorizontal = 'LEFT';
-    text.textTruncation = 'ENDING';
-    text.maxLines = 1;
+    put(text, 'fontName', TITLE_FONT);
+    put(text, 'fontSize', style.titleSize);
+    put(text, 'lineHeight', { unit: 'PIXELS', value: titleLineOf(style.titleSize) });
+    put(text, 'fills', [{ type: 'SOLID', color: hexToRgb(style.titleColor) }]);
+    put(text, 'textAlignHorizontal', 'LEFT');
+    put(text, 'textTruncation', 'ENDING');
+    put(text, 'maxLines', 1);
     if (text.characters !== name) text.characters = name;
     // A FILL/HUG text child with HEIGHT auto-resize collapses to 0 width in a fixed bar, so pin an explicit width.
-    text.layoutGrow = 0;
-    text.textAutoResize = 'NONE';
+    put(text, 'layoutGrow', 0);
+    put(text, 'textAutoResize', 'NONE');
     const tagWidth = await paintTag(bar, look, style);
     const room = fit.box.width - TITLE_PAD_X * 2 - (tagWidth ? tagWidth + bar.itemSpacing : 0);
-    text.resize(Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
-    text.name = name;
+    fitSize(text, Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
+    put(text, 'name', name);
     const at = { x: fit.box.x, y: fit.box.y - height };
     place(holder, bar, at);
     return { x: at.x, y: at.y, width: fit.box.width, height };
@@ -276,24 +288,24 @@ async function paintTag(bar: FrameNode, look: ScopeLook, style: GroupStyle): Pro
     const line = titleLineOf(style.titleSize);
     const size = Math.round(style.titleSize * 0.7);
     const padX = Math.round(style.titleSize * 0.35);
-    pill.name = `Group tag · ${look.tag}`;
-    pill.layoutMode = 'NONE';
-    pill.fills = [{ type: 'SOLID', color: hexToRgb(look.stroke) }];
-    pill.cornerRadius = Math.round(line / 2);
-    pill.clipsContent = false;
-    pill.layoutGrow = 0;
+    put(pill, 'name', `Group tag · ${look.tag}`);
+    put(pill, 'layoutMode', 'NONE');
+    put(pill, 'fills', [{ type: 'SOLID', color: hexToRgb(look.stroke) }]);
+    put(pill, 'cornerRadius', Math.round(line / 2));
+    put(pill, 'clipsContent', false);
+    put(pill, 'layoutGrow', 0);
     const label = pill.children.find((c): c is TextNode => c.type === 'TEXT') ?? figma.createText();
     if (label.parent !== pill) pill.appendChild(label);
-    label.fontName = TITLE_FONT;
-    label.fontSize = size;
-    label.fills = [{ type: 'SOLID', color: hexToRgb(TAG_TEXT) }];
-    label.textAutoResize = 'WIDTH_AND_HEIGHT';
+    put(label, 'fontName', TITLE_FONT);
+    put(label, 'fontSize', size);
+    put(label, 'fills', [{ type: 'SOLID', color: hexToRgb(TAG_TEXT) }]);
+    put(label, 'textAutoResize', 'WIDTH_AND_HEIGHT');
     if (label.characters !== look.tag) label.characters = look.tag;
-    label.name = look.tag;
+    put(label, 'name', look.tag);
     const width = Math.ceil(label.width) + padX * 2;
-    pill.resize(width, line);
-    label.x = padX;
-    label.y = Math.round((line - label.height) / 2);
+    fitSize(pill, width, line);
+    put(label, 'x', padX);
+    put(label, 'y', Math.round((line - label.height) / 2));
     return width;
 }
 
@@ -324,10 +336,11 @@ async function titleBarFor(holder: FrameNode, g: LoadedGroup): Promise<FrameNode
 
 /**
  * Wraps each group's box and title in a `Flow group · {name}` Figma group, with child groups' wrappers inside their
- * parent's, so a designer can select or hide one section as a unit. Callers first move every box and title back into the
- * holder (old wrappers empty out and Figma removes them), so this rebuilds the wrappers from scratch each refit.
+ * parent's, so a designer can select or hide one section as a unit. A group whose wrapper already holds exactly its box,
+ * title and child wrappers keeps it (a new id on every refit would touch every group); only a group without one (new, or its
+ * members changed) is wrapped, after its box and title move back into the holder. `force` rebuilds every wrapper.
  */
-function wrapGroups(layer: FrameNode, groups: LoadedGroup[]): void {
+function wrapGroups(layer: FrameNode, groups: LoadedGroup[], force = false): void {
     const byId = new Map(groups.map((g) => [g.id, g]));
     const wrappers = new Map<string, GroupNode>();
     for (const step of wrapPlan(groups.map(recOf))) {
@@ -337,11 +350,46 @@ function wrapGroups(layer: FrameNode, groups: LoadedGroup[]): void {
             const w = wrappers.get(id);
             return w ? [w] : [];
         });
-        const wrapper = figma.group([g.rect, ...(g.title ? [g.title] : []), ...kids], layer);
+        const members: SceneNode[] = [g.rect, ...(g.title ? [g.title] : []), ...kids];
+        const have = g.rect.parent;
+        if (!force && have && have.type === 'GROUP' && have.children.length === members.length && members.every((m) => m.parent === have)) {
+            wrappers.set(g.id, have);
+            continue;
+        }
+        for (const m of members) layer.appendChild(m);
+        const wrapper = figma.group(members, layer);
         wrapper.name = wrapperName(g.meta.name);
         wrappers.set(g.id, wrapper);
     }
 }
+
+/**
+ * Whether every fitted group's box and title already sit in one `Flow group ·` wrapper, nested in its parent group's wrapper
+ * (or directly in the holder). When they do, a refit leaves the wrappers alone: rebuilding them would give every group a
+ * new id. Also renames a wrapper whose group was renamed.
+ */
+function wrappersIntact(layer: FrameNode, fitted: readonly LoadedGroup[]): boolean {
+    const byId = new Map(fitted.map((g) => [g.id, g]));
+    for (const g of fitted) {
+        const wrapper = g.rect.parent;
+        if (!wrapper || wrapper.type !== 'GROUP') return false;
+        if (g.title && g.title.parent !== wrapper) return false;
+        const parent = g.meta.parentId ? byId.get(g.meta.parentId) : undefined;
+        if (wrapper.parent !== (parent ? parent.rect.parent : layer)) return false;
+    }
+    for (const g of fitted) {
+        const wrapper = g.rect.parent as GroupNode;
+        const name = wrapperName(g.meta.name);
+        if (wrapper.name !== name) wrapper.name = name;
+    }
+    return true;
+}
+
+const closeTo = (a: Rect, b: Rect): boolean => Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5 && Math.abs(a.width - b.width) <= 0.5 && Math.abs(a.height - b.height) <= 0.5;
+
+/** Whether a group's box and title bar are already drawn at `fit`, visible, with a title bar frame. */
+const drawnAt = (g: LoadedGroup, fit: FittedBox): boolean =>
+    g.rect.visible && !!g.title && g.title.type === 'FRAME' && g.title.visible && closeTo(rectOf(g.rect), fit.box) && closeTo(rectOf(g.title), fit.title);
 
 /** Banded fixes measured from the drawn boxes. */
 type Bonus = Pick<Deficits, 'colExtra' | 'rowExtra'>;
@@ -354,6 +402,12 @@ export type RefitResult = {
     extrasChanged: boolean;
     /** Screens shifted because the boundaries changed (or, on a grouped board, pushed by a growing neighbour or snapped onto a grid). */
     shifted: number;
+    /** Every screen whose frame really moved in this refit. Also added to `opts.dirty.screens`, so arrows ending on them are redrawn. */
+    moved: string[];
+    /** Groups whose box and title were written (`dirty.groups`, or a box that no longer matched its fit). Added to `opts.dirty.groups`. */
+    painted: string[];
+    /** Groups none of the call's dirty screens or groups belong to whose screens were pushed aside by a grown neighbour box. */
+    pushed: string[];
     /** Grouped boards: screens that joined a grid and did not land on it, moved to the nearest free cell. */
     snapped: { id: string; name: string; to: { layoutId: string; col: number; row: number } }[];
     issues: GroupIssue[];
@@ -365,7 +419,7 @@ export type RefitResult = {
     summary: JsonObject;
 };
 
-const INACTIVE: RefitResult = { active: false, extent: null, extrasChanged: false, shifted: 0, snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
+const INACTIVE: RefitResult = { active: false, extent: null, extrasChanged: false, shifted: 0, moved: [], painted: [], pushed: [], snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
 
 const json = (v: unknown): JsonValue => v as JsonValue;
 
@@ -373,17 +427,28 @@ const json = (v: unknown): JsonValue => v as JsonValue;
  * Recomputes the board's boundary extras from its groups, shifts the screens after every changed boundary, then fits and
  * redraws every box and title. A board with groups lets groups own its extras: they are replaced by what the groups need.
  * With no groups left, extras are only cleared when `releaseExtras` (the last group was just deleted).
+ *
+ * With `dirty` the refit is scoped to what the calling tool changed: every box is still measured (a grown box can push a
+ * neighbour), but a box is written only when it is in `dirty.groups`, or no longer matches its fit. Badges snap only for
+ * `dirty.screens`. Screens it shifts and groups it repaints are added to `dirty`. Without `dirty` every box is redrawn.
+ * Existing `Flow group ·` wrappers are kept while they still hold the right boxes.
  */
-export async function refitGroups(board: Board, screens: Screen[], opts: { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number } } = {}): Promise<RefitResult> {
+export async function refitGroups(board: Board, screens: Screen[], opts: { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty } = {}): Promise<RefitResult> {
     const groups = await loadGroups(board);
     const holder = findHolder(board);
+    const dirty = opts.dirty;
+    const movedIds = new Set<string>();
+    const touchedByCall = (g: LoadedGroup): boolean => !!dirty && (dirty.groups.has(g.id) || g.meta.screenIds.some((id) => dirty.screens.has(id)));
+    const untouchedBefore = new Set(groups.filter((g) => !touchedByCall(g)).map((g) => g.id));
     const leftovers = !!(board.meta.colExtra || board.meta.rowExtra || board.meta.gapExtra || board.meta.baseColWidth !== undefined);
     await syncScopeBadges(screens, groups);
     if (!groups.length && isGrouped(board)) {
         const orphans = screens.some((s) => (s.meta.layoutId ?? BOARD_GRID) !== layoutOfScreen(s.meta));
         const snapped = orphans ? await regridBoard(board, groups, screens) : [];
+        for (const m of snapped) movedIds.add(m.id);
         if (holder && !holder.children.length) holder.remove();
-        return { ...INACTIVE, shifted: snapped.length, snapped };
+        for (const id of movedIds) dirty?.screens.add(id);
+        return { ...INACTIVE, shifted: snapped.length, moved: [...movedIds], snapped };
     }
     if (!groups.length && !(opts.releaseExtras && leftovers)) {
         if (holder && !holder.children.length) holder.remove();
@@ -396,10 +461,15 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     let shifted = 0;
     const allMoves = () => cells.map((c) => ({ id: c.id, from: { col: c.col, row: c.row }, to: { col: c.col, row: c.row } }));
     let snapped: RefitResult['snapped'] = [];
+    const pushed = new Set<string>();
     if (isGrouped(board)) {
         if (groups.length) {
             snapped = await regridBoard(board, groups, screens);
-            shifted = snapped.length + (await placeGroups(board, groups, screens));
+            for (const m of snapped) movedIds.add(m.id);
+            const placed = await placeGroups(board, groups, screens);
+            for (const id of placed.screenIds) movedIds.add(id);
+            for (const id of placed.groupIds) if (untouchedBefore.has(id)) pushed.add(id);
+            shifted = snapped.length + placed.screenIds.size;
         }
     } else if (spacingOf(board.meta) === 'uniform') {
         const base = basePitchOf(board.meta);
@@ -410,7 +480,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         const dirty = !samePitch(pitch, { colWidth: m.colWidth, rowHeight: m.rowHeight }) || !!(m.colExtra || m.rowExtra || m.gapExtra) || m.spacing !== 'uniform';
         if (dirty) {
             applyPitch(board, base, pitch, groups.length > 0);
-            shifted = (await applyMoves(board, screens, allMoves())).length;
+            shifted = (await applyMoves(board, screens, allMoves(), undefined, movedIds)).length;
             extrasChanged = true;
         }
     } else {
@@ -421,20 +491,22 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         if (restored || !sameExtras(board.meta.colExtra, desired.colExtra) || !sameExtras(board.meta.rowExtra, desired.rowExtra)) {
             const moves = restored ? allMoves() : extrasMoves(cells, board.meta, desired);
             applyExtras(board, desired);
-            shifted = (await applyMoves(board, screens, moves)).length;
+            shifted = (await applyMoves(board, screens, moves, undefined, movedIds)).length;
             extrasChanged = true;
         }
     }
     if (!groups.length) {
         if (holder && !holder.children.length) holder.remove();
-        return { ...INACTIVE, extrasChanged, shifted, snapped };
+        for (const id of movedIds) dirty?.screens.add(id);
+        return { ...INACTIVE, extrasChanged, shifted, moved: [...movedIds], snapped };
     }
 
     const layer = ensureHolder(board);
-    board.node.locked = true;
+    if (!board.node.locked) board.node.locked = true;
     unlockLayers([layer]);
-    layer.setSharedPluginData(FLOW_NAMESPACE, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
-    await snapBadges(screens);
+    setPluginDataIfChanged(layer, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
+    for (const id of movedIds) dirty?.screens.add(id);
+    await snapBadges(screens, dirty ? dirty.screens : null);
     const { prints, fitted } = await measureBoxes(board, groups, screens);
     const children = groups.filter((g) => g.meta.parentId);
     const tops = groups.filter((g) => !g.meta.parentId);
@@ -442,21 +514,35 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     const emptyGroups: string[] = [];
     const boxes: RefitResult['boxes'] = [];
     const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
+    const painted: string[] = [];
     for (const g of [...tops, ...children]) {
         const fit = fitted.get(g.id);
         if (!fit) {
-            g.rect.visible = false;
-            if (g.title) g.title.visible = false;
+            if (g.rect.visible) g.rect.visible = false;
+            if (g.title && g.title.visible) g.title.visible = false;
             emptyGroups.push(g.id);
             continue;
         }
-        const title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
         unlockLayers([g.rect, g.title]);
+        let title = fit.title;
+        if (!dirty || dirty.groups.has(g.id) || !drawnAt(g, fit)) {
+            title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
+            unlockLayers([g.rect, g.title]);
+            painted.push(g.id);
+        }
         boxes.push({ id: g.id, name: g.meta.name, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), box: fit.box, title, strokeWeight: g.meta.style.strokeWeight });
-        layer.appendChild(g.rect);
-        if (g.title) layer.appendChild(g.title);
     }
-    wrapGroups(layer, groups.filter((g) => fitted.has(g.id)));
+    const wrapped = groups.filter((g) => fitted.has(g.id));
+    wrapGroups(layer, wrapped);
+    if (!wrappersIntact(layer, wrapped)) {
+        for (const g of [...tops, ...children]) {
+            if (!fitted.has(g.id)) continue;
+            layer.appendChild(g.rect);
+            if (g.title) layer.appendChild(g.title);
+        }
+        wrapGroups(layer, wrapped, true);
+    }
+    for (const id of painted) dirty?.groups.add(id);
 
     const contents: ConflictContent[] = [];
     for (const s of screens) {
@@ -499,7 +585,9 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         ...(nesting.length ? { nesting: json(nesting) } : {}),
         ...(emptyGroups.length ? { emptyGroups } : {}),
     };
-    return { active: true, extent, extrasChanged, shifted, snapped, issues, nesting, emptyGroups, deficits, boxes, summary: hasDeficits(deficits) ? { ...summary, gapDeficits: json(deficits) } : summary };
+    const pushedIds = [...pushed];
+    if (pushedIds.length) summary.pushed = pushedIds;
+    return { active: true, extent, extrasChanged, shifted, moved: [...movedIds], painted, pushed: pushedIds, snapped, issues, nesting, emptyGroups, deficits, boxes, summary: hasDeficits(deficits) ? { ...summary, gapDeficits: json(deficits) } : summary };
 }
 
 
@@ -580,8 +668,9 @@ async function regridBoard(board: Board, groups: LoadedGroup[], screens: Screen[
  * amount that restores `GROUP_CLEAR` (`resolveOverlaps`), cascading. A push moves the group's own screens and its grid origin;
  * a child group goes with its parent. Repeats because a push can grow a parent box. Returns how many screens moved.
  */
-async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<number> {
-    let moved = 0;
+async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<{ screenIds: Set<string>; groupIds: Set<string> }> {
+    const screenIds = new Set<string>();
+    const groupIds = new Set<string>();
     for (let pass = 0; pass < MAX_PLACE_PASSES; pass++) {
         const { fitted } = await measureBoxes(board, groups, screens);
         const boxes: PlaceBox[] = groups.flatMap((g) => {
@@ -596,16 +685,17 @@ async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[
             const s = screens.find((x) => x.node.id === id);
             if (!s) continue;
             await shiftScreen(s, d.dx, d.dy);
-            moved++;
+            if (d.dx !== 0 || d.dy !== 0) screenIds.add(id);
         }
         for (const [id, layout] of plan.layouts) {
             const g = groups.find((x) => x.id === id);
             if (!g) continue;
             g.meta = { ...g.meta, layout };
             writeGroup(g);
+            groupIds.add(id);
         }
     }
-    return moved;
+    return { screenIds, groupIds };
 }
 
 /** Each arrow's ends and the rects of its label and line, for boxes that must wrap arrows running inside them. */
@@ -624,8 +714,9 @@ async function internalArrowsOf(board: Board): Promise<{ from: string; to: strin
  * the board by whatever the drawn boxes still lack (gap-fix.ts); the growth is recomputed from the base on every call, so
  * the pitch neither ratchets up across calls nor stays grown once the need is gone. Returns the last fit.
  */
-async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
-    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute);
+async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute, dirty);
+    const scoped = dirty ? { dirty } : {};
     const uniform = spacingOf(board.meta) === 'uniform';
     const out = await runSettle<RefitResult, JsonObject>(
         {
@@ -633,17 +724,17 @@ async function settleBoard(board: Board, screens: Screen[], first: RefitResult, 
             base: basePitchOf(board.meta),
             bonus: board.meta.gapExtra ?? { colExtra: [], rowExtra: [] },
             setBonus: (b) => setGapExtra(board, b),
-            refit: (g) => refitGroups(board, screens, uniform ? { pitchExtra: g.more } : { bonus: g.bonus }),
+            refit: (g) => refitGroups(board, screens, { ...(uniform ? { pitchExtra: g.more } : { bonus: g.bonus }), ...scoped }),
             redraw: async (f) => {
                 await resizeBoard(board, screens, false, f.extent);
-                return rerouteBoards([board]);
+                return rerouteBoards([board], arrowScope(board, dirty));
             },
             sameBoxes: (a, b) => sameBoxes(a.boxes, b.boxes),
         },
         first,
         reroute,
     );
-    if (out.fit.active) await resizeBoard(board, screens, true, out.fit.extent);
+    if (out.fit.active) await resizeBoard(board, screens, false, out.fit.extent);
     return out;
 }
 
@@ -653,29 +744,32 @@ const MAX_GROUPED_PASSES = 3;
  * Grouped boards have no pitch or extras to converge: after the arrows are drawn, refit once more so boxes wrap the labels
  * that landed inside them (and a box that grew pushes its neighbours), and redraw only when a box changed.
  */
-async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
     while (passes < MAX_GROUPED_PASSES) {
-        const next = await refitGroups(board, screens);
+        const next = await refitGroups(board, screens, dirty ? { dirty } : {});
         passes++;
         const same = sameBoxes(fit.boxes, next.boxes);
         fit = next;
         if (same && next.shifted === 0) break;
         await resizeBoard(board, screens, false, next.extent);
-        drawn = await rerouteBoards([board]);
+        drawn = await rerouteBoards([board], arrowScope(board, dirty));
     }
-    if (fit.active) await resizeBoard(board, screens, true, fit.extent);
+    if (fit.active) await resizeBoard(board, screens, false, fit.extent);
     return { fit, reroute: drawn, passes };
 }
 
-/** Refit, grow the background, redraw every arrow, then settle. The tail of every group tool. */
-async function syncBoard(board: Board, screens: Screen[], opts: { releaseExtras?: boolean } = {}): Promise<{ fit: RefitResult; size: { width: number; height: number }; reroute: JsonObject }> {
-    const first = await refitGroups(board, screens, opts);
+/**
+ * Refit, grow the background (never shrink it), redraw the arrows `dirty` reaches (see `arrowScope`), then settle. The tail
+ * of every group tool.
+ */
+async function syncBoard(board: Board, screens: Screen[], dirty: Dirty, opts: { releaseExtras?: boolean } = {}): Promise<{ fit: RefitResult; size: { width: number; height: number }; reroute: JsonObject }> {
+    const first = await refitGroups(board, screens, { ...opts, dirty });
     const size = await resizeBoard(board, screens, false, first.extent);
-    const rerouted = await rerouteBoards([board]);
-    const { fit, reroute } = await settleBoard(board, screens, first, rerouted);
+    const rerouted = await rerouteBoards([board], arrowScope(board, dirty));
+    const { fit, reroute } = await settleBoard(board, screens, first, rerouted, dirty);
     return { fit, size: await resizeBoard(board, screens, false, fit.extent), reroute };
 }
 
@@ -829,7 +923,7 @@ export const createFlowGroup: Handler = async (args) => {
         if (s) setFlowGroup(s, rect.id);
     }
 
-    const { fit, size, reroute } = await syncBoard(board, screens);
+    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] }));
     return ok({
         groupId: rect.id,
         titleId: title.id,
@@ -882,6 +976,8 @@ export const updateFlowGroup: Handler = async (args) => {
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok) return fail(scoped.error);
 
+    const before = group.meta.screenIds;
+    const parentBefore = group.meta.parentId;
     const { parentId: _old, scope: oldScope, ...rest } = group.meta;
     const scope = scoped.value === undefined ? oldScope : (scoped.value ?? undefined);
     group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...(plan.parentId ? { parentId: plan.parentId } : {}), ...(scope ? { scope } : {}), style: styled.style };
@@ -896,7 +992,8 @@ export const updateFlowGroup: Handler = async (args) => {
         if (s) setFlowGroup(s, group.id);
     }
 
-    const { fit, size, reroute } = await syncBoard(board, screens);
+    const changed = [...plan.removed, ...plan.screenIds.filter((id) => !before.includes(id))];
+    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(parentBefore ? [parentBefore] : []), ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
     return ok({
         groupId: group.id,
         boardId: board.node.id,
@@ -939,7 +1036,7 @@ export const deleteFlowGroup: Handler = async (args) => {
     if (group.title) group.title.remove();
 
     const remaining = groups.length - 1;
-    const { fit, size, reroute } = await syncBoard(board, screens, { releaseExtras: remaining === 0 });
+    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
     return ok({
         deleted: group.id,
         boardId: board.node.id,
@@ -966,8 +1063,8 @@ export async function checkGroupArg(boardId: string, raw: string): Promise<{ ok:
     return { ok: true, groupId: id };
 }
 
-/** Moves one screen into a group (null = none) in storage. The caller then refits (`finish`, or `joinAndRefit`). */
-export async function setScreenGroup(board: Board, screens: Screen[], screenId: string, groupId: string | null): Promise<{ ok: true } | { ok: false; error: string }> {
+/** Moves one screen into a group (null = none) in storage, marking the screen and the groups that changed in `dirty`. The caller then refits (`finish`, or `joinAndRefit`). */
+export async function setScreenGroup(board: Board, screens: Screen[], screenId: string, groupId: string | null, dirty?: Dirty): Promise<{ ok: true } | { ok: false; error: string }> {
     const groups = await loadGroups(board);
     reconcile(groups, screens, true);
     const plan = planAssign(groups.map(recOf), screenId, groupId);
@@ -980,6 +1077,11 @@ export async function setScreenGroup(board: Board, screens: Screen[], screenId: 
     }
     const s = screens.find((x) => x.node.id === screenId);
     if (s) setFlowGroup(s, groupId);
+    if (dirty) {
+        dirty.screens.add(screenId);
+        for (const c of plan.changes) dirty.groups.add(c.id);
+        if (groupId) dirty.groups.add(groupId);
+    }
     return { ok: true };
 }
 
@@ -995,7 +1097,7 @@ export async function joinAndRefit(boardId: string, screenId: string, groupId: s
         const r = await setScreenGroup(board, screens, screenId, groupId);
         if (!r.ok) return { error: r.error };
     }
-    const { fit, size, reroute } = await syncBoard(board, screens);
+    const { fit, size, reroute } = await syncBoard(board, screens, newDirty({ screens: [screenId], groups: groupId ? [groupId] : [] }));
     return { ...fit.summary, board: size, reroute: rerouteBrief(reroute) };
 }
 
@@ -1035,7 +1137,7 @@ async function convertToGrouped(board: Board, screens: Screen[], groups: LoadedG
     const loose = plan.grids.find((g) => g.id === BOARD_GRID);
     const { colExtra: _c, rowExtra: _r, gapExtra: _g, baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
     board.meta = { ...rest, spacing: 'grouped', ...(loose ? { originX: loose.originX, originY: loose.originY } : {}) };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     for (const s of screens) {
         const cell = plan.cells.get(s.node.id);
         if (!cell) continue;
@@ -1061,7 +1163,7 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
             if (isGrouped(board)) continue;
             const groups = await loadGroups(board);
             if (!groups.length) return fail(`Board ${board.node.id} has no flow groups: spacing "grouped" lays each group out on its own grid. Create groups first.`);
-            const { screens } = await loadScreens(board);
+            const { screens } = await loadScreens(board, { full: !dryRun });
             reconcile(groups, screens, !dryRun);
             conversions.push(await convertToGrouped(board, screens, groups, dryRun));
         }
@@ -1074,7 +1176,7 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
     const first = new Map<string, RefitResult>();
     for (const board of boards) {
         if (!(await loadGroups(board)).length) continue;
-        const { screens } = await loadScreens(board);
+        const { screens } = await loadScreens(board, { full: true });
         const fit = await refitGroups(board, screens);
         await resizeBoard(board, screens, false, fit.extent);
         first.set(board.node.id, fit);
@@ -1083,8 +1185,8 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
     for (const board of boards) {
         const fit0 = first.get(board.node.id);
         if (!fit0) continue;
-        const { screens } = await loadScreens(board);
-        const settled = await settleBoard(board, screens, fit0, {});
+        const { screens } = await loadScreens(board, { full: true });
+        const settled = await settleBoard(board, screens, fit0, {}, null);
         await resizeBoard(board, screens, false, settled.fit.extent);
         fits.push({ boardId: board.node.id, spacing: spacingOf(board.meta), pitch: { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }, settlePasses: settled.passes, ...settled.fit.summary });
     }
@@ -1103,13 +1205,15 @@ export const connectWithGroups: Handler = async (args) => {
     const board = await loadBoard(boardId);
     if (!(await loadGroups(board)).length) return reply;
     const { screens } = await loadScreens(board);
-    let fit = await refitGroups(board, screens);
+    const arrowId = typeof reply.result.arrowGroupId === 'string' ? reply.result.arrowGroupId : null;
+    const dirty = newDirty({ arrows: arrowId ? [arrowId] : [] });
+    let fit = await refitGroups(board, screens, { dirty });
     let reroute: JsonObject | null = null;
     if (fit.extrasChanged) {
         await resizeBoard(board, screens, false, fit.extent);
-        reroute = await rerouteBoards([board]);
+        reroute = await rerouteBoards([board], arrowScope(board, dirty));
     }
-    fit = (await settleBoard(board, screens, fit, {})).fit;
+    fit = (await settleBoard(board, screens, fit, {}, dirty)).fit;
     return ok({ ...reply.result, groups: fit.summary, ...(reroute ? { reroute: rerouteBrief(reroute) } : {}) }, { logs: reply.logs });
 };
 
@@ -1156,6 +1260,7 @@ export async function createGroupsBatch(board: Board, screens: Screen[], specs: 
         created.push({ key: spec.key, groupId: rect.id, titleId: title.id, name: plan.name });
     }
     if (!created.length) return { created, errors, fit: null, reroute: null };
-    const { fit, reroute } = await syncBoard(board, screens);
+    const picked = specs.flatMap((sp) => sp.screenIds);
+    const { fit, reroute } = await syncBoard(board, screens, newDirty({ screens: picked, groups: created.map((c) => c.groupId) }));
     return { created, errors, fit, reroute };
 }

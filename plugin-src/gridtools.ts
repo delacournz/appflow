@@ -1,5 +1,5 @@
 import type { JsonObject } from '../shared/protocol';
-import { applyExtras, applyMoves, cellsOf, isGrouped, layoutOfScreen, loadScreens, resizeBoard, writeScreen, type GridLookup, type Screen, type StaleFix } from './board-ops';
+import { applyExtras, applyMoves, arrowScope, cellsOf, isGrouped, layoutOfScreen, loadScreens, newDirty, resizeBoard, type Dirty, type GridLookup, type Screen, type StaleFix } from './board-ops';
 import { loadBoard, readMeta, rectOf, rerouteBoards, sceneById, type Board } from './flow';
 import { checkGroupArg, groupGrids, loadGroups, refitGroups, setGroupLayout, setScreenGroup } from './flow-groups';
 import { BOARD_KEY, FLOW_NAMESPACE, parseBoardMeta, SCREEN_KEY, parseScreenMeta, type BoardMeta } from './flowmeta';
@@ -14,12 +14,18 @@ export const DARK_FILL: SolidPaint = { type: 'SOLID', color: { r: 0.067, g: 0.06
 /** The screens as cells of their layout grids (`board` for ungrouped screens). Only meaningful on a grouped board. */
 const gridScreens = (screens: Screen[]): GridScreen[] => screens.map((s) => ({ id: s.node.id, layoutId: layoutOfScreen(s.meta), col: s.meta.col, row: s.meta.row }));
 
-async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves: Move[], shrink: boolean, extras?: ExtrasPair, grids?: GridLookup): Promise<MainReply> {
+/**
+ * The tail of every grid tool. Only what the plan changed is touched: the screens `applyMoves` really shifts (plus whatever `seed` names,
+ * such as the groups a moved screen left and joined) are `dirty`; the refit, the badge snap and the arrow redraw are scoped to them, and
+ * the background only grows unless `shrink` (compact_board).
+ */
+async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves: Move[], shrink: boolean, extras?: ExtrasPair, grids?: GridLookup, seed?: Dirty): Promise<MainReply> {
+    const dirty = seed ?? newDirty();
     if (extras) applyExtras(board, extras);
-    const moved = await applyMoves(board, screens, moves, grids);
-    const fit = await refitGroups(board, screens);
+    const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
+    const fit = await refitGroups(board, screens, { dirty });
     const size = await resizeBoard(board, screens, shrink, fit.extent);
-    const reroute = await rerouteBoards([board]);
+    const reroute = await rerouteBoards([board], arrowScope(board, dirty));
     return ok({ boardId: board.node.id, moved, stale: stale.map((s) => ({ ...s, fixedTo: { ...s.fixedTo } })), board: size, reroute, ...(fit.active ? { groups: fit.summary } : {}) });
 }
 
@@ -38,7 +44,8 @@ export const moveScreen: Handler = async (args) => {
     const stored = readMeta(node, SCREEN_KEY, parseScreenMeta);
     if (!stored) return fail(`${node.name} (${node.id}) is not an adopted screen. Run adopt_board first.`);
     const board = await loadBoard(stored.boardId);
-    const { screens, stale } = await loadScreens(board);
+    const dirty = newDirty({ screens: [node.id] });
+    const { screens, stale } = await loadScreens(board, { dirty });
     const swap = bool(args, 'swap', false);
     const groupArg = str(args, 'group');
     const target = groupArg !== undefined ? await checkGroupArg(board.node.id, groupArg) : null;
@@ -47,10 +54,10 @@ export const moveScreen: Handler = async (args) => {
         const plan = planMove(cellsOf(screens), node.id, col, row, swap);
         if (!plan.ok) return fail(plan.error);
         if (target) {
-            const set = await setScreenGroup(board, screens, node.id, target.groupId);
+            const set = await setScreenGroup(board, screens, node.id, target.groupId, dirty);
             if (!set.ok) return fail(set.error);
         }
-        return finish(board, screens, stale, plan.moves, false);
+        return finish(board, screens, stale, plan.moves, false, undefined, undefined, dirty);
     }
 
     const groups = await loadGroups(board);
@@ -66,10 +73,10 @@ export const moveScreen: Handler = async (args) => {
         setGroupLayout(into, { originX: at.x - col * pitch.colWidth, originY: at.y - row * pitch.rowHeight });
     }
     if (target) {
-        const set = await setScreenGroup(board, screens, node.id, target.groupId);
+        const set = await setScreenGroup(board, screens, node.id, target.groupId, dirty);
         if (!set.ok) return fail(set.error);
     }
-    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups));
+    return finish(board, screens, stale, plan.moves, false, undefined, groupGrids(board, groups), dirty);
 };
 
 async function insertAlong(args: JsonObject, axis: 'col' | 'row'): Promise<MainReply> {
@@ -101,7 +108,7 @@ export const compactBoard: Handler = async (args) => {
     const boardId = str(args, 'boardId');
     if (!boardId) return fail('compact_board needs boardId.');
     const board = await loadBoard(boardId);
-    const { screens, stale } = await loadScreens(board);
+    const { screens, stale } = await loadScreens(board, { full: true });
     if (isGrouped(board)) return finish(board, screens, stale, compactGridPlan(gridScreens(screens)), true, undefined, groupGrids(board, await loadGroups(board)));
     return finish(board, screens, stale, compactPlan(cellsOf(screens)), true, compactedExtras(board.meta, cellsOf(screens)));
 };

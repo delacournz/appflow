@@ -26,7 +26,7 @@ import type { MainReply } from './types';
 type Phase = 'P2' | 'P3' | 'P4' | 'P5';
 
 /** Phases whose acceptance tests run. Add a phase here when it is implemented. */
-const LIVE: readonly Phase[] = ['P2'];
+const LIVE: readonly Phase[] = ['P2', 'P4'];
 
 const live = (phase: Phase): boolean => LIVE.includes(phase) || (process.env.AFMIN_PHASES ?? '').split(',').includes(phase);
 const accept = (phase: Phase, name: string, fn: () => Promise<void>): void => {

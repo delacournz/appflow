@@ -1,7 +1,7 @@
 import { assignScreenTexts } from './adopt';
 import { badgeSnap, linkBadges } from './badge-link';
 import { growBounds } from './duplicate-plan';
-import { collectBadges, collectScreens, collectTexts, groupIdOf, readMeta, rectOf, sceneById, type Board } from './flow';
+import { collectBadges, collectScreens, collectTexts, groupIdOf, listArrows, readMeta, rectOf, sceneById, type Board } from './flow';
 import { BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type ScreenMeta } from './flowmeta';
 import type { JsonObject } from '../shared/protocol';
 import { boardBounds, cellOf, cellRect, staleReason, type ExtrasPair, type GridMeta, type Move } from './grid';
@@ -15,9 +15,43 @@ import { groupRectsIn } from './flow-group-plan';
 /** Board plumbing shared by the grid tools and the flow group refit. Kept apart from both so neither imports the other. */
 
 export type Screen = { node: FrameNode; meta: ScreenMeta };
-export type StaleFix = { id: string; name: string; reason: string; fixedTo: { col: number; row: number } };
 
-export const writeScreen = (node: SceneNode, meta: ScreenMeta): void => node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+export type StaleFix = { id: string; name: string; reason: string; fixedTo: { col: number; row: number }; fixed: boolean };
+
+/**
+ * What a tool changed, built from its plan. Everything else on the board is left alone: refits, badge snaps and arrow
+ * redraws are scoped to it. `refitGroups` adds the screens it shifts and the groups it repaints, so later steps see them.
+ */
+export type Dirty = { screens: Set<string>; arrows: Set<string>; groups: Set<string> };
+
+export const newDirty = (seed: { screens?: Iterable<string>; arrows?: Iterable<string>; groups?: Iterable<string> } = {}): Dirty => ({
+    screens: new Set(seed.screens ?? []),
+    arrows: new Set(seed.arrows ?? []),
+    groups: new Set(seed.groups ?? []),
+});
+
+/**
+ * The arrows a redraw must cover: the dirty arrows plus every arrow with an end on a dirty screen. Pass the result as `only` to
+ * `rerouteBoards`. `null` (no dirty set) means every arrow.
+ */
+export function arrowScope(board: Board, dirty: Dirty | null): Set<string> | null {
+    if (!dirty) return null;
+    const out = new Set(dirty.arrows);
+    for (const a of listArrows(board)) if (dirty.screens.has(a.meta.from) || dirty.screens.has(a.meta.to)) out.add(a.group.id);
+    return out;
+}
+
+/** Sets plugin data only when the stored value differs. Returns whether it wrote. */
+export function setPluginDataIfChanged(node: BaseNodeMixin, key: string, value: string, namespace: string = FLOW_NAMESPACE): boolean {
+    if (node.getSharedPluginData(namespace, key) === value) return false;
+    node.setSharedPluginData(namespace, key, value);
+    return true;
+}
+
+export const writeScreen = (node: SceneNode, meta: ScreenMeta): void => void setPluginDataIfChanged(node, SCREEN_KEY, JSON.stringify(meta));
+
+/** Stores the board's meta on its background, only when it differs from what is stored. */
+export const writeBoardMeta = (board: Board): void => void setPluginDataIfChanged(board.node, BOARD_KEY, JSON.stringify(board.meta));
 
 /**
  * Before any cell is re-derived from a position: checks the board's stored pitch against where its screens sit
@@ -39,7 +73,7 @@ function guardPitch(board: Board, entries: { frame: FrameNode }[]): { from: Pitc
     const base = board.meta.baseColWidth !== undefined && board.meta.baseRowHeight !== undefined && board.meta.baseColWidth <= verdict.pitch.colWidth && board.meta.baseRowHeight <= verdict.pitch.rowHeight;
     const { baseColWidth: _bc, baseRowHeight: _br, ...rest } = board.meta;
     board.meta = { ...(base ? board.meta : rest), colWidth: verdict.pitch.colWidth, rowHeight: verdict.pitch.rowHeight };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     return { from, to: verdict.pitch };
 }
 
@@ -78,9 +112,17 @@ export const gridMetaOf = (meta: GridMeta, grid: LayoutGrid): GridMeta => {
 /**
  * The screens of a board. Duplicating a frame in Figma copies its plugin data, so a screen's meta is trusted only
  * when its label text sits at the frame's x and its cell matches its position. Anything else is re-derived from the
- * frame's position and the texts above it, written back, and reported.
+ * frame's position and the texts above it and reported. The result is written back only for the screens in `scope`
+ * (all of them with `full`); a stale screen the call is not about keeps its stored meta and is reported with `fixed: false`.
  */
-export async function loadScreens(board: Board): Promise<{ screens: Screen[]; stale: StaleFix[]; pitchRepaired?: { from: Pitch; to: Pitch } }> {
+export type LoadScope = {
+    /** Repair every stale screen and lost badge link (repair_board, reroute_flow `full`). */
+    full?: boolean;
+    /** Screens the calling tool is about: only these are repaired. Every other stale screen is reported (`fixed: false`) and left as is. */
+    dirty?: Pick<Dirty, 'screens'>;
+};
+
+export async function loadScreens(board: Board, scope: LoadScope = {}): Promise<{ screens: Screen[]; stale: StaleFix[]; pitchRepaired?: { from: Pitch; to: Pitch } }> {
     const parent = board.node.parent;
     if (!parent || !('children' in parent)) return { screens: [], stale: [] };
     const pitchRepaired = guardPitch(board, collectScreens(parent.children));
@@ -91,6 +133,7 @@ export async function loadScreens(board: Board): Promise<{ screens: Screen[]; st
     const hasGrid = (stored: ScreenMeta): boolean => !stored.flowGroupId || layouts.some((g) => g.id === stored.flowGroupId && !!g.layout);
     const screens: Screen[] = [];
     const stale: StaleFix[] = [];
+    const repairs = (id: string): boolean => !!scope.full || !!scope.dirty?.screens.has(id);
     for (const entry of collectScreens(parent.children)) {
         const c = entry.frame;
         const stored = readMeta(c, SCREEN_KEY, parseScreenMeta);
@@ -107,27 +150,34 @@ export async function loadScreens(board: Board): Promise<{ screens: Screen[]; st
                 screens.push({ node: c, meta: stored });
             } else {
                 const meta: ScreenMeta = { ...stored, groupId };
-                writeScreen(c, meta);
+                if (repairs(c.id)) writeScreen(c, meta);
                 screens.push({ node: c, meta });
             }
             continue;
         }
         const cell = grouped && grid ? cellOfIn(grid, rect) : cellOf(rect, board.meta);
         const meta: ScreenMeta = { ...stored, ...cell, ...assignScreenTexts(rect, texts), groupId, ...(await ownBadge(stored, groupId, rect)) };
-        writeScreen(c, meta);
-        stale.push({ id: c.id, name: c.name, reason, fixedTo: cell });
+        const fixed = repairs(c.id);
+        if (fixed) writeScreen(c, meta);
+        stale.push({ id: c.id, name: c.name, reason, fixedTo: cell, fixed });
         screens.push({ node: c, meta });
     }
-    await healBadges(screens, collectBadges(parent.children));
+    const unlinked = await healBadges(screens, collectBadges(parent.children), (s) => repairs(s.node.id));
+    for (const s of unlinked) {
+        if (stale.some((x) => x.id === s.node.id)) continue;
+        stale.push({ id: s.node.id, name: s.node.name, reason: 'its badge is not linked', fixedTo: { col: s.meta.col, row: s.meta.row }, fixed: false });
+    }
     return { screens, stale, ...(pitchRepaired ? { pitchRepaired } : {}) };
 }
 
 /**
  * Links screens that lost their badge id (adopt never stored it, or a copy dropped it) to the `Badge · {name}` pill with
- * the screen's exact name, falling back to a pill sitting in the screen's own slot. Writes the repaired meta back.
+ * the screen's exact name, falling back to a pill sitting in the screen's own slot. Writes the repaired meta back for the screens
+ * `mayWrite` allows and returns the others (their link is found but not stored).
  */
-async function healBadges(screens: Screen[], badgeNodes: readonly GroupNode[]): Promise<void> {
-    if (!badgeNodes.length) return;
+async function healBadges(screens: Screen[], badgeNodes: readonly GroupNode[], mayWrite: (s: Screen) => boolean): Promise<Screen[]> {
+    const skipped: Screen[] = [];
+    if (!badgeNodes.length) return skipped;
     const missing: Screen[] = [];
     const claimed = new Set<string>();
     for (const s of screens) {
@@ -135,7 +185,7 @@ async function healBadges(screens: Screen[], badgeNodes: readonly GroupNode[]): 
         if (live) claimed.add(live.id);
         else missing.push(s);
     }
-    if (!missing.length) return;
+    if (!missing.length) return skipped;
     const links = linkBadges(
         missing.map((s) => ({ id: s.node.id, name: s.node.name, rect: rectOf(s.node) })),
         badgeNodes.map((n) => ({ id: n.id, name: n.name, rect: rectOf(n) })),
@@ -145,17 +195,20 @@ async function healBadges(screens: Screen[], badgeNodes: readonly GroupNode[]): 
         const badgeId = links.get(s.node.id);
         if (!badgeId) continue;
         s.meta = { ...s.meta, badgeId };
-        writeScreen(s.node, s.meta);
+        if (mayWrite(s)) writeScreen(s.node, s.meta);
+        else skipped.push(s);
     }
+    return skipped;
 }
 
 /**
- * Puts every screen's badge back in its slot: right edge flush with the frame, centred on the text line above it. Badges that
+ * Puts every screen's badge (just those in `only`, when given) back in its slot: right edge flush with the frame, centred on the text line above it. Badges that
  * were left behind when a screen shifted snap back. Only moves badges more than half a pixel out. Returns how many moved.
  */
-export async function snapBadges(screens: readonly Screen[]): Promise<number> {
+export async function snapBadges(screens: readonly Screen[], only: ReadonlySet<string> | null = null): Promise<number> {
     let moved = 0;
     for (const s of screens) {
+        if (only && !only.has(s.node.id)) continue;
         const badge = s.meta.badgeId ? await sceneById(s.meta.badgeId) : null;
         if (!badge || !('width' in badge)) continue;
         const frame = rectOf(s.node);
@@ -185,8 +238,8 @@ export const cellsOf = (screens: Screen[]) => screens.map((s) => ({ id: s.node.i
 
 function shiftNode(node: SceneNode | null, dx: number, dy: number): void {
     if (!node || !('x' in node)) return;
-    node.x += dx;
-    node.y += dy;
+    if (dx !== 0) node.x += dx;
+    if (dy !== 0) node.y += dy;
 }
 
 /** Shifts a screen's frame, label, route and badge by the same delta, and snaps the badge back into its slot. */
@@ -214,9 +267,10 @@ export async function shiftScreen(s: Screen, dx: number, dy: number): Promise<vo
 
 /**
  * Moves screens to the cells in `moves`. A move whose target names a layout (`to.layoutId`) lands on that grid via `grids`;
- * any other cell is on the board's single shared grid. The screen's `layoutId` follows the move.
+ * any other cell is on the board's single shared grid. The screen's `layoutId` follows the move. Screens whose frame really
+ * moved are added to `shifted`.
  */
-export async function applyMoves(board: Board, screens: Screen[], moves: Move[], grids?: GridLookup): Promise<JsonObject[]> {
+export async function applyMoves(board: Board, screens: Screen[], moves: Move[], grids?: GridLookup, shifted?: Set<string>): Promise<JsonObject[]> {
     const out: JsonObject[] = [];
     for (const m of moves) {
         const s = screens.find((x) => x.node.id === m.id);
@@ -224,6 +278,7 @@ export async function applyMoves(board: Board, screens: Screen[], moves: Move[],
         const want = m.to.layoutId !== undefined && grids ? cellRectIn(grids(m.to.layoutId), m.to.col, m.to.row, { width: board.meta.screenW, height: board.meta.screenH }) : cellRect(board.meta, m.to.col, m.to.row);
         const have = rectOf(s.node);
         await shiftScreen(s, want.x - have.x, want.y - have.y);
+        if (shifted && (want.x !== have.x || want.y !== have.y)) shifted.add(s.node.id);
         s.meta = { ...s.meta, col: m.to.col, row: m.to.row, ...(m.to.layoutId !== undefined ? { layoutId: m.to.layoutId } : {}) };
         writeScreen(s.node, s.meta);
         out.push({ id: s.node.id, name: s.node.name, from: { ...m.from }, to: { ...m.to } });
@@ -264,7 +319,7 @@ export async function resizeBoard(board: Board, screens: Screen[], shrink: boole
 export function applyExtras(board: Board, extras: ExtrasPair): void {
     const { colExtra: _c, rowExtra: _r, ...rest } = board.meta;
     board.meta = { ...rest, ...(extras.colExtra.length ? { colExtra: extras.colExtra } : {}), ...(extras.rowExtra.length ? { rowExtra: extras.rowExtra } : {}) };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
 }
 
 
@@ -272,7 +327,7 @@ export function applyExtras(board: Board, extras: ExtrasPair): void {
 export function setGapExtra(board: Board, gap: ExtrasPair | null): void {
     const { gapExtra: _drop, ...rest } = board.meta;
     board.meta = { ...rest, ...(gap && (gap.colExtra.length || gap.rowExtra.length) ? { gapExtra: gap } : {}) };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
 }
 
 /**
@@ -284,7 +339,7 @@ export function applyPitch(board: Board, base: Pitch, effective: Pitch, keepBase
     board.meta = keepBase
         ? { ...rest, ...uniformFields(base, effective) }
         : { ...rest, colWidth: base.colWidth, rowHeight: base.rowHeight, spacing: 'uniform' };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
 }
 
 /** Back to banded spacing: the base pitch is the pitch again and the stored base goes away. Extras are applied by the caller. */
@@ -292,12 +347,12 @@ export function applyBanded(board: Board): boolean {
     const { baseColWidth, baseRowHeight, ...rest } = board.meta;
     const had = baseColWidth !== undefined || baseRowHeight !== undefined || board.meta.spacing !== 'banded';
     board.meta = { ...rest, colWidth: baseColWidth ?? board.meta.colWidth, rowHeight: baseRowHeight ?? board.meta.rowHeight, spacing: 'banded' };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
     return had;
 }
 
 /** Sets the spacing mode on the board. The next refit converts the pitch, bands and screen positions. */
 export function setSpacing(board: Board, mode: Spacing): void {
     board.meta = { ...board.meta, spacing: mode };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    writeBoardMeta(board);
 }
