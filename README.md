@@ -74,7 +74,7 @@ The `verify-built` skill compares each screen's route code and the running app w
 | `create_board` | Empty board: heading, background sized for cols × rows, and an arrows frame kept above the screens. Copies styles from an existing board on the page. |
 | `adopt_board` | Makes a hand-built board manageable: infers the grid, records each screen, and groups each arrow with its start dot and label, linked to its screens and trigger. |
 | `describe_board` | The board as text: ASCII grid with build marks (✓ built, ~ drift, · not built), screens with routes and status, arrows, flow groups as a tree, and issues. |
-| `move_screen` | Moves a screen (with route and badge) to a cell, or swaps two. Reroutes only its own arrows. Grows the board, never shrinks it. `dryRun` returns the planned `touched`. |
+| `move_screen` | Moves a screen (with route and badge) to a cell, or swaps two. Plans every arrow but writes only those whose route changed. Grows the board, never shrinks it. `dryRun` returns an estimated `touched` (no ripple prediction). |
 | `insert_columns` / `insert_rows` | Shift later columns right or rows down to make room. `dryRun` supported. |
 | `compact_board` | Closes empty columns and rows and shrinks the board (the only tool that shrinks it). `dryRun` supported. |
 | `duplicate_screen` | Copies a screen into a free cell for another state, optionally changing its banner. The copy starts Not built. |

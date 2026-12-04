@@ -13,9 +13,9 @@ Every board tool plans globally and writes minimally: it rewrites only the scree
 
 - Don't compact, regroup, re-adopt, restyle, re-sync or reroute screens the request doesn't concern. Never run a board-wide tool as a tidy-up.
 - Read `touched` (`{ screens, arrows, groups, boardResized, rippled }`) in every mutating reply. If it is bigger than the request implies, stop and tell the user before the next call.
-- Preview risky moves (`move_screen`, `insert_columns`, `insert_rows`, `compact_board`, `create_flow_group`) with `dryRun: true`: it returns the planned `touched` and writes nothing.
+- Preview risky moves (`move_screen`, `insert_columns`, `insert_rows`, `compact_board`, `create_flow_group`) with `dryRun: true`: it returns the planned `touched` and writes nothing. That `touched` is an estimate: it lists screens that shift, arrows ending on them, groups holding them and whether the board grows, but not arrows a lane clash or a grown box will also redraw (`rippled` is always `[]`; a new group shows as `'new'`).
 - `rippled` lists arrows that were re-planned because a change made them clash. Report them to the user.
-- Stale screens elsewhere on the board are reported with `fixed: false` and left alone. Tell the user; fix them with `repair_board` or `reroute_flow { full: true }` only when they agree.
+- Stale screens elsewhere on the board (including screens moved by hand) are reported with `fixed: false` and left alone; the default `reroute_flow` does not repair them or refit their boxes. Tell the user; fix them with `repair_board` or `reroute_flow { full: true }` only when they agree.
 
 ## Workflow
 
@@ -41,7 +41,7 @@ Use the tools in this order. Don't draw arrows or move screens with `use_figma` 
    - `connect({ from, to, trigger, label })` draws the arrow from the triggering control and points the trigger's prototype at the target.
    - Leave out `trigger` only for automatic transitions (a webhook, a timer, a redirect).
    - Use `exit: 'bottom'` for a target below and to the right when the gutter between them is busy.
-6. **Reroute.** The board tools reroute their own arrows, so don't follow them with `reroute_flow`. Run `reroute_flow` (incremental: redraws only arrows whose route changed, keeping drawn lanes) after edits made outside the tools. Target with `reroute_flow { arrowIds }`. Use `full: true` (redraw and repair everything) only when the user asks, or after `repair_board` or a stale report.
+6. **Reroute.** The board tools reroute their own arrows, so don't follow them with `reroute_flow`. Every board tool plans all arrows but writes only those whose route changed, keeping drawn lanes. Run `reroute_flow` (incremental, same rule) after edits made outside the tools. Target with `reroute_flow { arrowIds }`. Use `full: true` (redraw and repair everything) only when the user asks, or after `repair_board` or a stale report.
 7. **Check.** Run `lint_flow_layout { ids }` with the screens and arrows you changed, then `describe_board`, then one screenshot of the board region. Both tools are read-only. Stop when all three are clean for what you changed.
 
 ## Data model
