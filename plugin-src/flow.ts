@@ -35,7 +35,7 @@ import { clearLabel, labelObstacles, LABEL_PAD, separateLabels, titleTextRect, t
 import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
 import { sameRoute, type DrawnRoute } from './route-diff';
-import { planRoutes as planRoutesPure, type Endpoints, type Plan } from './route-plan';
+import { planRoutesSticky, type Endpoints, type Plan, type StickyPlan } from './route-plan';
 
 const norm = (id: string) => id.replace('-', ':');
 const DOT_SIZE = 10;
@@ -219,9 +219,23 @@ async function endpointsOf(meta: ArrowMeta): Promise<Endpoints | null> {
     return { source: rectOf(from), target: rectOf(to), trigger: trig ? rectOf(trig) : null, triggerMissing: !!meta.trigger && !trig, exit: meta.exit ?? 'side' };
 }
 
-/** Plans the board's arrows. `groups` are the board's group boxes and titles: lanes keep off their strokes and titles, and long arrows route through the gaps between them; without them the plan is the plain one. */
-function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = []): Plan[] {
-    return planRoutesPure({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items);
+/**
+ * Plans the board's arrows. `groups` are the board's group boxes and titles: lanes keep off their strokes and titles, and long arrows route through the gaps between groups; without them the plan is the plain one.
+ * `hints` are the currently drawn routes by arrow id: arrows still validly drawn keep them and only the others are planned around them (`planRoutesSticky`); without hints every arrow is planned afresh.
+ */
+function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = [], hints: ReadonlyMap<string, DrawnRoute> = new Map()): StickyPlan {
+    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints);
+}
+
+/** The drawn route of each arrow in `entries` that has all its parts, by arrow group id. */
+async function drawnHints(entries: readonly ArrowEntry[]): Promise<Map<string, DrawnRoute>> {
+    const out = new Map<string, DrawnRoute>();
+    for (const e of entries) {
+        const parts = await partsOf(e.meta);
+        const drawn = parts ? drawnRouteOf(parts) : null;
+        if (drawn) out.set(e.group.id, drawn);
+    }
+    return out;
 }
 
 type GroupObstacleLoader = (board: Board) => Promise<GroupObstacle[]>;
@@ -514,7 +528,8 @@ export const connect: Handler = async (args) => {
 
     const others = (await orderedEntries(existing.filter((a) => a !== match))).flatMap((o) => (o.ends ? [{ id: o.entry.group.id, ends: o.ends }] : []));
     const groups = await obstaclesOf(board);
-    const plans = planRoutes(board.meta, [...others, { id: 'new', ends }], groups, boardScreenRects(board));
+    const hints = await drawnHints(existing.filter((a) => a !== match));
+    const { plans, rippled } = planRoutes(board.meta, [...others, { id: 'new', ends }], groups, boardScreenRects(board), hints);
     const mine = plans[plans.length - 1] as Plan;
     if (!mine.route) return fail(mine.error ?? 'Could not route the arrow.');
     const route = mine.route;
@@ -537,9 +552,19 @@ export const connect: Handler = async (args) => {
         parts.vector.name = `Arrow · ${label}`;
     }
     const blocked = await applyRoute(parts, route, groups);
-    const fixedLabels = (await Promise.all(existing.filter((a) => a !== match).map((a) => partsOf(a.meta)))).flatMap((p) => (p ? [p.label] : []));
-    const crowded = (await separateBoardLabels([{ id: 'new', route, label: parts.label }], fixedLabels, groups)).length > 0;
-    await drawChevrons([{ vector: parts.vector, route }], [...fixedLabels, parts.label], style);
+    const moved: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [{ id: 'new', route, label: parts.label, vector: parts.vector }];
+    for (const id of rippled) {
+        const entry = existing.find((a) => a.group.id === id);
+        const plan = plans.find((p) => p.id === id);
+        const other = entry ? await partsOf(entry.meta) : null;
+        if (!entry || !plan?.route || !other) continue;
+        await applyRoute(other, plan.route, groups);
+        moved.push({ id, route: plan.route, label: other.label, vector: other.vector });
+    }
+    const movedIds = new Set(moved.map((m) => m.id));
+    const fixedLabels = (await Promise.all(existing.filter((a) => a !== match && !movedIds.has(a.group.id)).map((a) => partsOf(a.meta)))).flatMap((p) => (p ? [p.label] : []));
+    const crowded = (await separateBoardLabels(moved, fixedLabels, groups)).includes('new');
+    await drawChevrons(moved, [...fixedLabels, ...moved.map((m) => m.label)], style);
 
     const meta: ArrowMeta = {
         v: 1,
@@ -580,6 +605,7 @@ export const connect: Handler = async (args) => {
         prototypeUpdated,
         backwards: route.backwards,
         updated: !!match,
+        rippled,
         ...(blocked || crowded || mine.warning || board.recovered
             ? { warnings: [...(board.recovered ? [board.recovered] : []), ...(blocked ? [`label overlaps a group box: ${blocked}`] : []), ...(crowded ? ['label overlaps another arrow label and no spot on its path is clear'] : []), ...(mine.warning ? [mine.warning] : [])] }
             : {}),
@@ -608,6 +634,7 @@ export type RerouteOptions = {
  */
 export async function rerouteBoards(boards: Board[], only: Set<string> | null = null, options: RerouteOptions = {}): Promise<JsonObject> {
     const rerouted: string[] = [];
+    const rippled: string[] = [];
     let unchanged = 0;
     const backwards: JsonObject[] = [];
     const deleted: JsonObject[] = [];
@@ -626,7 +653,9 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         const live = ordered.flatMap((o) => (o.ends ? [{ entry: o.entry, ends: o.ends }] : []));
         const groups = await obstaclesOf(board);
         obstacleCount += groups.length;
-        const plans = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board));
+        const hints = options.force ? new Map<string, DrawnRoute>() : await drawnHints(live.map((l) => l.entry));
+        const { plans, rippled: rippledHere } = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints);
+        rippled.push(...rippledHere);
         const drawn: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [];
         const kept: FrameNode[] = [];
         for (const [i, l] of live.entries()) {
@@ -665,7 +694,7 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         await drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle);
         raiseArrows(board);
     }
-    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
+    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
 }
 
 export const rerouteFlow: Handler = async (args) => {

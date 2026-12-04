@@ -1,5 +1,6 @@
 /** Pure arrow planning: lanes, fans, label placement and group-stroke avoidance. No `figma` global, so it runs under bun test. */
 import { boxEdges, crowdedRunLength, groupRectOf, groupsCrossed, laneConflicts, ownGroups, screensCrossed, sharedRunLength, titleHitCount, type Edge, type GroupRect, type StrokedBox } from './route-avoid';
+import { SAME_TOLERANCE, type DrawnRoute } from './route-diff';
 import { BACKWARDS_DROP, bandsFor, corridorCandidates, EDGE_MARGIN, FAN_EDGE, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeJoinViaCorridor, routeViaBand, routeViaCorridor, routeViaGap, TRUNK_GAP, triggerDot, type CorridorOptions, type Exit, type Pt, type Rect, type Route } from './route';
 
 export type Endpoints = { source: Rect; target: Rect; trigger: Rect | null; triggerMissing: boolean; exit: Exit };
@@ -393,6 +394,16 @@ function* othersOf(routes: readonly Routed[], i: number): Iterable<CostOther> {
     for (let j = 0; j < routes.length; j++) if (j !== i) yield { route: routes[j] as Routed };
 }
 
+/** Heights (above the target's row first, then below) a detour band may run at, nearest first, inside the row gaps around `target`. */
+function detourBands(target: Rect, rowGap: number): number[] {
+    const bands: number[] = [];
+    for (let k = 0; k <= 8; k++) bands.push(target.y - 72 - 32 - k * LANE_STEP);
+    for (let k = 0; k <= 8; k++) bands.push(target.y + target.height + 24 + k * LANE_STEP);
+    const lo = target.y - rowGap + 8;
+    const hi = target.y + target.height + rowGap - 8;
+    return bands.filter((y) => y >= lo && y <= hi);
+}
+
 /**
  * A line that passes through a screen other than its source and target (a straight run across occupied cells, or a long
  * final leg along a row) is redrawn through a row gap: out of the source's right edge, into a band above or below the
@@ -417,15 +428,10 @@ function detourAroundScreens(
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
         const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
         const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
-        const bands: number[] = [];
-        for (let k = 0; k <= 8; k++) bands.push(target.y - 72 - 32 - k * LANE_STEP);
-        for (let k = 0; k <= 8; k++) bands.push(target.y + target.height + 24 + k * LANE_STEP);
-        const lo = target.y - rowGap + 8;
-        const hi = target.y + target.height + rowGap - 8;
+        const bands = detourBands(target, rowGap);
         let best: { route: Routed; c: number; y: number; lane: number } | null = null;
         for (let lane = 0; lane <= 4 && (!best || best.c >= 1); lane++) {
             for (const y of bands) {
-                if (y < lo || y > hi) continue;
                 const cand = routeViaBand(source, target, trigger, y, lane);
                 const c = cost(cand.points);
                 if (!best || c < best.c) best = { route: cand, c, y, lane };
@@ -851,4 +857,128 @@ function joinTargets(
         const r = joinPass('lower', routes, items, screens, rowGap, titles, edges, builders, gutter, grp, true);
         if (r.total === 0 || routes.every((x, i) => x === before[i])) break;
     }
+}
+
+/** Result of `planRoutesSticky`: the plans plus which arrows kept their drawn route and which valid arrows were re-planned to make room. */
+export type StickyPlan = { plans: Plan[]; rippled: string[]; kept: string[] };
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+/**
+ * How far along its screen's edge a drawn end may sit from the plain plan's: lanes and fans shift the start and entry points
+ * up or down by a few steps, so the ends of a still-valid drawing differ from a fresh plan by that much. A moved screen differs by a row.
+ */
+const ENDPOINT_SLACK = 5 * LANE_STEP;
+const atEnd = (drawn: Pt, planned: Pt, slackY: number): boolean => Math.abs(drawn.x - planned.x) <= SAME_TOLERANCE && Math.abs(drawn.y - planned.y) <= slackY;
+const runsLeft = (pts: readonly Pt[]): boolean => pts.some((p, i) => i > 0 && p.x < (pts[i - 1] as Pt).x - SAME_TOLERANCE);
+/** A run shared by a drawn pair beyond this is a lane clash (the same 1px slack `lineCost` allows). */
+const CLASH_RUN = 1;
+
+/**
+ * Like `planRoutes`, but arrows that are still drawn validly keep that drawn route (`hints`: arrow id to its drawn points
+ * and start dot). Kept = endpoints unchanged (start, end and dot match the plain plan), no more screens/groups/titles
+ * crossed than the plain plan has, not running left where the plain plan does not, and no lane shared with an earlier
+ * kept arrow. The rest are dirty and are placed around the kept ones: the plain plan's route if it is clean against
+ * everything already placed (`lineCost`), else the nearest free lane of `routeArrow`. If neither is clean, the plain route
+ * is taken and the kept arrows it clashes with are re-planned too (`rippled`); this repeats until clean, at worst the
+ * whole plain plan. Without hints it returns the plain plan.
+ */
+export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>): StickyPlan {
+    const fresh = planRoutes(cfg, items);
+    if (!hints.size) return { plans: fresh, rippled: [], kept: [] };
+    const screens = cfg.screens ?? [];
+    const groupList = cfg.groups ?? [];
+    const titles = cfg.titles ?? [];
+    const edges: Edge[] = (cfg.boxes ?? []).flatMap(boxEdges);
+    const grp: GroupCtx = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
+    const at = <T>(xs: readonly T[], i: number): T => xs[i] as T;
+    const terms = (i: number): CostTerms => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
+    const crossings = (i: number, pts: readonly Pt[]): number => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set<number>()) : 0);
+    const freshRoute = (i: number): Route | null => at(fresh, i).route;
+    const budget = items.map((_, i) => {
+        const r = freshRoute(i);
+        return r ? crossings(i, r.points) : 0;
+    });
+
+    const drawn = items.map((it) => {
+        const h = hints.get(it.id);
+        return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
+    });
+    const stillValid = (i: number): boolean => {
+        const h = drawn[i];
+        const f = freshRoute(i);
+        if (!h || !f || h.points.length < 2) return false;
+        const startSlack = at(items, i).ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
+        if (!atEnd(h.points[0] as Pt, f.points[0] as Pt, startSlack) || !atEnd(h.points[h.points.length - 1] as Pt, f.points[f.points.length - 1] as Pt, ENDPOINT_SLACK) || !atEnd(h.dot, f.dot, startSlack)) return false;
+        if (crossings(i, h.points) > at(budget, i)) return false;
+        if (titleHitCount(h.points, titles) > titleHitCount(f.points, titles)) return false;
+        return !(runsLeft(h.points) && !runsLeft(f.points));
+    };
+    const candidate = items.map((_, i) => stillValid(i));
+    const keptClash = (i: number, j: number): boolean => {
+        const a = at(drawn, i);
+        const b = at(drawn, j);
+        const fa = freshRoute(i);
+        const fb = freshRoute(j);
+        if (!a || !b || !fa || !fb) return false;
+        return sharedRunLength(a.points, b.points) > Math.max(CLASH_RUN, sharedRunLength(fa.points, fb.points));
+    };
+
+    const rippled = new Set<number>();
+    const forced = new Set<number>();
+    let chosen: (Route | null)[] = [];
+    let kept: boolean[] = [];
+    for (let round = 0; round <= items.length + 1; round++) {
+        kept = items.map(() => false);
+        chosen = items.map(() => null);
+        items.forEach((_, i) => {
+            if (!at(candidate, i) || rippled.has(i)) return;
+            for (let j = 0; j < i; j++) if (at(kept, j) && keptClash(i, j)) return;
+            const f = freshRoute(i) as Route;
+            const h = at(drawn, i) as { points: Pt[]; dot: Pt };
+            kept[i] = true;
+            chosen[i] = { ...f, points: h.points, dot: h.dot };
+        });
+        const placedOthers = (i: number): CostOther[] => chosen.flatMap((r, j) => (r && j !== i ? [{ route: r }] : []));
+        const sharesWith = (i: number, pts: readonly Pt[]): number[] => chosen.flatMap((r, j) => (r && j !== i && sharedRunLength(pts, r.points) > CLASH_RUN ? [j] : []));
+        let clashing = false;
+        for (let i = 0; i < items.length && !clashing; i++) {
+            const f = freshRoute(i);
+            if (kept[i] || !f) continue;
+            const alternatives: Route[] = [];
+            if (!forced.has(i)) {
+                const { source, target, trigger } = at(items, i).ends;
+                const limit = at(cfg.limits, i);
+                const withEdges = (r: Route): Route => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
+                for (let lane = 1; lane <= MAX_NUDGE; lane++) {
+                    const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...(limit === undefined ? {} : { labelLimitX: limit }) });
+                    if (cand.ok) alternatives.push(withEdges(cand));
+                }
+                if (target.x >= source.x + source.width) {
+                    for (let lane = 0; lane <= 4; lane++) for (const y of detourBands(target, cfg.rowGap ?? 260)) alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
+                }
+            }
+            const options = [f, ...alternatives];
+            const scored = options.map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * at(budget, i) }));
+            const plain = scored[0] as { o: Route; c: number };
+            const pick = plain.c < 1000 ? plain : scored.reduce<{ o: Route; c: number } | null>((best, s) => (!best || s.c < best.c ? s : best), null);
+            if (pick && pick.c < 1000) {
+                chosen[i] = pick.o;
+                continue;
+            }
+            chosen[i] = f;
+            const hit = sharesWith(i, f.points);
+            if (!hit.length) continue;
+            for (const j of hit) {
+                if (kept[j]) rippled.add(j);
+                else if (chosen[j] !== freshRoute(j)) forced.add(j);
+            }
+            if (hit.some((j) => kept[j] || chosen[j] !== freshRoute(j))) clashing = true;
+        }
+        if (!clashing) break;
+    }
+    const plans = fresh.map((p, i) => {
+        const r = chosen[i];
+        return r ? { ...p, route: r } : p;
+    });
+    return { plans, rippled: items.flatMap((it, i) => (rippled.has(i) && !kept[i] ? [it.id] : [])), kept: items.flatMap((it, i) => (kept[i] ? [it.id] : [])) };
 }

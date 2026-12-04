@@ -264,13 +264,13 @@ export async function buildFixture(variant: Variant): Promise<Fixture> {
             const from = world.log.length;
             const fit = await refitGroups(board, loaded);
             await resizeBoard(board, loaded, false, fit.extent);
-            await rerouteBoards([board]);
+            await rerouteBoards([board], null, { force: true });
             const moved = world.log.slice(from).filter((w) => w.changed && !isWrapper(w.nodeId) && ['set', 'resize', 'pluginData', 'vectorNetwork'].includes(w.op));
             if (!moved.length) return;
         }
         throw new Error('fixture: the board did not settle in 6 passes');
     };
-    await rerouteBoards([await loadBoard(bg.id)]);
+    await rerouteBoards([await loadBoard(bg.id)], null, { force: true });
     await settle();
     await settle();
     world.reset();
