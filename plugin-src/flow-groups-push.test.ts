@@ -102,7 +102,9 @@ describe('grouped push', () => {
         expect(plan.pushed).toContain(s);
         expect(plan.groups).toContain(s);
         expect(plan.screens).toContain(f.screens.B.frameId);
+        expect(plan.groups).toContain(f.groups[0]!.rectId);
         const real = touchedOf(await moveScreen({ ...args, allowPush: true }));
+        expect(real.groups).toContain(f.groups[0]!.rectId);
         for (const id of real.screens) expect(plan.screens).toContain(id);
         for (const id of real.groups) expect(plan.groups).toContain(id);
         for (const id of real.pushed) expect(plan.pushed).toContain(id);
@@ -132,11 +134,63 @@ function touchedOf(reply: Awaited<ReturnType<typeof moveScreen>>): { screens: st
     return t;
 }
 
+/** `nested()` with sibling S dragged left until its box overlaps the parent P's box: an overlap the board already has. */
+async function overlapping(): Promise<{ f: Fixture; p: string; k: string; s: string }> {
+    const out = await nested();
+    const { f, p, s } = out;
+    const board = await loadBoard(f.boardId);
+    const { boxes } = await refitGroups(board, (await loadScreens(board)).screens);
+    const [pb, sb] = [boxes.find((b) => b.id === p)!, boxes.find((b) => b.id === s)!];
+    const back = sb.box.x - (pb.box.x + pb.box.width) + 1;
+    const nodes = [...f.screenNodeIds('B'), ...f.screenNodeIds('C')];
+    for (const id of [...nodes, s, f.world.node(s).getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY) ? parseGroupMeta(f.world.node(s).getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY))!.titleId : s]) f.world.node(id).x -= back;
+    const meta = parseGroupMeta(f.world.node(s).getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY))!;
+    f.world.node(s).setSharedPluginData(FLOW_NAMESPACE, GROUP_KEY, JSON.stringify({ ...meta, layout: { ...meta.layout!, originX: meta.layout!.originX - back } }));
+    await rerouteBoards([await loadBoard(f.boardId)], null, { force: true });
+    return out;
+}
+
+describe('changes on a board that already has an overlap', () => {
+    const resultOf = (reply: Awaited<ReturnType<typeof moveScreen>>): Record<string, unknown> => {
+        if (!reply.ok || typeof reply.result !== 'object' || reply.result === null || Array.isArray(reply.result)) throw new Error('not ok');
+        return reply.result as Record<string, unknown>;
+    };
+
+    test('a no-op move reports the overlap as preexisting, asks for no allowPush and writes nothing', async () => {
+        const { f, p, s } = await overlapping();
+        const args = { id: f.screens.E.frameId, col: 0, row: 8 };
+        f.world.reset();
+        const dry = resultOf(await moveScreen({ ...args, dryRun: true }));
+        expect(dry.needsAllowPush).toBeUndefined();
+        expect(dry.moves).toEqual([]);
+        expect((dry.preexisting as { kind: string; ids: string[] }[]).some((x) => x.kind === 'group-overlaps-group' && x.ids.includes(p) && x.ids.includes(s))).toBe(true);
+        const t = dry.touched as { screens: string[]; groups: string[]; pushed: string[] };
+        expect(t.pushed).toEqual([]);
+        expect(t.screens).not.toContain(f.screens.B.frameId);
+        expect(f.world.writes()).toEqual([]);
+        const real = resultOf(await moveScreen(args));
+        expect((real.touched as { pushed: string[] }).pushed).toEqual([]);
+        expect(real.preexisting).toBeDefined();
+        expect(f.world.writes()).toEqual([]);
+    });
+
+    test('a move elsewhere that causes no new push is not refused, and leaves the old overlap alone', async () => {
+        const { f, s } = await overlapping();
+        const before = { x: f.world.node(f.screens.B.frameId).x, y: f.world.node(f.screens.B.frameId).y };
+        const args = { id: f.screens.F.frameId, col: 3, row: 8 };
+        const dry = resultOf(await moveScreen({ ...args, dryRun: true }));
+        expect(dry.needsAllowPush).toBeUndefined();
+        expect((dry.touched as { groups: string[] }).groups).not.toContain(s);
+        const real = await moveScreen(args);
+        expect(real.ok).toBe(true);
+        expect({ x: f.world.node(f.screens.B.frameId).x, y: f.world.node(f.screens.B.frameId).y }).toEqual(before);
+    });
+});
+
 describe('allowPush on a grouped board', () => {
-    test('create_flow_group: dryRun flags the pushed group, a real call is refused without allowPush, and allowPush lets it through', async () => {
+    test('create_flow_group: an overlap the board already had is preexisting, not a push the change causes', async () => {
         const f = await buildFixture('grouped');
         open = f;
-        const args = { name: 'Receipt', screenIds: [f.screens.F.frameId] };
         const net = f.world.node(f.arrowFx('A', 'B').vectorId);
         const fr = f.screen('F');
         net.x = fr.x - 60;
@@ -150,15 +204,13 @@ describe('allowPush on a grouped board', () => {
             regions: [],
         };
         f.world.reset();
-        const dry = await createFlowGroup({ ...args, dryRun: true });
+        const dry = await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId], dryRun: true });
         expect(f.world.writes()).toEqual([]);
         if (!dry.ok || typeof dry.result !== 'object' || dry.result === null || Array.isArray(dry.result)) throw new Error('dry run failed');
-        expect(dry.result.needsAllowPush).toBe(true);
-        expect((dry.result.touched as { pushed: string[] }).pushed.length).toBeGreaterThan(0);
-        const refused = await createFlowGroup(args);
-        expect(refused.ok).toBe(false);
-        expect(f.world.writes()).toEqual([]);
-        expect((await createFlowGroup({ ...args, allowPush: true })).ok).toBe(true);
+        expect(dry.result.needsAllowPush).toBeUndefined();
+        expect(Array.isArray(dry.result.preexisting) && dry.result.preexisting.length > 0).toBe(true);
+        expect((dry.result.touched as { pushed: string[] }).pushed).toEqual([]);
+        expect((await createFlowGroup({ name: 'Receipt', screenIds: [f.screens.F.frameId] })).ok).toBe(true);
     });
 
     test('insert_columns on a group grid that only grows its own box needs no allowPush', async () => {

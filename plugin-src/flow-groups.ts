@@ -467,7 +467,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         if (groups.length) {
             snapped = await regridBoard(board, groups, screens);
             for (const m of snapped) movedIds.add(m.id);
-            const placed = await placeGroups(board, groups, screens);
+            const placed = await placeGroups(board, groups, screens, dirty?.baseline);
             for (const id of placed.screenIds) movedIds.add(id);
             for (const id of placed.groupIds) if (untouchedBefore.has(id)) pushed.add(id);
             shifted = snapped.length + placed.screenIds.size;
@@ -662,12 +662,19 @@ async function regridBoard(board: Board, groups: LoadedGroup[], screens: Screen[
     return out;
 }
 
+/** `a` less what a baseline already moved by; null when nothing is left. */
+function minus(a: { dx: number; dy: number }, base: { dx: number; dy: number } | undefined): { dx: number; dy: number } | null {
+    const d = { dx: a.dx - (base?.dx ?? 0), dy: a.dy - (base?.dy ?? 0) };
+    return d.dx === 0 && d.dy === 0 ? null : d;
+}
+
 /**
  * Grouped boards: groups stay where they are, and a box that has grown into a sibling pushes it right or down by the least
  * amount that restores `GROUP_CLEAR`, cascading (`planGroupPush`, pure). A push moves the group's own screens and its grid
- * origin; a child group goes with its parent. Returns the screens and groups that moved.
+ * origin; a child group goes with its parent. With a `baseline` (the push the board needed before the change) only the part
+ * beyond it is applied: an overlap that was already there is reported, not repaired. Returns the screens and groups that moved.
  */
-async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<{ screenIds: Set<string>; groupIds: Set<string> }> {
+async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[], baseline?: GroupPushPlan | null): Promise<{ screenIds: Set<string>; groupIds: Set<string> }> {
     const screenIds = new Set<string>();
     const groupIds = new Set<string>();
     const contents = new Map<string, Rect>();
@@ -678,16 +685,18 @@ async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[
         contents,
         arrows,
     );
-    for (const [id, d] of plan.screens) {
+    for (const [id, full] of plan.screens) {
         const s = screens.find((x) => x.node.id === id);
-        if (!s) continue;
+        const d = minus(full, baseline?.screens.get(id));
+        if (!s || !d) continue;
         await shiftScreen(s, d.dx, d.dy);
         screenIds.add(id);
     }
-    for (const [id, layout] of plan.layouts) {
+    for (const [id, full] of plan.layoutShifts) {
         const g = groups.find((x) => x.id === id);
-        if (!g) continue;
-        g.meta = { ...g.meta, layout };
+        const d = minus(full, baseline?.layoutShifts.get(id));
+        if (!g || !d || !g.meta.layout) continue;
+        g.meta = { ...g.meta, layout: { originX: g.meta.layout.originX + d.dx, originY: g.meta.layout.originY + d.dy } };
         writeGroup(g);
         groupIds.add(id);
     }
@@ -712,7 +721,16 @@ export type PushPreview = {
     repainted: string[];
     /** Whether the board background would grow to hold the screens and boxes. */
     boardResized: boolean;
+    /** The push the board needs as it stands, before the change. `plan`, `shifted`, `moving` and `delta` count only what the change adds to it. */
+    baseline: GroupPushPlan;
+    /** Screens the change makes the push move, with the distance beyond the baseline. */
+    delta: Map<string, { dx: number; dy: number }>;
+    /** Overlaps the board already had, which the change neither causes nor repairs. */
+    preexisting: Preexisting[];
 };
+
+/** A layout problem the board already had. Only `group-overlaps-group` is detected by the push planner. */
+export type Preexisting = { kind: 'group-overlaps-group'; ids: string[] };
 
 /**
  * Simulates the refit and push of a grouped board with `planGroupPush` and writes nothing. `frames` are the new frames of screens
@@ -722,35 +740,52 @@ export type PushPreview = {
  */
 export async function previewPush(board: Board, screens: readonly Screen[], groups: readonly LoadedGroup[], change: { frames?: ReadonlyMap<string, Rect>; groups?: readonly PushGroup[]; extra?: ReadonlyMap<string, Rect> } = {}): Promise<PushPreview> {
     const contents = new Map<string, Rect>(change.extra ?? []);
+    const asIs = new Map<string, Rect>();
     const frames = new Map<string, Rect>();
     for (const s of screens) {
         const print = await footprintOf(s);
         const to = change.frames?.get(s.node.id);
         const [dx, dy] = to ? [to.x - print.frame.x, to.y - print.frame.y] : [0, 0];
         contents.set(s.node.id, { ...print.content, x: print.content.x + dx, y: print.content.y + dy });
+        asIs.set(s.node.id, print.content);
         frames.set(s.node.id, to ? { ...to } : print.frame);
     }
-    const arrows: PushArrow[] = (await internalArrowsOf(board)).map((a) => (change.frames?.has(a.from) || change.frames?.has(a.to) ? { ...a, rects: [] } : a));
+    const drawn = await internalArrowsOf(board);
+    const arrows: PushArrow[] = drawn.map((a) => (change.frames?.has(a.from) || change.frames?.has(a.to) ? { ...a, rects: [] } : a));
     const defs = change.groups ?? pushGroupsOf(groups);
     const plan = planGroupPush(defs, contents, arrows);
-    const shiftOfGroup = (g: PushGroup): { dx: number; dy: number } | null => {
+    const baseDefs = pushGroupsOf(groups);
+    const baseline = planGroupPush(baseDefs, asIs, drawn);
+    const shiftOfGroup = (p: GroupPushPlan, g: PushGroup): { dx: number; dy: number } | null => {
         for (const id of g.screenIds) {
-            const d = plan.screens.get(id);
+            const d = p.screens.get(id);
             if (d) return d;
         }
-        const to = plan.layouts.get(g.id);
-        return to && g.layout ? { dx: to.originX - g.layout.originX, dy: to.originY - g.layout.originY } : null;
+        return p.layoutShifts.get(g.id) ?? null;
     };
+    const baseShift = new Map(baseDefs.flatMap((g) => {
+        const d = shiftOfGroup(baseline, g);
+        return d ? [[g.id, d] as const] : [];
+    }));
     const moving: PushedGroup[] = defs.flatMap((g) => {
-        const d = shiftOfGroup(g);
-        return d ? [{ id: g.id, name: groups.find((x) => x.id === g.id)?.meta.name ?? g.id, screens: g.screenIds.length, dx: d.dx, dy: d.dy }] : [];
+        const d = shiftOfGroup(plan, g);
+        const left = d ? { dx: d.dx - (baseShift.get(g.id)?.dx ?? 0), dy: d.dy - (baseShift.get(g.id)?.dy ?? 0) } : null;
+        return left && (left.dx !== 0 || left.dy !== 0) ? [{ id: g.id, name: groups.find((x) => x.id === g.id)?.meta.name ?? g.id, screens: g.screenIds.length, dx: left.dx, dy: left.dy }] : [];
     });
+    const delta = new Map<string, { dx: number; dy: number }>();
+    for (const [id, d] of plan.screens) {
+        const b = baseline.screens.get(id);
+        const left = { dx: d.dx - (b?.dx ?? 0), dy: d.dy - (b?.dy ?? 0) };
+        if (left.dx !== 0 || left.dy !== 0) delta.set(id, left);
+    }
     const differs = (a: Rect, b: Rect): boolean => Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
     const repainted = [...plan.boxes].flatMap(([id, fit]) => {
         const g = groups.find((x) => x.id === id);
-        return !g || !g.title || differs(rectOf(g.rect), fit.box) || differs(rectOf(g.title), fit.title) ? [id] : [];
+        const was = baseline.boxes.get(id);
+        const onlyBaseline = !!was && baseShift.has(id) && !differs(was.box, fit.box) && !differs(was.title, fit.title);
+        return !g || !g.title || (!onlyBaseline && (differs(rectOf(g.rect), fit.box) || differs(rectOf(g.title), fit.title))) ? [id] : [];
     });
-    for (const [id, d] of plan.screens) {
+    for (const [id, d] of delta) {
         const f = frames.get(id);
         if (f) frames.set(id, { ...f, x: f.x + d.dx, y: f.y + d.dy });
     }
@@ -759,7 +794,8 @@ export async function previewPush(board: Board, screens: readonly Screen[], grou
     const extent = unionRect([...plan.boxes.values()].flatMap((b) => [b.box, b.title]));
     const grown = growBounds(frame, extent ? [extent] : [], board.meta.margin);
     const boardResized = need.x + need.width - frame.x > frame.width + 0.5 || need.y + need.height - frame.y > frame.height + 0.5 || differs(grown, frame);
-    return { plan, shifted: [...plan.screens.keys()].sort(), moving, repainted, boardResized };
+    const preexisting: Preexisting[] = baseline.overlaps.map(([a, b]) => ({ kind: 'group-overlaps-group', ids: [a, b] }));
+    return { plan, shifted: [...delta.keys()].sort(), moving, repainted, boardResized, baseline, delta, preexisting };
 }
 
 /**
@@ -785,7 +821,10 @@ export function addPreviewTo(dirty: Dirty, preview: PushPreview, seedGroups: Rea
     const pushed = strayPushes(preview, groups, dirty.screens, [...seedGroups]).map((m) => m.id);
     for (const id of preview.shifted) dirty.screens.add(id);
     for (const m of preview.moving) dirty.groups.add(m.id);
-    for (const id of preview.repainted) dirty.groups.add(id);
+    for (const id of preview.repainted) {
+        dirty.groups.add(id);
+        for (let up = groups.find((g) => g.id === id)?.meta.parentId; up; up = groups.find((g) => g.id === up)?.meta.parentId) dirty.groups.add(up);
+    }
     return pushed.sort();
 }
 
@@ -986,6 +1025,7 @@ export const createFlowGroup: Handler = async (args) => {
                 spacing: 'grouped',
                 screensShifted: preview?.shifted.length ?? 0,
                 ...(stray.length && !allowPush ? { needsAllowPush: true, pushes: stray.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy })) } : {}),
+                ...(preview?.preexisting.length ? { preexisting: preview.preexisting.map((p) => ({ kind: p.kind, ids: [...p.ids] })) } : {}),
                 touched: touchedJson(touched),
             });
         }
@@ -1042,7 +1082,9 @@ export const createFlowGroup: Handler = async (args) => {
         if (s) setFlowGroup(s, rect.id);
     }
 
-    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] }));
+    const seedDirty = newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] });
+    seedDirty.baseline = preview?.baseline ?? null;
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, seedDirty);
     return ok({
         groupId: rect.id,
         titleId: title.id,

@@ -70,7 +70,7 @@ async function planTouched(board: Board, screens: Screen[], groups: LoadedGroup[
     let pushed: string[] = [];
     let grown = false;
     if (preview) {
-        for (const [id, d] of preview.plan.screens) {
+        for (const [id, d] of preview.delta) {
             const r = rects.get(id);
             if (r) rects.set(id, { ...r, x: r.x + d.dx, y: r.y + d.dy });
         }
@@ -90,6 +90,8 @@ async function planTouched(board: Board, screens: Screen[], groups: LoadedGroup[
         rippled: [],
     };
 }
+
+const preexistingJson = (preview: PushPreview | null): JsonObject => (preview?.preexisting.length ? { preexisting: preview.preexisting.map((p) => ({ kind: p.kind, ids: [...p.ids] })) } : {});
 
 const pushJson = (list: readonly PushedGroup[]): JsonObject[] => list.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy }));
 
@@ -122,9 +124,11 @@ async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves:
             moves: moves.map((m) => ({ id: m.id, from: { ...m.from }, to: { ...m.to } })),
             stale: staleOut,
             ...(stray.length ? { needsAllowPush: true, pushes: pushJson(stray) } : {}),
+            ...preexistingJson(preview),
             touched: touchedJson(planned),
         });
     }
+    dirty.baseline = preview?.baseline ?? null;
     const before = boardFrameOf(board);
     const tally = newTally();
     if (extras) applyExtras(board, extras);
@@ -140,7 +144,7 @@ async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves:
         size = await resizeBoard(board, screens, false, fit.extent);
     }
     const touched = buildTouched({ board, before, dirty, fit: { painted: [...first.painted, ...fit.painted], pushed: [...first.pushed, ...fit.pushed] }, tally });
-    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...(first.active ? { groups: fit.summary } : {}), touched: touchedJson(touched) });
+    return ok({ boardId: board.node.id, moved, stale: staleOut, board: size, reroute, ...(first.active ? { groups: fit.summary } : {}), ...preexistingJson(preview), touched: touchedJson(touched) });
 }
 
 const wholeNumber = (v: number | undefined, fallback: number, min: number): number | null => {

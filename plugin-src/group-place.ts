@@ -27,6 +27,19 @@ function separation(a: Rect, b: Rect, clear: number): { x: number; y: number } |
     return { x: toX, y: toY };
 }
 
+/** Pairs of sibling boxes closer than `clear` as drawn, in id order. Reads only. */
+export function overlapPairs(boxes: readonly PlaceBox[], clear: number): [string, string][] {
+    const sorted = [...boxes].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const out: [string, string][] = [];
+    for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+            const [a, b] = [sorted[i] as PlaceBox, sorted[j] as PlaceBox];
+            if (a.parentId === b.parentId && separation(a.rect, b.rect, clear)) out.push([a.id, b.id]);
+        }
+    }
+    return out;
+}
+
 /** Moves (relative to the given rects) that keep every pair of sibling boxes at least `clear` apart. Empty when none is needed. */
 export function resolveOverlaps(boxes: readonly PlaceBox[], clear: number): PlaceMove[] {
     const sorted = [...boxes].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));

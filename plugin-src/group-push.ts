@@ -10,7 +10,7 @@
 import { fitBox, GROUP_CLEAR, type BoxMetrics, type FittedBox } from './flow-group';
 import { internalArrowRects, type GroupRec } from './flow-group-plan';
 import { planBlockShifts } from './grid-plan';
-import { resolveOverlaps, type PlaceBox } from './group-place';
+import { overlapPairs, resolveOverlaps, type PlaceBox } from './group-place';
 import { unionRect, type Rect } from './rect';
 
 export type PushGroup = { id: string; parentId?: string; screenIds: readonly string[]; layout?: { originX: number; originY: number }; metrics: BoxMetrics };
@@ -24,6 +24,10 @@ export type GroupPushPlan = {
     groupIds: Set<string>;
     /** The boxes and titles after the push, for the groups that have content. */
     boxes: Map<string, FittedBox>;
+    /** How far each group's grid origin moved (the keys of `layouts`). */
+    layoutShifts: Map<string, { dx: number; dy: number }>;
+    /** Sibling groups whose boxes (with titles) were closer than the clearance before any push: overlaps that were already there. */
+    overlaps: [string, string][];
     /** Passes run, and whether the last one still had overlaps (the cap was hit). */
     passes: number;
     settled: boolean;
@@ -68,6 +72,13 @@ export function planGroupPush(groups: readonly PushGroup[], contents: ReadonlyMa
     };
 
     let boxes = fit();
+    const placesOf = (): PlaceBox[] =>
+        groups.flatMap((g) => {
+            const f = boxes.get(g.id);
+            const rect = f ? unionRect([f.box, f.title]) : null;
+            return rect ? [{ id: g.id, rect, ...(g.parentId ? { parentId: g.parentId } : {}) }] : [];
+        });
+    const overlaps = overlapPairs(placesOf(), clear);
     let passes = 0;
     let settled = false;
     const moved = new Set<string>();
@@ -104,5 +115,9 @@ export function planGroupPush(groups: readonly PushGroup[], contents: ReadonlyMa
     ).length;
     const screens = new Map([...total].filter(([, d]) => d.dx !== 0 || d.dy !== 0));
     const layouts = new Map([...moved].flatMap((id) => (origins.get(id) ? [[id, origins.get(id) as { originX: number; originY: number }] as const] : [])));
-    return { screens, layouts, groupIds: new Set(layouts.keys()), boxes, passes, settled };
+    const layoutShifts = new Map([...layouts].flatMap(([id, l]) => {
+        const was = groups.find((g) => g.id === id)?.layout;
+        return was ? [[id, { dx: l.originX - was.originX, dy: l.originY - was.originY }] as const] : [];
+    }));
+    return { screens, layouts, groupIds: new Set(layouts.keys()), layoutShifts, overlaps, boxes, passes, settled };
 }

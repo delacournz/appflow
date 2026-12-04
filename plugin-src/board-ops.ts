@@ -7,6 +7,7 @@ import type { JsonObject } from '../shared/protocol';
 import { boardBounds, cellOf, cellRect, staleReason, type ExtrasPair, type GridMeta, type Move } from './grid';
 import { boundsOfRects } from './grid-plan';
 import { BOARD_GRID, cellOfIn, cellRectIn, gridOfScreen, type LayoutGrid } from './layout-grid';
+import type { GroupPushPlan } from './group-push';
 import type { Rect } from './rect';
 import { checkPitch, uniformFields, type Pitch, type Spacing } from './pitch';
 import { badgeBelongsTo, badgeFallbackOffset, shiftTargets } from './screen-group';
@@ -22,7 +23,13 @@ export type StaleFix = { id: string; name: string; reason: string; fixedTo: { co
  * What a tool changed, built from its plan. Everything else on the board is left alone: refits, badge snaps and arrow
  * redraws are scoped to it. `refitGroups` adds the screens it shifts and the groups it repaints, so later steps see them.
  */
-export type Dirty = { screens: Set<string>; arrows: Set<string>; groups: Set<string> };
+export type Dirty = {
+    screens: Set<string>;
+    arrows: Set<string>;
+    groups: Set<string>;
+    /** Grouped boards: the push the board needed before the change. A refit applies only what goes beyond it, so an overlap that was already there is reported, not repaired. */
+    baseline?: GroupPushPlan | null;
+};
 
 export const newDirty = (seed: { screens?: Iterable<string>; arrows?: Iterable<string>; groups?: Iterable<string> } = {}): Dirty => ({
     screens: new Set(seed.screens ?? []),
