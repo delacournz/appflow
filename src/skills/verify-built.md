@@ -21,7 +21,7 @@ Only `set_screen_status` changes a badge. Never edit badges with `use_figma`, an
 
 1. Call `figma_status`, then `describe_board`.
 2. Work from `screens[]`. Each entry has `{ id, name, route, status, verifiedAt }`.
-3. Scope the run: every screen, or only the screens or routes the user named. If the user just built something, check those screens first.
+3. Scope the run: every screen, or only the screens or routes the user named. If the user just built something, check those screens first. Skip screens with `deferred: true` (their flow group is deferred to a later milestone) unless the user names them. List them separately in the report as deferred, not as missing work.
 4. If `issues` says a screen has no build badge, run `badge_screens`.
 
 ### 2. Check each screen
@@ -76,7 +76,7 @@ Small platform differences (status bar, safe-area insets, font hinting) are not 
 
 ### 4. Report
 
-Reply with a table: screen · status · confidence · notes. Then list the drift items as follow-up work.
+Reply with a table: screen · status · confidence · notes. Then list the drift items as follow-up work, then the deferred screens you skipped.
 
 Don't fix code during a verify run unless the user asked you to. When you fix a drift, verify that screen again and record it.
 

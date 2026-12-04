@@ -138,6 +138,25 @@ describe('flow groups', () => {
         expect(out.issues).toEqual([]);
     });
 
+    test('shows scope on groups, the tree and deferred screens, children inheriting', () => {
+        const screens = [at('a', 'Welcome', 0, 0, { flowGroupId: 'g1' }), at('b', 'Passkey', 1, 0, { flowGroupId: 'g2' }), at('c', 'Home', 1, 1, { flowGroupId: 'g3' })];
+        const deferred = { kind: 'deferred' as const, milestone: 'M3', note: null };
+        const out = renderBoard(
+            withGroups(
+                [
+                    { id: 'g1', name: 'Sign in', screenIds: ['a'], box, visible: true, scope: deferred },
+                    { id: 'g2', name: 'Passkeys', parentId: 'g1', screenIds: ['b'], box, visible: true },
+                    { id: 'g3', name: 'Home', screenIds: ['c'], box, visible: true, scope: { kind: 'in-scope' } },
+                ],
+                screens,
+            ),
+            10,
+        );
+        expect(out.groups.map((g) => g.scope)).toEqual([deferred, deferred, { kind: 'in-scope' }]);
+        expect(out.groupTree).toBe('Sign in (g1) [deferred until after M3]: Welcome\n  Passkeys (g2) [deferred until after M3]: Passkey\nHome (g3) [in scope]: Home');
+        expect(out.screens.filter((s) => s.deferred).map((s) => s.name)).toEqual(['Welcome', 'Passkey']);
+    });
+
     test('no groups gives empty output', () => {
         const out = renderBoard(base, 10);
         expect(out.groups).toEqual([]);

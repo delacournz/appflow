@@ -86,9 +86,16 @@ export type GroupMeta = {
     /** Set on a nested child. One level only. */
     parentId?: string;
     style: GroupStyle;
+    /** Delivery scope: in scope (to be built now) or deferred to a later milestone. Absent: not marked. A child inherits its parent's. */
+    scope?: GroupScope;
     /** Where this group's own layout grid starts (cell 0,0) in absolute coordinates; the pitch is the board's. Only on grouped boards. */
     layout?: { originX: number; originY: number };
 };
+
+/** Whether a flow group's designs are being built now or are deferred to a later milestone. */
+export type GroupScope = { kind: 'in-scope' } | { kind: 'deferred'; milestone: string | null; note: string | null };
+
+export const MILESTONE_MAX = 40;
 
 export type BuildStatus =
     | { status: 'not-built' }
@@ -141,6 +148,18 @@ function parse(raw: string): Record<string, unknown> | null {
     } catch {
         return null;
     }
+}
+
+/** A stored scope, or null when it is missing or malformed. */
+export function parseScope(v: unknown): GroupScope | null {
+    if (!isObj(v)) return null;
+    if (v.kind === 'in-scope') return { kind: 'in-scope' };
+    if (v.kind !== 'deferred') return null;
+    const text = (x: unknown): string | null | false => (x === undefined || x === null ? null : isStr(x) ? x : false);
+    const milestone = text(v.milestone);
+    const note = text(v.note);
+    if (milestone === false || note === false) return null;
+    return { kind: 'deferred', milestone, note };
 }
 
 export function parseBoardMeta(raw: string): BoardMeta | null {
@@ -208,6 +227,7 @@ export function parseGroupMeta(raw: string): GroupMeta | null {
     if (!titleFill || !titleColor) return null;
     if (s.padding !== undefined && (!isNum(s.padding) || s.padding <= 0)) return null;
     const legacy = s.padding === undefined;
+    const scope = parseScope(o.scope);
     const layout = isObj(o.layout) && isNum(o.layout.originX) && isNum(o.layout.originY) ? { originX: o.layout.originX, originY: o.layout.originY } : null;
     return {
         boardId: o.boardId,
@@ -217,6 +237,7 @@ export function parseGroupMeta(raw: string): GroupMeta | null {
         titleId: o.titleId,
         ...(o.parentId ? { parentId: o.parentId } : {}),
         ...(layout ? { layout } : {}),
+        ...(scope ? { scope } : {}),
         style: {
             color: s.color,
             strokeWeight: legacy && s.strokeWeight === LEGACY_STROKE ? STYLE_DEFAULTS.strokeWeight : s.strokeWeight,

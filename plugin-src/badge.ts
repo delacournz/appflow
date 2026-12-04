@@ -1,10 +1,11 @@
 import type { JsonObject } from '../shared/protocol';
 import { boardsFor, collectBadges, collectScreens, raiseArrows, readMeta, rectOf, sceneById, type Board } from './flow';
 import { orphanBadges } from './badge-link';
-import { FLOW_NAMESPACE, SCREEN_KEY, parseScreenMeta, type BuildStatus, type ScreenMeta } from './flowmeta';
+import { FLOW_NAMESPACE, GROUP_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type BuildStatus, type ScreenMeta } from './flowmeta';
+import { badgeSpecFor, effectiveScope } from './scope';
 import { fitRoute } from './anatomy';
 import { badgeFallbackOffset } from './screen-group';
-import { BADGE_SPECS, badgeName, badgePosition, buildStatusOf, statusFromBadgeText, statusFromInput, type StatusInput } from './screen-status';
+import { badgeName, badgePosition, buildStatusOf, statusFromBadgeText, statusFromInput, type StatusInput } from './screen-status';
 import { bool, fail, ok, type Handler } from './types';
 
 const PAD_X = 8;
@@ -33,17 +34,41 @@ async function fontFor(label: SceneNode | null): Promise<FontName> {
     }
 }
 
+/** Whether the screen's flow group (or that group's parent) is deferred. */
+export async function isDeferredScreen(meta: ScreenMeta): Promise<boolean> {
+    const node = meta.flowGroupId ? await sceneById(meta.flowGroupId) : null;
+    const group = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
+    if (!group) return false;
+    const parentNode = group.parentId ? await sceneById(group.parentId) : null;
+    const parent = parentNode ? readMeta(parentNode, GROUP_KEY, parseGroupMeta) : null;
+    const byId = new Map(group.parentId && parent ? [[group.parentId, parent]] : []);
+    return effectiveScope(group, byId)?.kind === 'deferred';
+}
+
+/**
+ * Redraws a screen's badge when its text no longer matches its status and deferral (its group's scope or membership
+ * changed). Screens without a badge are left alone. Returns whether it redrew.
+ */
+export async function refreshBadge(frame: FrameNode, meta: ScreenMeta, deferred: boolean): Promise<boolean> {
+    const parts = partsOf(meta.badgeId ? await sceneById(meta.badgeId) : null);
+    if (!parts) return false;
+    const build = buildStatusOf(meta.build);
+    if (parts.text.characters === badgeSpecFor(build, deferred).text) return false;
+    await ensureBadge(frame, meta, build, deferred);
+    return true;
+}
+
 /**
  * Creates or updates the screen's `Badge · {name}` pill, right-aligned with the frame and centred on the text line
  * above it (the route text, or the label on boards that still have one). The pill is a loose sibling of the frame, or
  * sits in the frame's `Screen · …` group on older grouped boards.
  */
-export async function ensureBadge(frame: FrameNode, meta: ScreenMeta, build: BuildStatus): Promise<GroupNode> {
+export async function ensureBadge(frame: FrameNode, meta: ScreenMeta, build: BuildStatus, deferred?: boolean): Promise<GroupNode> {
     const holder = frame.parent;
     if (!holder || !('children' in holder) || holder.type === 'DOCUMENT') throw new Error(`${frame.name} (${frame.id}) sits in a parent that cannot hold a badge.`);
     const [label, route] = await Promise.all([meta.labelId ? sceneById(meta.labelId) : null, meta.routeId ? sceneById(meta.routeId) : null]);
     const line = label ?? route;
-    const spec = BADGE_SPECS[build.status];
+    const spec = badgeSpecFor(build, deferred ?? (await isDeferredScreen(meta)));
     const font = await fontFor(label ?? route);
 
     let parts = partsOf(meta.badgeId ? await sceneById(meta.badgeId) : null);

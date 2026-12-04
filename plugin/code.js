@@ -1259,6 +1259,7 @@ ${logs.join(`
   var GROUP_LAYER_KEY = "groups-layer";
   var STYLE_DEFAULTS = { strokeWeight: 12, padding: 160, titleFill: "#2C2C2C", titleColor: "#FFFFFF" };
   var LEGACY_STROKE = 4;
+  var MILESTONE_MAX = 40;
   var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
   var isStr = (v) => typeof v === "string";
   var isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -1293,6 +1294,20 @@ ${logs.join(`
     } catch {
       return null;
     }
+  }
+  function parseScope(v) {
+    if (!isObj(v))
+      return null;
+    if (v.kind === "in-scope")
+      return { kind: "in-scope" };
+    if (v.kind !== "deferred")
+      return null;
+    const text = (x) => x === undefined || x === null ? null : isStr(x) ? x : false;
+    const milestone = text(v.milestone);
+    const note = text(v.note);
+    if (milestone === false || note === false)
+      return null;
+    return { kind: "deferred", milestone, note };
   }
   function parseBoardMeta(raw) {
     const o = parse(raw);
@@ -1390,6 +1405,7 @@ ${logs.join(`
     if (s.padding !== undefined && (!isNum(s.padding) || s.padding <= 0))
       return null;
     const legacy = s.padding === undefined;
+    const scope = parseScope(o.scope);
     const layout = isObj(o.layout) && isNum(o.layout.originX) && isNum(o.layout.originY) ? { originX: o.layout.originX, originY: o.layout.originY } : null;
     return {
       boardId: o.boardId,
@@ -1399,6 +1415,7 @@ ${logs.join(`
       titleId: o.titleId,
       ...o.parentId ? { parentId: o.parentId } : {},
       ...layout ? { layout } : {},
+      ...scope ? { scope } : {},
       style: {
         color: s.color,
         strokeWeight: legacy && s.strokeWeight === LEGACY_STROKE ? STYLE_DEFAULTS.strokeWeight : s.strokeWeight,
@@ -1450,7 +1467,8 @@ ${logs.join(`
   var statusMark = (s) => MARKS[s];
   var buildStatusOf = (build) => build ?? { status: "not-built" };
   var RECOVERED = "Recovered from the badge; verify again.";
-  function statusFromBadgeText(text, now) {
+  function statusFromBadgeText(badge, now) {
+    const text = badge.replace(/ · Deferred$/, "");
     if (text === BADGE_SPECS.built.text)
       return { status: "built", verifiedAt: now, commit: null, confidence: "static", notes: RECOVERED };
     if (text === BADGE_SPECS.drift.text)
@@ -2905,6 +2923,67 @@ ${logs.join(`
     return { fit, reroute: last, passes };
   }
 
+  // plugin-src/scope.ts
+  var SCOPE_COLORS = { "in-scope": "#1F9D55", deferred: "#F97316" };
+  var DEFERRED_TAG = "Deferred";
+  var hex3 = (h) => ({ r: parseInt(h.slice(1, 3), 16) / 255, g: parseInt(h.slice(3, 5), 16) / 255, b: parseInt(h.slice(5, 7), 16) / 255 });
+  var optText = (v, field) => {
+    if (v === undefined || v === null)
+      return { ok: true, value: null };
+    if (typeof v !== "string")
+      return { ok: false, error: `scope.${field} must be a string.` };
+    const t = v.trim();
+    return { ok: true, value: t || null };
+  };
+  function scopeFromInput(raw) {
+    if (raw === undefined)
+      return { ok: true, value: undefined };
+    if (raw === null)
+      return { ok: true, value: null };
+    const o = typeof raw === "string" ? { kind: raw } : typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    if (o.kind === "in-scope") {
+      if (o.milestone !== undefined || o.note !== undefined)
+        return { ok: false, error: 'scope milestone and note only go with kind "deferred".' };
+      return { ok: true, value: { kind: "in-scope" } };
+    }
+    if (o.kind !== "deferred")
+      return { ok: false, error: `Unknown scope ${JSON.stringify(raw)}. Use "in-scope", "deferred", { kind: "deferred", milestone?, note? } or null.` };
+    const milestone = optText(o.milestone, "milestone");
+    if (!milestone.ok)
+      return milestone;
+    if (milestone.value && milestone.value.length > MILESTONE_MAX)
+      return { ok: false, error: `scope.milestone must be at most ${MILESTONE_MAX} characters.` };
+    const note = optText(o.note, "note");
+    if (!note.ok)
+      return note;
+    return { ok: true, value: { kind: "deferred", milestone: milestone.value, note: note.value } };
+  }
+  function effectiveScope(group, byId) {
+    if (group.scope)
+      return group.scope;
+    return group.parentId ? byId.get(group.parentId)?.scope : undefined;
+  }
+  function deferredGroupIds(groups) {
+    const byId = new Map(groups.map((g) => [g.id, g]));
+    return new Set(groups.filter((g) => effectiveScope(g, byId)?.kind === "deferred").map((g) => g.id));
+  }
+  function scopeLook(scope, style) {
+    if (!scope)
+      return { stroke: style.color, dash: [], tag: null };
+    if (scope.kind === "in-scope")
+      return { stroke: SCOPE_COLORS["in-scope"], dash: [], tag: null };
+    return { stroke: SCOPE_COLORS.deferred, dash: [style.strokeWeight * 4, style.strokeWeight * 2], tag: DEFERRED_TAG };
+  }
+  var DEFERRED_SPEC = { text: DEFERRED_TAG, fill: hex3(SCOPE_COLORS.deferred), textColor: hex3("#1A1A1A") };
+  function badgeSpecFor(build, deferred) {
+    const spec = BADGE_SPECS[build.status];
+    if (!deferred)
+      return spec;
+    if (build.status === "not-built")
+      return DEFERRED_SPEC;
+    return { ...spec, text: `${spec.text} · ${DEFERRED_TAG}` };
+  }
+
   // plugin-src/flow-groups.ts
   var norm = (id) => id.replace("-", ":");
   var bandsJson = (extras) => cleanExtras(extras).map((b) => ({ at: b.at, from: b.from, to: b.to, px: b.px }));
@@ -2963,11 +3042,22 @@ ${logs.join(`
     }
     return out;
   }
-  var groupObstacles = async (board) => (await loadGroups(board)).map((g) => {
-    const box = rectOf(g.rect);
-    const t = g.title ? rectOf(g.title) : null;
-    return { box, title: { x: box.x, y: t ? t.y : box.y, width: box.width, height: t ? t.height : 0 }, strokeWeight: g.meta.style.strokeWeight, titleChars: g.meta.name.length };
-  });
+  var groupObstacles = async (board) => {
+    const groups = await loadGroups(board);
+    const byId = new Map(groups.map((g) => [g.id, g.meta]));
+    return groups.map((g) => {
+      const box = rectOf(g.rect);
+      const t = g.title ? rectOf(g.title) : null;
+      const tag = scopeLook(effectiveScope(g.meta, byId), g.meta.style).tag;
+      return { box, title: { x: box.x, y: t ? t.y : box.y, width: box.width, height: t ? t.height : 0 }, strokeWeight: g.meta.style.strokeWeight, titleChars: g.meta.name.length + (tag ? tag.length + TAG_EXTRA_CHARS : 0) };
+    });
+  };
+  async function syncScopeBadges(screens, groups) {
+    const deferred = deferredGroupIds(groups.map((g) => ({ id: g.id, ...g.meta })));
+    for (const s of screens)
+      await refreshBadge(s.node, s.meta, !!s.meta.flowGroupId && deferred.has(s.meta.flowGroupId));
+  }
+  var TAG_EXTRA_CHARS = 3;
   var writeGroup = (g) => g.rect.setSharedPluginData(FLOW_NAMESPACE, GROUP_KEY, JSON.stringify(g.meta));
   function setGroupLayout(g, layout) {
     g.meta = { ...g.meta, layout };
@@ -3016,14 +3106,15 @@ ${logs.join(`
     node.x = p.x;
     node.y = p.y;
   }
-  async function paintGroup(holder, g, fit) {
+  async function paintGroup(holder, g, fit, look) {
     const { style, name } = g.meta;
     const rect = g.rect;
     rect.visible = true;
     rect.name = rectName(name);
     rect.fills = [];
-    rect.strokes = [{ type: "SOLID", color: hexToRgb(style.color) }];
+    rect.strokes = [{ type: "SOLID", color: hexToRgb(look.stroke) }];
     rect.strokeWeight = style.strokeWeight;
+    rect.dashPattern = look.dash;
     rect.strokeAlign = "INSIDE";
     rect.resize(fit.box.width, fit.box.height);
     place(holder, rect, fit.box);
@@ -3041,6 +3132,7 @@ ${logs.join(`
     bar.paddingRight = TITLE_PAD_X;
     bar.paddingTop = Math.round((height - titleLineOf(style.titleSize)) / 2);
     bar.paddingBottom = bar.paddingTop;
+    bar.itemSpacing = Math.round(style.titleSize * 0.5);
     bar.clipsContent = true;
     bar.resize(fit.box.width, height);
     const text = bar.children.find((c) => c.type === "TEXT") ?? figma.createText();
@@ -3058,11 +3150,54 @@ ${logs.join(`
       text.characters = name;
     text.layoutGrow = 0;
     text.textAutoResize = "NONE";
-    text.resize(Math.max(1, fit.box.width - TITLE_PAD_X * 2), titleLineOf(style.titleSize));
+    const tagWidth = await paintTag(bar, look, style);
+    const room = fit.box.width - TITLE_PAD_X * 2 - (tagWidth ? tagWidth + bar.itemSpacing : 0);
+    text.resize(Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
     text.name = name;
     const at = { x: fit.box.x, y: fit.box.y - height };
     place(holder, bar, at);
     return { x: at.x, y: at.y, width: fit.box.width, height };
+  }
+  async function paintTag(bar, look, style) {
+    const old = bar.children.find((c) => c.type === "FRAME");
+    if (!look.tag) {
+      old?.remove();
+      return 0;
+    }
+    const pill = old ?? figma.createFrame();
+    if (pill.parent !== bar)
+      bar.appendChild(pill);
+    const line = titleLineOf(style.titleSize);
+    const size = Math.round(style.titleSize * 0.7);
+    const padX = Math.round(style.titleSize * 0.35);
+    pill.name = `Group tag · ${look.tag}`;
+    pill.layoutMode = "NONE";
+    pill.fills = [{ type: "SOLID", color: hexToRgb(look.stroke) }];
+    pill.cornerRadius = Math.round(line / 2);
+    pill.clipsContent = false;
+    pill.layoutGrow = 0;
+    const label = pill.children.find((c) => c.type === "TEXT") ?? figma.createText();
+    if (label.parent !== pill)
+      pill.appendChild(label);
+    label.fontName = TITLE_FONT;
+    label.fontSize = size;
+    label.fills = [{ type: "SOLID", color: hexToRgb(TAG_TEXT) }];
+    label.textAutoResize = "WIDTH_AND_HEIGHT";
+    if (label.characters !== look.tag)
+      label.characters = look.tag;
+    label.name = look.tag;
+    const width = Math.ceil(label.width) + padX * 2;
+    pill.resize(width, line);
+    label.x = padX;
+    label.y = Math.round((line - label.height) / 2);
+    return width;
+  }
+  var TAG_TEXT = "#1A1A1A";
+  function naturalWidth(text) {
+    text.textAutoResize = "WIDTH_AND_HEIGHT";
+    const w = Math.ceil(text.width);
+    text.textAutoResize = "NONE";
+    return w;
   }
   async function titleBarFor(holder, g) {
     if (g.title && g.title.type === "FRAME")
@@ -3098,6 +3233,7 @@ ${logs.join(`
     const groups = await loadGroups(board);
     const holder = findHolder(board);
     const leftovers = !!(board.meta.colExtra || board.meta.rowExtra || board.meta.gapExtra || board.meta.baseColWidth !== undefined);
+    await syncScopeBadges(screens, groups);
     if (!groups.length && isGrouped(board)) {
       const orphans = screens.some((s) => (s.meta.layoutId ?? BOARD_GRID) !== layoutOfScreen(s.meta));
       const snapped = orphans ? await regridBoard(board, groups, screens) : [];
@@ -3162,6 +3298,7 @@ ${logs.join(`
     const tops = groups.filter((g) => !g.meta.parentId);
     const emptyGroups = [];
     const boxes = [];
+    const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
     for (const g of [...tops, ...children]) {
       const fit = fitted.get(g.id);
       if (!fit) {
@@ -3171,7 +3308,7 @@ ${logs.join(`
         emptyGroups.push(g.id);
         continue;
       }
-      const title = await paintGroup(layer, g, fit);
+      const title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
       unlockLayers([g.rect, g.title]);
       boxes.push({ id: g.id, name: g.meta.name, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, box: fit.box, title, strokeWeight: g.meta.style.strokeWeight });
       layer.appendChild(g.rect);
@@ -3443,6 +3580,9 @@ ${logs.join(`
     const styled = mergeStyle(base, args.style);
     if (!styled.ok)
       return fail(styled.error);
+    const scoped = scopeFromInput(args.scope);
+    if (!scoped.ok)
+      return fail(scoped.error);
     if (dryRun) {
       const next = [
         ...groups.map(recOf).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
@@ -3492,7 +3632,16 @@ ${logs.join(`
     layer.appendChild(rect);
     const title = figma.createFrame();
     layer.appendChild(title);
-    const meta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...plan.parentId ? { parentId: plan.parentId } : {}, style: styled.style };
+    const meta = {
+      boardId: board.node.id,
+      name: plan.name,
+      screenIds: plan.screenIds,
+      rectId: rect.id,
+      titleId: title.id,
+      ...plan.parentId ? { parentId: plan.parentId } : {},
+      ...scoped.value ? { scope: scoped.value } : {},
+      style: styled.style
+    };
     const created = { id: rect.id, rect, title, meta };
     writeGroup(created);
     takeFromParent(groups, plan.parentId, plan.takeFromParent);
@@ -3508,6 +3657,7 @@ ${logs.join(`
       boardId: board.node.id,
       name: plan.name,
       ...plan.parentId ? { parentId: plan.parentId } : {},
+      ...scoped.value ? { scope: scoped.value } : {},
       screens: describeScreens(screens, plan.screenIds),
       ...boxOf(fit, rect.id),
       extras: { colExtra: bandsJson(board.meta.colExtra), rowExtra: bandsJson(board.meta.rowExtra) },
@@ -3548,8 +3698,12 @@ ${logs.join(`
     const styled = mergeStyle(group.meta.style, args.style);
     if (!styled.ok)
       return fail(styled.error);
-    const { parentId: _old, ...rest } = group.meta;
-    group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...plan.parentId ? { parentId: plan.parentId } : {}, style: styled.style };
+    const scoped = scopeFromInput(args.scope);
+    if (!scoped.ok)
+      return fail(scoped.error);
+    const { parentId: _old, scope: oldScope, ...rest } = group.meta;
+    const scope = scoped.value === undefined ? oldScope : scoped.value ?? undefined;
+    group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...plan.parentId ? { parentId: plan.parentId } : {}, ...scope ? { scope } : {}, style: styled.style };
     writeGroup(group);
     takeFromParent(groups, plan.parentId, plan.takeFromParent);
     for (const id of plan.removed) {
@@ -3568,6 +3722,7 @@ ${logs.join(`
       boardId: board.node.id,
       name: plan.name,
       ...plan.parentId ? { parentId: plan.parentId } : {},
+      ...scope ? { scope } : {},
       screens: describeScreens(screens, plan.screenIds),
       ...boxOf(fit, group.id),
       extras: { colExtra: bandsJson(board.meta.colExtra), rowExtra: bandsJson(board.meta.rowExtra) },
@@ -6491,13 +6646,33 @@ ${logs.join(`
       return FONT;
     }
   }
-  async function ensureBadge(frame, meta, build) {
+  async function isDeferredScreen(meta) {
+    const node = meta.flowGroupId ? await sceneById(meta.flowGroupId) : null;
+    const group = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
+    if (!group)
+      return false;
+    const parentNode = group.parentId ? await sceneById(group.parentId) : null;
+    const parent = parentNode ? readMeta(parentNode, GROUP_KEY, parseGroupMeta) : null;
+    const byId = new Map(group.parentId && parent ? [[group.parentId, parent]] : []);
+    return effectiveScope(group, byId)?.kind === "deferred";
+  }
+  async function refreshBadge(frame, meta, deferred) {
+    const parts = partsOf2(meta.badgeId ? await sceneById(meta.badgeId) : null);
+    if (!parts)
+      return false;
+    const build = buildStatusOf(meta.build);
+    if (parts.text.characters === badgeSpecFor(build, deferred).text)
+      return false;
+    await ensureBadge(frame, meta, build, deferred);
+    return true;
+  }
+  async function ensureBadge(frame, meta, build, deferred) {
     const holder = frame.parent;
     if (!holder || !("children" in holder) || holder.type === "DOCUMENT")
       throw new Error(`${frame.name} (${frame.id}) sits in a parent that cannot hold a badge.`);
     const [label, route] = await Promise.all([meta.labelId ? sceneById(meta.labelId) : null, meta.routeId ? sceneById(meta.routeId) : null]);
     const line = label ?? route;
-    const spec = BADGE_SPECS[build.status];
+    const spec = badgeSpecFor(build, deferred ?? await isDeferredScreen(meta));
     const font = await fontFor(label ?? route);
     let parts = partsOf2(meta.badgeId ? await sceneById(meta.badgeId) : null);
     const created = !parts;
@@ -7692,6 +7867,7 @@ ${body}
   };
 
   // plugin-src/board-text.ts
+  var scopeText = (s) => s.kind === "in-scope" ? "in scope" : s.milestone ? `deferred until after ${s.milestone}` : "deferred";
   var LABEL_TOLERANCE2 = 1;
   var cell = (col, row) => `(c${col},r${row})`;
   function fit(text, width) {
@@ -7717,14 +7893,17 @@ ${body}
     return [header, rule, ...body].join(`
 `);
   }
-  function statusRows(screens) {
-    return [...screens].sort((a, b) => a.row - b.row || a.col - b.col).map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? "not-built", verifiedAt: s.verifiedAt ?? null }));
+  function statusRows(screens, deferredGroups) {
+    return [...screens].sort((a, b) => a.row - b.row || a.col - b.col).map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? "not-built", verifiedAt: s.verifiedAt ?? null, ...s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true } : {} }));
   }
   function renderGroups(groups, screens) {
     const names = new Map(screens.map((s) => [s.id, s.name]));
     const byId = new Map(groups.map((g) => [g.id, g]));
     const issues = [];
-    const rows = groups.map((g) => ({ id: g.id, name: g.name, parentId: g.parentId ?? null, screens: g.screenIds.flatMap((id) => names.get(id) ?? []), box: g.box }));
+    const rows = groups.map((g) => {
+      const scope = effectiveScope(g, byId);
+      return { id: g.id, name: g.name, parentId: g.parentId ?? null, screens: g.screenIds.flatMap((id) => names.get(id) ?? []), box: g.box, ...scope ? { scope } : {} };
+    });
     const hasKids = new Set(groups.flatMap((g) => g.parentId ? [g.parentId] : []));
     for (const g of groups) {
       for (const id of g.screenIds) {
@@ -7745,8 +7924,10 @@ ${body}
       if (s.flowGroupId && !byId.has(s.flowGroupId))
         issues.push(`${s.name}: flow group ${s.flowGroupId} no longer exists`);
     const line = (g, depth) => {
-      const members = rows.find((r) => r.id === g.id)?.screens.join(", ") ?? "";
-      return `${"  ".repeat(depth)}${g.name} (${g.id})${members ? `: ${members}` : ""}`;
+      const row = rows.find((r) => r.id === g.id);
+      const members = row?.screens.join(", ") ?? "";
+      const scope = row?.scope ? ` [${scopeText(row.scope)}]` : "";
+      return `${"  ".repeat(depth)}${g.name} (${g.id})${scope}${members ? `: ${members}` : ""}`;
     };
     const lines = [];
     for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId))) {
@@ -7833,7 +8014,7 @@ ${body}
 ${v.grid}`).join(`
 
 `) : renderGrid(screens, cols, rows, width);
-    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...views ? { grids: views } : {}, screens: statusRows(screens), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
+    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...views ? { grids: views } : {}, screens: statusRows(screens, new Set(g.rows.flatMap((r) => r.scope?.kind === "deferred" ? [r.id] : []))), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
   }
 
   // plugin-src/describe.ts
@@ -7892,7 +8073,8 @@ ${v.grid}`).join(`
       ...g.meta.parentId ? { parentId: g.meta.parentId } : {},
       screenIds: g.meta.screenIds,
       box: rectOf(g.rect),
-      visible: g.rect.visible
+      visible: g.rect.visible,
+      ...g.meta.scope ? { scope: g.meta.scope } : {}
     }));
   }
   async function describeOne(board, width) {
@@ -9306,7 +9488,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "70f22c99", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "fdc34ccf", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9314,7 +9496,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"70f22c99"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"fdc34ccf"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

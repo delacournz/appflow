@@ -1,4 +1,5 @@
-import { cellOfRect, type ArrowMeta, type BoardMeta, type BuildState } from './flowmeta';
+import { cellOfRect, type ArrowMeta, type BoardMeta, type BuildState, type GroupScope } from './flowmeta';
+import { effectiveScope } from './scope';
 import type { Rect } from './rect';
 import { statusMark } from './screen-status';
 import { BOARD_GRID, cellOfIn, onGrid, type LayoutGrid } from './layout-grid';
@@ -25,7 +26,8 @@ export type BoardScreen = {
     layoutId?: string;
 };
 
-export type ScreenStatusRow = { id: string; name: string; col: number; row: number; route: string | null; status: BuildState; verifiedAt: string | null };
+/** `deferred` is present (true) only when the screen's flow group, or its parent, is deferred. */
+export type ScreenStatusRow = { id: string; name: string; col: number; row: number; route: string | null; status: BuildState; verifiedAt: string | null; deferred?: true };
 
 export type BoardArrow = {
     from: string;
@@ -36,9 +38,12 @@ export type BoardArrow = {
     exit: ArrowMeta['exit'];
 };
 
-export type BoardGroup = { id: string; name: string; parentId?: string; screenIds: string[]; box: Rect; visible: boolean };
+export type BoardGroup = { id: string; name: string; parentId?: string; screenIds: string[]; box: Rect; visible: boolean; scope?: GroupScope };
 
-export type GroupRow = { id: string; name: string; parentId: string | null; screens: string[]; box: Rect };
+/** `scope` is the effective one (own, else the parent's); absent when neither has one. */
+export type GroupRow = { id: string; name: string; parentId: string | null; screens: string[]; box: Rect; scope?: GroupScope };
+
+const scopeText = (s: GroupScope): string => (s.kind === 'in-scope' ? 'in scope' : s.milestone ? `deferred until after ${s.milestone}` : 'deferred');
 
 export type BoardInput = {
     boardId: string;
@@ -96,17 +101,20 @@ function renderGrid(screens: readonly BoardScreen[], cols: number, rows: number,
     return [header, rule, ...body].join('\n');
 }
 
-function statusRows(screens: readonly BoardScreen[]): ScreenStatusRow[] {
+function statusRows(screens: readonly BoardScreen[], deferredGroups: ReadonlySet<string>): ScreenStatusRow[] {
     return [...screens]
         .sort((a, b) => a.row - b.row || a.col - b.col)
-        .map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? 'not-built', verifiedAt: s.verifiedAt ?? null }));
+        .map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? 'not-built', verifiedAt: s.verifiedAt ?? null, ...(s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true as const } : {}) }));
 }
 
 function renderGroups(groups: readonly BoardGroup[], screens: readonly BoardScreen[]): { rows: GroupRow[]; tree: string; issues: string[] } {
     const names = new Map(screens.map((s) => [s.id, s.name]));
     const byId = new Map(groups.map((g) => [g.id, g]));
     const issues: string[] = [];
-    const rows: GroupRow[] = groups.map((g) => ({ id: g.id, name: g.name, parentId: g.parentId ?? null, screens: g.screenIds.flatMap((id) => names.get(id) ?? []), box: g.box }));
+    const rows: GroupRow[] = groups.map((g) => {
+        const scope = effectiveScope(g, byId);
+        return { id: g.id, name: g.name, parentId: g.parentId ?? null, screens: g.screenIds.flatMap((id) => names.get(id) ?? []), box: g.box, ...(scope ? { scope } : {}) };
+    });
     const hasKids = new Set(groups.flatMap((g) => (g.parentId ? [g.parentId] : [])));
     for (const g of groups) {
         for (const id of g.screenIds) {
@@ -120,8 +128,10 @@ function renderGroups(groups: readonly BoardGroup[], screens: readonly BoardScre
     }
     for (const s of screens) if (s.flowGroupId && !byId.has(s.flowGroupId)) issues.push(`${s.name}: flow group ${s.flowGroupId} no longer exists`);
     const line = (g: BoardGroup, depth: number): string => {
-        const members = rows.find((r) => r.id === g.id)?.screens.join(', ') ?? '';
-        return `${'  '.repeat(depth)}${g.name} (${g.id})${members ? `: ${members}` : ''}`;
+        const row = rows.find((r) => r.id === g.id);
+        const members = row?.screens.join(', ') ?? '';
+        const scope = row?.scope ? ` [${scopeText(row.scope)}]` : '';
+        return `${'  '.repeat(depth)}${g.name} (${g.id})${scope}${members ? `: ${members}` : ''}`;
     };
     const lines: string[] = [];
     for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId))) {
@@ -198,5 +208,5 @@ export function renderBoard(input: BoardInput, width = 16): BoardDescription {
         return { id: l.id, name: l.name, originX: l.originX, originY: l.originY, cols: c, rows: r, grid: renderGrid(own, c, r, width) };
     });
     const grid = views ? views.filter((v) => v.cols).map((v) => `${v.name} (origin ${v.originX},${v.originY})\n${v.grid}`).join('\n\n') : renderGrid(screens, cols, rows, width);
-    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...(views ? { grids: views } : {}), screens: statusRows(screens), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
+    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...(views ? { grids: views } : {}), screens: statusRows(screens, new Set(g.rows.flatMap((r) => (r.scope?.kind === 'deferred' ? [r.id] : [])))), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
 }

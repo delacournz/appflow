@@ -189,6 +189,14 @@ describe('flow group meta', () => {
         expect(parseGroupMeta(JSON.stringify({ ...ok, style: { ...ok.style, titleFill: 'dark' } }))).toBeNull();
         expect(parseGroupMeta(JSON.stringify({ ...ok, style: { ...ok.style, padding: 0 } }))).toBeNull();
     });
+    test('keeps a valid scope and drops an invalid one', () => {
+        expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'deferred', milestone: 'M3' } }))?.scope).toEqual({ kind: 'deferred', milestone: 'M3', note: null });
+        expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'in-scope' } }))?.scope).toEqual({ kind: 'in-scope' });
+        const junk = parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'later' } }));
+        expect(junk).not.toBeNull();
+        expect(junk?.scope).toBeUndefined();
+        expect(parseGroupMeta(JSON.stringify(ok))?.scope).toBeUndefined();
+    });
     test('rejects malformed data', () => {
         expect(parseGroupMeta('')).toBeNull();
         expect(parseGroupMeta('nope')).toBeNull();

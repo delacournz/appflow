@@ -25,7 +25,8 @@ const RECOVERED = 'Recovered from the badge; verify again.';
  * The status a badge shows, for a screen whose stored status was lost (e.g. by adopting a copied board). Only Built and Drift
  * carry information; Not built is the default anyway, so it returns null.
  */
-export function statusFromBadgeText(text: string, now: string): BuildStatus | null {
+export function statusFromBadgeText(badge: string, now: string): BuildStatus | null {
+    const text = badge.replace(/ · Deferred$/, '');
     if (text === BADGE_SPECS.built.text) return { status: 'built', verifiedAt: now, commit: null, confidence: 'static', notes: RECOVERED };
     if (text === BADGE_SPECS.drift.text) return { status: 'drift', verifiedAt: now, commit: null, notes: RECOVERED };
     return null;

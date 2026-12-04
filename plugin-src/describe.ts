@@ -64,6 +64,7 @@ async function groupsOf(board: Board): Promise<BoardGroup[]> {
         screenIds: g.meta.screenIds,
         box: rectOf(g.rect),
         visible: g.rect.visible,
+        ...(g.meta.scope ? { scope: g.meta.scope } : {}),
     }));
 }
 

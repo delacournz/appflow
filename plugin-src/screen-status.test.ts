@@ -77,6 +77,11 @@ describe('statusFromBadgeText', () => {
         expect(statusFromBadgeText('Built', NOW)).toEqual({ status: 'built', verifiedAt: NOW, commit: null, confidence: 'static', notes: 'Recovered from the badge; verify again.' });
         expect(statusFromBadgeText('Drift', NOW)).toEqual({ status: 'drift', verifiedAt: NOW, commit: null, notes: 'Recovered from the badge; verify again.' });
     });
+    test('a deferred suffix still recovers the status', () => {
+        expect(statusFromBadgeText('Built · Deferred', NOW)?.status).toBe('built');
+        expect(statusFromBadgeText('Drift · Deferred', NOW)?.status).toBe('drift');
+        expect(statusFromBadgeText('Deferred', NOW)).toBeNull();
+    });
     test('Not built and unknown text give nothing to recover', () => {
         expect(statusFromBadgeText('Not built', NOW)).toBeNull();
         expect(statusFromBadgeText('???', NOW)).toBeNull();

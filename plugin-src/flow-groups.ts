@@ -61,6 +61,8 @@ import {
 } from './flow-group-plan';
 import { BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type GroupMeta, type GroupStyle } from './flowmeta';
 import { defaultMetrics } from './flow-group';
+import { deferredGroupIds, effectiveScope, scopeFromInput, scopeLook, type ScopeLook } from './scope';
+import { refreshBadge } from './badge';
 import type { Rect } from './rect';
 import { cleanExtras, type ExtrasInput } from './tracks';
 import { unionRect } from './rect';
@@ -133,12 +135,25 @@ export async function loadGroups(board: Board): Promise<LoadedGroup[]> {
  * Group boxes and title bars as label obstacles for the router. Registered from main.ts (not here): flow.ts and this
  * module import each other, so a top-level registration here runs before flow.ts initialises its loader slot.
  */
-export const groupObstacles = async (board: Board) =>
-    (await loadGroups(board)).map((g) => {
+export const groupObstacles = async (board: Board) => {
+    const groups = await loadGroups(board);
+    const byId = new Map(groups.map((g) => [g.id, g.meta]));
+    return groups.map((g) => {
         const box = rectOf(g.rect);
         const t = g.title ? rectOf(g.title) : null;
-        return { box, title: { x: box.x, y: t ? t.y : box.y, width: box.width, height: t ? t.height : 0 }, strokeWeight: g.meta.style.strokeWeight, titleChars: g.meta.name.length };
+        const tag = scopeLook(effectiveScope(g.meta, byId), g.meta.style).tag;
+        return { box, title: { x: box.x, y: t ? t.y : box.y, width: box.width, height: t ? t.height : 0 }, strokeWeight: g.meta.style.strokeWeight, titleChars: g.meta.name.length + (tag ? tag.length + TAG_EXTRA_CHARS : 0) };
     });
+};
+
+/** Brings every screen's badge in line with its group's deferral, after membership or scope changed. */
+async function syncScopeBadges(screens: readonly Screen[], groups: readonly LoadedGroup[]): Promise<void> {
+    const deferred = deferredGroupIds(groups.map((g) => ({ id: g.id, ...g.meta })));
+    for (const s of screens) await refreshBadge(s.node, s.meta, !!s.meta.flowGroupId && deferred.has(s.meta.flowGroupId));
+}
+
+/** Room the tag pill takes in the title bar beyond its text, in title characters (padding plus the gap before it). */
+const TAG_EXTRA_CHARS = 3;
 
 const writeGroup = (g: LoadedGroup): void => g.rect.setSharedPluginData(FLOW_NAMESPACE, GROUP_KEY, JSON.stringify(g.meta));
 
@@ -193,14 +208,15 @@ function place(holder: FrameNode, node: SceneNode & LayoutMixin, at: { x: number
 }
 
 /** Draws one group's box and title at `fit`. Returns the title's real rect (its height is known only after rendering). */
-async function paintGroup(holder: FrameNode, g: LoadedGroup, fit: FittedBox): Promise<Rect> {
+async function paintGroup(holder: FrameNode, g: LoadedGroup, fit: FittedBox, look: ScopeLook): Promise<Rect> {
     const { style, name } = g.meta;
     const rect = g.rect;
     rect.visible = true;
     rect.name = rectName(name);
     rect.fills = [];
-    rect.strokes = [{ type: 'SOLID', color: hexToRgb(style.color) }];
+    rect.strokes = [{ type: 'SOLID', color: hexToRgb(look.stroke) }];
     rect.strokeWeight = style.strokeWeight;
+    rect.dashPattern = look.dash;
     rect.strokeAlign = 'INSIDE';
     rect.resize(fit.box.width, fit.box.height);
     place(holder, rect, fit.box);
@@ -219,6 +235,7 @@ async function paintGroup(holder: FrameNode, g: LoadedGroup, fit: FittedBox): Pr
     bar.paddingRight = TITLE_PAD_X;
     bar.paddingTop = Math.round((height - titleLineOf(style.titleSize)) / 2);
     bar.paddingBottom = bar.paddingTop;
+    bar.itemSpacing = Math.round(style.titleSize * 0.5);
     bar.clipsContent = true;
     bar.resize(fit.box.width, height);
     const text = bar.children.find((c): c is TextNode => c.type === 'TEXT') ?? figma.createText();
@@ -235,11 +252,59 @@ async function paintGroup(holder: FrameNode, g: LoadedGroup, fit: FittedBox): Pr
     // A FILL/HUG text child with HEIGHT auto-resize collapses to 0 width in a fixed bar, so pin an explicit width.
     text.layoutGrow = 0;
     text.textAutoResize = 'NONE';
-    text.resize(Math.max(1, fit.box.width - TITLE_PAD_X * 2), titleLineOf(style.titleSize));
+    const tagWidth = await paintTag(bar, look, style);
+    const room = fit.box.width - TITLE_PAD_X * 2 - (tagWidth ? tagWidth + bar.itemSpacing : 0);
+    text.resize(Math.max(1, tagWidth ? Math.min(room, naturalWidth(text)) : room), titleLineOf(style.titleSize));
     text.name = name;
     const at = { x: fit.box.x, y: fit.box.y - height };
     place(holder, bar, at);
     return { x: at.x, y: at.y, width: fit.box.width, height };
+}
+
+/**
+ * The scope tag pill after the name in the title bar (`look.tag`), or none. Returns its width, 0 when there is no tag.
+ * The pill is the bar's only FRAME child; the name is its only TEXT child.
+ */
+async function paintTag(bar: FrameNode, look: ScopeLook, style: GroupStyle): Promise<number> {
+    const old = bar.children.find((c): c is FrameNode => c.type === 'FRAME');
+    if (!look.tag) {
+        old?.remove();
+        return 0;
+    }
+    const pill = old ?? figma.createFrame();
+    if (pill.parent !== bar) bar.appendChild(pill);
+    const line = titleLineOf(style.titleSize);
+    const size = Math.round(style.titleSize * 0.7);
+    const padX = Math.round(style.titleSize * 0.35);
+    pill.name = `Group tag · ${look.tag}`;
+    pill.layoutMode = 'NONE';
+    pill.fills = [{ type: 'SOLID', color: hexToRgb(look.stroke) }];
+    pill.cornerRadius = Math.round(line / 2);
+    pill.clipsContent = false;
+    pill.layoutGrow = 0;
+    const label = pill.children.find((c): c is TextNode => c.type === 'TEXT') ?? figma.createText();
+    if (label.parent !== pill) pill.appendChild(label);
+    label.fontName = TITLE_FONT;
+    label.fontSize = size;
+    label.fills = [{ type: 'SOLID', color: hexToRgb(TAG_TEXT) }];
+    label.textAutoResize = 'WIDTH_AND_HEIGHT';
+    if (label.characters !== look.tag) label.characters = look.tag;
+    label.name = look.tag;
+    const width = Math.ceil(label.width) + padX * 2;
+    pill.resize(width, line);
+    label.x = padX;
+    label.y = Math.round((line - label.height) / 2);
+    return width;
+}
+
+const TAG_TEXT = '#1A1A1A';
+
+/** The width a text needs on one line, so a tag after it sits right after the name. Leaves the text at fixed size. */
+function naturalWidth(text: TextNode): number {
+    text.textAutoResize = 'WIDTH_AND_HEIGHT';
+    const w = Math.ceil(text.width);
+    text.textAutoResize = 'NONE';
+    return w;
 }
 
 /**
@@ -313,6 +378,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     const groups = await loadGroups(board);
     const holder = findHolder(board);
     const leftovers = !!(board.meta.colExtra || board.meta.rowExtra || board.meta.gapExtra || board.meta.baseColWidth !== undefined);
+    await syncScopeBadges(screens, groups);
     if (!groups.length && isGrouped(board)) {
         const orphans = screens.some((s) => (s.meta.layoutId ?? BOARD_GRID) !== layoutOfScreen(s.meta));
         const snapped = orphans ? await regridBoard(board, groups, screens) : [];
@@ -375,6 +441,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
 
     const emptyGroups: string[] = [];
     const boxes: RefitResult['boxes'] = [];
+    const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
     for (const g of [...tops, ...children]) {
         const fit = fitted.get(g.id);
         if (!fit) {
@@ -383,7 +450,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
             emptyGroups.push(g.id);
             continue;
         }
-        const title = await paintGroup(layer, g, fit);
+        const title = await paintGroup(layer, g, fit, scopeLook(effectiveScope(g.meta, scopeById), g.meta.style));
         unlockLayers([g.rect, g.title]);
         boxes.push({ id: g.id, name: g.meta.name, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), box: fit.box, title, strokeWeight: g.meta.style.strokeWeight });
         layer.appendChild(g.rect);
@@ -691,6 +758,8 @@ export const createFlowGroup: Handler = async (args) => {
     const base = defaultStyle(!!plan.parentId);
     const styled = mergeStyle(base, args.style);
     if (!styled.ok) return fail(styled.error);
+    const scoped = scopeFromInput(args.scope);
+    if (!scoped.ok) return fail(scoped.error);
 
     if (dryRun) {
         const next: GroupRec[] = [
@@ -742,7 +811,16 @@ export const createFlowGroup: Handler = async (args) => {
     layer.appendChild(rect);
     const title = figma.createFrame();
     layer.appendChild(title);
-    const meta: GroupMeta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...(plan.parentId ? { parentId: plan.parentId } : {}), style: styled.style };
+    const meta: GroupMeta = {
+        boardId: board.node.id,
+        name: plan.name,
+        screenIds: plan.screenIds,
+        rectId: rect.id,
+        titleId: title.id,
+        ...(plan.parentId ? { parentId: plan.parentId } : {}),
+        ...(scoped.value ? { scope: scoped.value } : {}),
+        style: styled.style,
+    };
     const created: LoadedGroup = { id: rect.id, rect, title, meta };
     writeGroup(created);
     takeFromParent(groups, plan.parentId, plan.takeFromParent);
@@ -758,6 +836,7 @@ export const createFlowGroup: Handler = async (args) => {
         boardId: board.node.id,
         name: plan.name,
         ...(plan.parentId ? { parentId: plan.parentId } : {}),
+        ...(scoped.value ? { scope: scoped.value } : {}),
         screens: describeScreens(screens, plan.screenIds),
         ...boxOf(fit, rect.id),
         extras: { colExtra: bandsJson(board.meta.colExtra), rowExtra: bandsJson(board.meta.rowExtra) },
@@ -800,9 +879,12 @@ export const updateFlowGroup: Handler = async (args) => {
     if (!plan.ok) return fail(plan.error);
     const styled = mergeStyle(group.meta.style, args.style);
     if (!styled.ok) return fail(styled.error);
+    const scoped = scopeFromInput(args.scope);
+    if (!scoped.ok) return fail(scoped.error);
 
-    const { parentId: _old, ...rest } = group.meta;
-    group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...(plan.parentId ? { parentId: plan.parentId } : {}), style: styled.style };
+    const { parentId: _old, scope: oldScope, ...rest } = group.meta;
+    const scope = scoped.value === undefined ? oldScope : (scoped.value ?? undefined);
+    group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...(plan.parentId ? { parentId: plan.parentId } : {}), ...(scope ? { scope } : {}), style: styled.style };
     writeGroup(group);
     takeFromParent(groups, plan.parentId, plan.takeFromParent);
     for (const id of plan.removed) {
@@ -820,6 +902,7 @@ export const updateFlowGroup: Handler = async (args) => {
         boardId: board.node.id,
         name: plan.name,
         ...(plan.parentId ? { parentId: plan.parentId } : {}),
+        ...(scope ? { scope } : {}),
         screens: describeScreens(screens, plan.screenIds),
         ...boxOf(fit, group.id),
         extras: { colExtra: bandsJson(board.meta.colExtra), rowExtra: bandsJson(board.meta.rowExtra) },
