@@ -13,6 +13,7 @@ export type ArrowLayoutIssue =
     | { kind: 'shared-start'; arrowId: string; otherId: string; length: number }
     | { kind: 'line-crosses-title'; arrowId: string; groupId: string }
     | { kind: 'line-crosses-screen'; arrowId: string; screenId: string }
+    | { kind: 'line-crosses-group'; arrowId: string; groupId: string }
     | { kind: 'starts-wrong-side'; arrowId: string; screenId: string; side: 'left' | 'top' }
     | { kind: 'ends-wrong-side'; arrowId: string; screenId: string; side: 'right' | 'bottom' };
 
@@ -56,6 +57,8 @@ function describe(i: GroupIssue | NestingIssue | ArrowLayoutIssue): string {
             return `Arrow ${i.arrowId} starts on the ${i.side} edge of screen ${i.screenId}; arrows start on a screen's bottom or right edge`;
         case 'ends-wrong-side':
             return `Arrow ${i.arrowId} ends on the ${i.side} edge of screen ${i.screenId}; arrows end on a screen's left or top edge`;
+        case 'line-crosses-group':
+            return `Arrow ${i.arrowId} runs through group ${i.groupId}, which holds neither its source nor its target; route it along the gutters between groups`;
         case 'line-crosses-screen':
             return `Arrow ${i.arrowId} runs through screen ${i.screenId}, which is neither its source nor its target`;
     }
@@ -73,6 +76,8 @@ export function lintGroups(groups: readonly ConflictGroup[], contents: readonly 
 /** `from` and `to` are the arrow's screen ids: a line may touch its own ends but never pass through any other screen. */
 export type ArrowShape = { id: string; points: readonly Pt[]; label: Rect | null; from?: string; to?: string };
 export type ScreenBox = { id: string; rect: Rect };
+/** `rect` is the group's box united with its title bar. */
+export type GroupBox = { id: string; rect: Rect };
 /** `text` is the title's text area (`titleTextRect`), or the bar when the text is unknown. */
 export type TitleText = { id: string; text: Rect };
 
@@ -96,6 +101,9 @@ function segmentsOf(points: readonly Pt[]): Seg[] {
 
 const segHitsRect = (s: Seg, r: Rect): boolean =>
     s.axis === 'v' ? s.at > r.x && s.at < r.x + r.width && s.hi > r.y && s.lo < r.y + r.height : s.at > r.y && s.at < r.y + r.height && s.hi > r.x && s.lo < r.x + r.width;
+
+const rectContains = (outer: Rect, inner: Rect): boolean =>
+    inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
 
 const SIDE_TOLERANCE = 2;
 
@@ -154,9 +162,10 @@ function mergedLines(a: ArrowShape, b: ArrowShape): { axis: 'v' | 'h'; at: numbe
  * Arrow-vs-arrow and arrow-vs-title checks for lint_flow_layout, in the order the arrows are given:
  * `label-overlaps-label` (label rects intersect), `lines-overlap` (collinear segments sharing more than
  * `LINES_OVERLAP_MIN` px), `line-crosses-title` (any segment through a title's text area) and `line-crosses-screen`
- * (any segment through a screen that is not the arrow's source or target).
+ * (any segment through a screen that is not the arrow's source or target) and `line-crosses-group` (any segment through
+ * the interior of a group whose rect holds neither the source nor the target screen; nested parents of an own group are own).
  */
-export function lintArrows(arrows: readonly ArrowShape[], titles: readonly TitleText[], screens: readonly ScreenBox[] = []): GroupLint {
+export function lintArrows(arrows: readonly ArrowShape[], titles: readonly TitleText[], screens: readonly ScreenBox[] = [], groups: readonly GroupBox[] = []): GroupLint {
     const raw: ArrowLayoutIssue[] = [];
     const segs = arrows.map((a) => segmentsOf(a.points));
     for (let i = 0; i < arrows.length; i++) {
@@ -190,6 +199,12 @@ export function lintArrows(arrows: readonly ArrowShape[], titles: readonly Title
         if (last && to) {
             const side = edgeSide(last, to.rect, ['right', 'bottom']);
             if (side === 'right' || side === 'bottom') raw.push({ kind: 'ends-wrong-side', arrowId: a.id, screenId: to.id, side });
+        }
+        const ends = [from, to].flatMap((sc) => (sc ? [sc.rect] : []));
+        for (const g of groups) {
+            if (ends.some((r) => rectContains(g.rect, r))) continue;
+            const inner = { x: g.rect.x + 1, y: g.rect.y + 1, width: g.rect.width - 2, height: g.rect.height - 2 };
+            if ((segs[i] as Seg[]).some((s) => segHitsRect(s, inner))) raw.push({ kind: 'line-crosses-group', arrowId: a.id, groupId: g.id });
         }
         for (const sc of screens) {
             if (sc.id === a.from || sc.id === a.to) continue;

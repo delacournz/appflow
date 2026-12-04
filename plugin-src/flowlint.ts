@@ -106,7 +106,7 @@ export const lintFlowLayout: Handler = async (args: JsonObject) => {
         layoutIssues,
         counts,
         fix: layoutIssues.some((i) => i.severity !== 'info')
-            ? 'Run reroute_flow or move_screen so refit redraws the boxes; never hand-move a group box. A box may only be crossed by arrow lines.'
+            ? 'Run reroute_flow or move_screen so refit redraws the boxes; never hand-move a group box. Arrow lines may cross only the boxes of groups that hold their source or target.'
             : issues.length
             ? 'Move the target screen right of (or directly below/above) its source, then redraw the arrow so every segment moves right, down or up.'
             : null,

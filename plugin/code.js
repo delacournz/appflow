@@ -3849,6 +3849,8 @@ ${logs.join(`
         return `Arrow ${i.arrowId} starts on the ${i.side} edge of screen ${i.screenId}; arrows start on a screen's bottom or right edge`;
       case "ends-wrong-side":
         return `Arrow ${i.arrowId} ends on the ${i.side} edge of screen ${i.screenId}; arrows end on a screen's left or top edge`;
+      case "line-crosses-group":
+        return `Arrow ${i.arrowId} runs through group ${i.groupId}, which holds neither its source nor its target; route it along the gutters between groups`;
       case "line-crosses-screen":
         return `Arrow ${i.arrowId} runs through screen ${i.screenId}, which is neither its source nor its target`;
     }
@@ -3876,6 +3878,7 @@ ${logs.join(`
     return out;
   }
   var segHitsRect = (s, r) => s.axis === "v" ? s.at > r.x && s.at < r.x + r.width && s.hi > r.y && s.lo < r.y + r.height : s.at > r.y && s.at < r.y + r.height && s.hi > r.x && s.lo < r.x + r.width;
+  var rectContains = (outer, inner) => inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
   var SIDE_TOLERANCE = 2;
   var SHARED_START_MAX = 48;
   function sharedStartLength(a, b) {
@@ -3924,7 +3927,7 @@ ${logs.join(`
       out.push({ axis: "h", at: sa.y });
     return out;
   }
-  function lintArrows(arrows, titles, screens = []) {
+  function lintArrows(arrows, titles, screens = [], groups = []) {
     const raw = [];
     const segs = arrows.map((a) => segmentsOf(a.points));
     for (let i = 0;i < arrows.length; i++) {
@@ -3966,6 +3969,14 @@ ${logs.join(`
         const side = edgeSide(last, to.rect, ["right", "bottom"]);
         if (side === "right" || side === "bottom")
           raw.push({ kind: "ends-wrong-side", arrowId: a.id, screenId: to.id, side });
+      }
+      const ends = [from, to].flatMap((sc) => sc ? [sc.rect] : []);
+      for (const g of groups) {
+        if (ends.some((r) => rectContains(g.rect, r)))
+          continue;
+        const inner = { x: g.rect.x + 1, y: g.rect.y + 1, width: g.rect.width - 2, height: g.rect.height - 2 };
+        if (segs[i].some((s) => segHitsRect(s, inner)))
+          raw.push({ kind: "line-crosses-group", arrowId: a.id, groupId: g.id });
       }
       for (const sc of screens) {
         if (sc.id === a.from || sc.id === a.to)
@@ -4261,7 +4272,7 @@ ${logs.join(`
     const text = title.type === "TEXT" ? title : title.type === "FRAME" ? title.children.find((k) => k.type === "TEXT") : undefined;
     return titleTextRect({ box, title: bar, ...text ? { titleChars: text.characters.length } : {} });
   }
-  async function arrowIssues(board, titles) {
+  async function arrowIssues(board, titles, groups) {
     const arrows = [];
     for (const a of listArrows(board)) {
       const points = await pathOf(a.meta.vectorId);
@@ -4270,7 +4281,7 @@ ${logs.join(`
       const label = await sceneById(a.meta.labelId);
       arrows.push({ id: a.group.id, points, label: label ? rectOf(label) : null, from: a.meta.from, to: a.meta.to });
     }
-    return lintArrows(arrows, titles, boardScreens(board));
+    return lintArrows(arrows, titles, boardScreens(board), groups);
   }
   async function prototypeIssues(board) {
     const shown = boardScreens(board);
@@ -4351,14 +4362,22 @@ ${logs.join(`
   async function boardLayoutLint(board) {
     const loaded = (await loadGroups(board)).filter((g) => g.rect.visible);
     const titles = [];
+    const groupBoxes = [];
     for (const g of loaded) {
+      const box = rectOf(g.rect);
+      const bar = g.title ? rectOf(g.title) : null;
+      const x = bar ? Math.min(box.x, bar.x) : box.x;
+      const y = bar ? Math.min(box.y, bar.y) : box.y;
+      const right = bar ? Math.max(box.x + box.width, bar.x + bar.width) : box.x + box.width;
+      const bottom = bar ? Math.max(box.y + box.height, bar.y + bar.height) : box.y + box.height;
+      groupBoxes.push({ id: g.id, rect: { x, y, width: right - x, height: bottom - y } });
       if (!g.title)
         continue;
       const text = titleTextOf(rectOf(g.rect), rectOf(g.title), g.title);
       if (text)
         titles.push({ id: g.id, text });
     }
-    const arrowPart = await arrowIssues(board, titles);
+    const arrowPart = await arrowIssues(board, titles, groupBoxes);
     const proto = await prototypeIssues(board);
     arrowPart.issues.push(...proto.issues);
     for (const [k, v] of Object.entries(proto.counts))
@@ -4499,7 +4518,7 @@ ${logs.join(`
       issues,
       layoutIssues,
       counts,
-      fix: layoutIssues.some((i) => i.severity !== "info") ? "Run reroute_flow or move_screen so refit redraws the boxes; never hand-move a group box. A box may only be crossed by arrow lines." : issues.length ? "Move the target screen right of (or directly below/above) its source, then redraw the arrow so every segment moves right, down or up." : null
+      fix: layoutIssues.some((i) => i.severity !== "info") ? "Run reroute_flow or move_screen so refit redraws the boxes; never hand-move a group box. Arrow lines may cross only the boxes of groups that hold their source or target." : issues.length ? "Move the target screen right of (or directly below/above) its source, then redraw the arrow so every segment moves right, down or up." : null
     });
   };
 
@@ -4732,6 +4751,16 @@ ${logs.join(`
     const r = done("gutter", [start, { x: x1, y: start.y }, { x: x1, y: bandY }, { x: x2, y: bandY }, { x: x2, y: ey }, { x: target.x, y: ey }]);
     return { ...r, labelAnchor: { x: (x2 + target.x) / 2, y: ey } };
   }
+  var bandsFor = (target, rowGap) => {
+    const out = [];
+    const lo = target.y - rowGap + 8;
+    const hi = target.y + target.height + rowGap - 8;
+    for (let k = 0;k <= 8; k++)
+      out.push(target.y - 72 - 32 - k * LANE_STEP);
+    for (let k = 0;k <= 8; k++)
+      out.push(target.y + target.height + 24 + k * LANE_STEP);
+    return out.filter((y) => y >= lo && y <= hi);
+  };
   var TRUNK_GAP = 48;
   var LABEL_GAP = 8;
   function routeJoin(source, target, trigger, trunkX, bandY, lane = 0) {
@@ -5162,16 +5191,6 @@ ${logs.join(`
       builders[i] = (lane) => lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind: r.kind, backwards: r.backwards }) : { ok: false, error: "no near-column lane" };
     });
   }
-  var bandsFor = (target, rowGap) => {
-    const out = [];
-    const lo = target.y - rowGap + 8;
-    const hi = target.y + target.height + rowGap - 8;
-    for (let k = 0;k <= 8; k++)
-      out.push(target.y - 72 - 32 - k * LANE_STEP);
-    for (let k = 0;k <= 8; k++)
-      out.push(target.y + target.height + 24 + k * LANE_STEP);
-    return out.filter((y) => y >= lo && y <= hi);
-  };
   function joinPass(order, routes, items, screens, rowGap, titles, edges, builders, gutter, repair = false) {
     const groups = new Map;
     items.forEach((it, i) => {
@@ -9054,7 +9073,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "235022d0", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "73a88aeb", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9062,7 +9081,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"235022d0"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"73a88aeb"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

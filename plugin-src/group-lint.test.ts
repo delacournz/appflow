@@ -99,6 +99,56 @@ describe('lintArrows line-crosses-screen', () => {
     });
 });
 
+describe('lintArrows line-crosses-group', () => {
+    const screens = [
+        { id: 's', rect: { x: 0, y: 0, width: 100, height: 100 } },
+        { id: 't', rect: { x: 2000, y: 0, width: 100, height: 100 } },
+    ];
+    const rect = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+    const line = (pts: [number, number][]) => ({ id: 'a', from: 's', to: 't', label: null, points: pts.map(([x, y]) => ({ x, y })) });
+    const flagged = (r: ReturnType<typeof lintArrows>) => r.issues.filter((i) => i.kind === 'line-crosses-group').map((i) => ('groupId' in i ? i.groupId : ''));
+    const through = line([[100, 50], [2000, 50]]);
+
+    test('a line through a foreign group is flagged once, with a message', () => {
+        const groups = [{ id: 'g', rect: rect(800, -100, 400, 300) }];
+        const r = lintArrows([line([[100, 50], [2000, 50], [2000, 60]])], [], screens, groups);
+        expect(flagged(r)).toEqual(['g']);
+        expect(r.counts['line-crosses-group']).toBe(1);
+        expect(r.issues[0]?.message).toContain('g');
+    });
+
+    test('crossing the group that holds the source or the target is fine', () => {
+        const src = [{ id: 'g', rect: rect(-50, -50, 1000, 300) }];
+        const dst = [{ id: 'g', rect: rect(1500, -50, 700, 300) }];
+        expect(flagged(lintArrows([through], [], screens, src))).toEqual([]);
+        expect(flagged(lintArrows([through], [], screens, dst))).toEqual([]);
+    });
+
+    test('a nested parent of an own group is own too', () => {
+        const groups = [
+            { id: 'parent', rect: rect(1000, -200, 1500, 600) },
+            { id: 'child', rect: rect(1800, -50, 400, 300) },
+        ];
+        expect(flagged(lintArrows([through], [], screens, groups))).toEqual([]);
+    });
+
+    test('a line in the channel between groups, or along an outside edge, is fine', () => {
+        const groups = [
+            { id: 'g1', rect: rect(800, -400, 400, 400) },
+            { id: 'g2', rect: rect(800, 100, 400, 400) },
+        ];
+        expect(flagged(lintArrows([through], [], screens, groups))).toEqual([]);
+        expect(flagged(lintArrows([line([[100, 50], [800, 50]])], [], screens, [{ id: 'g', rect: rect(800, 0, 400, 400) }]))).toEqual([]);
+    });
+
+    test('the title bar is part of the group; each group is flagged once per arrow', () => {
+        const bar = { id: 'g', rect: rect(800, -80, 400, 100) };
+        expect(flagged(lintArrows([line([[100, 0], [2000, 0]])], [], screens, [bar]))).toEqual(['g']);
+        const zig = line([[100, 50], [900, 50], [900, 90], [1100, 90], [1100, 50], [2000, 50]]);
+        expect(flagged(lintArrows([zig], [], screens, [{ id: 'g', rect: rect(800, -100, 400, 300) }]))).toEqual(['g']);
+    });
+});
+
 describe('lintArrows merged arrows', () => {
     const mk = (id: string, to: string, pts: [number, number][]) => ({ id, to, label: null, points: pts.map(([x, y]) => ({ x, y })) });
     test('arrows into one target may share trunk and final run; different targets may not; a short shared dot stub is ignored, a long one is shared-start', () => {

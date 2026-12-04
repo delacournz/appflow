@@ -8,7 +8,7 @@ import type { Rect } from './route';
 import type { ConflictContent, ConflictGroup } from './flow-group';
 import { footprintOf, groupGrids, loadGroups } from './flow-groups';
 import { orderPath } from './flowlint';
-import { lintArrows, lintGroups, lintOffGrid, type ArrowShape, type LayoutIssue, type OrphanBadgeIssue, type TitleText } from './group-lint';
+import { lintArrows, lintGroups, lintOffGrid, type ArrowShape, type GroupBox, type LayoutIssue, type OrphanBadgeIssue, type TitleText } from './group-lint';
 import { lintPrototype, type ProtoArrow, type ProtoReaction } from './prototype-lint';
 import { titleTextRect } from './route-avoid';
 import type { ReactionLike } from './flowmeta';
@@ -30,7 +30,7 @@ function titleTextOf(box: Rect, bar: Rect, title: SceneNode): Rect | null {
 }
 
 /** Arrow-level checks: label vs label, collinear lines, lines through title text. Never repaints. */
-async function arrowIssues(board: Board, titles: TitleText[]): Promise<{ issues: LayoutIssue[]; counts: Record<string, number> }> {
+async function arrowIssues(board: Board, titles: TitleText[], groups: GroupBox[]): Promise<{ issues: LayoutIssue[]; counts: Record<string, number> }> {
     const arrows: ArrowShape[] = [];
     for (const a of listArrows(board)) {
         const points = await pathOf(a.meta.vectorId);
@@ -38,7 +38,7 @@ async function arrowIssues(board: Board, titles: TitleText[]): Promise<{ issues:
         const label = await sceneById(a.meta.labelId);
         arrows.push({ id: a.group.id, points, label: label ? rectOf(label) : null, from: a.meta.from, to: a.meta.to });
     }
-    return lintArrows(arrows, titles, boardScreens(board));
+    return lintArrows(arrows, titles, boardScreens(board), groups);
 }
 
 /** Prototype-vs-arrow checks: every NAVIGATE reaction on the board's screens and inside them, against the board's arrows. */
@@ -120,12 +120,20 @@ function labelStackOf(board: Board): (LabelStackIssue & { message: string }) | n
 export async function boardLayoutLint(board: Board): Promise<{ boardId: string; issues: JsonObject[]; counts: Record<string, number> } | null> {
     const loaded = (await loadGroups(board)).filter((g) => g.rect.visible);
     const titles: TitleText[] = [];
+    const groupBoxes: GroupBox[] = [];
     for (const g of loaded) {
+        const box = rectOf(g.rect);
+        const bar = g.title ? rectOf(g.title) : null;
+        const x = bar ? Math.min(box.x, bar.x) : box.x;
+        const y = bar ? Math.min(box.y, bar.y) : box.y;
+        const right = bar ? Math.max(box.x + box.width, bar.x + bar.width) : box.x + box.width;
+        const bottom = bar ? Math.max(box.y + box.height, bar.y + bar.height) : box.y + box.height;
+        groupBoxes.push({ id: g.id, rect: { x, y, width: right - x, height: bottom - y } });
         if (!g.title) continue;
         const text = titleTextOf(rectOf(g.rect), rectOf(g.title), g.title);
         if (text) titles.push({ id: g.id, text });
     }
-    const arrowPart = await arrowIssues(board, titles);
+    const arrowPart = await arrowIssues(board, titles, groupBoxes);
     const proto = await prototypeIssues(board);
     arrowPart.issues.push(...proto.issues);
     for (const [k, v] of Object.entries(proto.counts)) arrowPart.counts[k] = (arrowPart.counts[k] ?? 0) + v;
