@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { assignLanes, clearOfLanes, fanIndex, gutterKey, laneOffset, leadRoute, routeArrow, routeJoin, startLabelAnchor, TRUNK_GAP, type Pt, type Rect, type Route } from './route';
+import { assignLanes, bandsFor, clearOfLanes, corridorCandidates, FAN_EDGE, LANE_STEP, routeViaCorridor, triggerDot, fanIndex, gutterKey, laneOffset, leadRoute, routeArrow, routeJoin, startLabelAnchor, TRUNK_GAP, type Pt, type Rect, type Route } from './route';
 
 const W = 393;
 const H = 852;
@@ -482,5 +482,138 @@ describe('start labels', () => {
         const lead = leadRoute(r, { x: 0, y: 0 });
         expect(lead.points.length).toBe((r.trunkFrom as number) + 1);
         expect(lead.points.at(-1)).toEqual({ x: screen(1, 2).x - TRUNK_GAP, y: s.y + H / 2 });
+    });
+});
+
+describe('routeViaCorridor', () => {
+    const src: Rect = { x: 0, y: 0, width: W, height: H };
+    const tgt: Rect = { x: 9000, y: 6000, width: W, height: H };
+    const ey = tgt.y + H / 2;
+    const sy = src.y + H / 2;
+    const x1 = W + FAN_EDGE;
+
+    test('without an entry band: lead-in, band, drop, entry', () => {
+        const r = routeViaCorridor(src, tgt, null, { bandY: 3000, dropX: 5000, lane: 0 });
+        if (!r.ok) throw new Error('route failed');
+        expect(r.kind).toBe('gutter');
+        expect(r.points).toEqual([
+            { x: W, y: sy },
+            { x: x1, y: sy },
+            { x: x1, y: 3000 },
+            { x: 5000, y: 3000 },
+            { x: 5000, y: ey },
+            { x: tgt.x, y: ey },
+        ]);
+    });
+
+    test('with an entry band: drop to the entry band, across, then down into the target', () => {
+        const r = routeViaCorridor(src, tgt, null, { bandY: 3000, dropX: 5000, lane: 0, entryBandY: 5800, entryX: 8000 });
+        if (!r.ok) throw new Error('route failed');
+        expect(r.points).toEqual([
+            { x: W, y: sy },
+            { x: x1, y: sy },
+            { x: x1, y: 3000 },
+            { x: 5000, y: 3000 },
+            { x: 5000, y: 5800 },
+            { x: 8000, y: 5800 },
+            { x: 8000, y: ey },
+            { x: tgt.x, y: ey },
+        ]);
+    });
+
+    test('lane shifts x1 by one lane step each', () => {
+        const r = routeViaCorridor(src, tgt, null, { bandY: 3000, dropX: 5000, lane: 2 });
+        if (!r.ok) throw new Error('route failed');
+        expect((r.points[1] as Pt).x).toBe(x1 + 2 * LANE_STEP);
+        expect((r.points[2] as Pt).x).toBe(x1 + 2 * LANE_STEP);
+    });
+
+    test('a trigger starts the line at the trigger dot', () => {
+        const trigger: Rect = { x: 100, y: 500, width: 60, height: 40 };
+        const r = routeViaCorridor(src, tgt, trigger, { bandY: 3000, dropX: 5000, lane: 0 });
+        if (!r.ok) throw new Error('route failed');
+        expect(r.points[0]).toEqual(triggerDot(trigger, src));
+        expect((r.points[1] as Pt).y).toBe((r.points[0] as Pt).y);
+    });
+
+    test('label sits on the lead-in', () => {
+        const r = routeViaCorridor(src, tgt, null, { bandY: 3000, dropX: 5000, lane: 0 });
+        if (!r.ok) throw new Error('route failed');
+        expect(r.labelAnchor).toEqual({ x: (W + x1) / 2, y: sy });
+    });
+
+    test('never runs left and stays orthogonal for a target right of the source', () => {
+        for (const entry of [undefined, 5800]) {
+            for (const lane of [0, 1, 4]) {
+                const r = routeViaCorridor(src, tgt, null, { bandY: 3000, dropX: 5000, lane, ...(entry ? { entryBandY: entry, entryX: 8000 } : {}) });
+                if (!r.ok) throw new Error('route failed');
+                expect(noLeft(r.points)).toBe(true);
+                expect(orthogonal(r.points)).toBe(true);
+            }
+        }
+    });
+
+    test('zero-length legs dedupe', () => {
+        const r = routeViaCorridor(src, tgt, null, { bandY: sy, dropX: 5000, lane: 0 });
+        if (!r.ok) throw new Error('route failed');
+        const pts = r.points;
+        expect(pts.every((p, i) => i === 0 || p.x !== (pts[i - 1] as Pt).x || p.y !== (pts[i - 1] as Pt).y)).toBe(true);
+    });
+});
+
+describe('corridorCandidates', () => {
+    const src: Rect = { x: 0, y: 0, width: W, height: H };
+    const tgt: Rect = { x: 9000, y: 6000, width: W, height: H };
+    const sy = src.y + H / 2;
+    const ey = tgt.y + H / 2;
+
+    test('bands hug group edges inside the y-span and drop those outside', () => {
+        const g: Rect = { x: 3000, y: 2000, width: 1000, height: 1000 };
+        const { bands } = corridorCandidates(src, tgt, [g], []);
+        expect(bands).toContain(2000 - 48);
+        expect(bands).toContain(3000 + 48);
+        expect(bands).toContain(3000 + 48 + 4 * LANE_STEP);
+        const far: Rect = { x: 3000, y: -9000, width: 1000, height: 1000 };
+        const out = corridorCandidates(src, tgt, [far], []).bands;
+        expect(out.every((y) => y >= sy - H && y <= ey + H)).toBe(true);
+        expect(out).not.toContain(-8000 + 48);
+    });
+
+    test('a group outside the x-range contributes no bands', () => {
+        const g: Rect = { x: 20000, y: 2000, width: 1000, height: 1000 };
+        expect(corridorCandidates(src, tgt, [g], []).bands).toEqual([]);
+    });
+
+    test('drops stay strictly between the source right edge and the target', () => {
+        const g1: Rect = { x: 3000, y: 2000, width: 1000, height: 1000 };
+        const g2: Rect = { x: 8990, y: 2000, width: 1000, height: 1000 };
+        const g3: Rect = { x: 100, y: 2000, width: 200, height: 1000 };
+        const { drops } = corridorCandidates(src, tgt, [g1, g2, g3], []);
+        expect(drops).toContain(3000 - 48);
+        expect(drops).toContain(4000 + 48);
+        expect(drops.every((x) => x > W && x < tgt.x)).toBe(true);
+        expect(drops).not.toContain(8990 + 1000 + 48);
+        expect(drops).not.toContain(tgt.x);
+    });
+
+    test('target.x - FAN_EDGE is always a drop', () => {
+        expect(corridorCandidates(src, tgt, [], []).drops).toEqual([tgt.x - FAN_EDGE]);
+    });
+
+    test('entryBands are the target row-gap bands', () => {
+        const { entryBands } = corridorCandidates(src, tgt, [], [tgt]);
+        expect(entryBands).toEqual(bandsFor(tgt, 260));
+        expect(entryBands.length).toBeGreaterThan(0);
+        const blocker: Rect = { x: 5000, y: entryBands[0] as number - 10, width: 400, height: 20 };
+        expect(corridorCandidates(src, tgt, [], [blocker]).entryBands).not.toContain(entryBands[0]);
+    });
+});
+
+describe('bandsFor', () => {
+    test('keeps only bands inside one row gap of the target', () => {
+        const t: Rect = { x: 0, y: 1000, width: W, height: H };
+        const ys = bandsFor(t, 260);
+        expect(ys.length).toBeGreaterThan(0);
+        expect(ys.every((y) => y >= t.y - 260 + 8 && y <= t.y + H + 260 - 8)).toBe(true);
     });
 });

@@ -1,6 +1,6 @@
 /** Pure arrow planning: lanes, fans, label placement and group-stroke avoidance. No `figma` global, so it runs under bun test. */
 import { boxEdges, crowdedRunLength, laneConflicts, screensCrossed, sharedRunLength, titleHitCount, type Edge, type StrokedBox } from './route-avoid';
-import { BACKWARDS_DROP, EDGE_MARGIN, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeViaBand, routeViaGap, TRUNK_GAP, type Exit, type Pt, type Rect, type Route } from './route';
+import { BACKWARDS_DROP, bandsFor, EDGE_MARGIN, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeViaBand, routeViaGap, TRUNK_GAP, type Exit, type Pt, type Rect, type Route } from './route';
 
 export type Endpoints = { source: Rect; target: Rect; trigger: Rect | null; triggerMissing: boolean; exit: Exit };
 /** `warning` is set when a line could not be kept off a group title's text. */
@@ -453,15 +453,6 @@ function clearGapRuns(
         builders[i] = (lane) => (lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind: r.kind, backwards: r.backwards }) : { ok: false, error: 'no near-column lane' });
     });
 }
-
-const bandsFor = (target: Rect, rowGap: number): number[] => {
-    const out: number[] = [];
-    const lo = target.y - rowGap + 8;
-    const hi = target.y + target.height + rowGap - 8;
-    for (let k = 0; k <= 8; k++) out.push(target.y - 72 - 32 - k * LANE_STEP);
-    for (let k = 0; k <= 8; k++) out.push(target.y + target.height + 24 + k * LANE_STEP);
-    return out.filter((y) => y >= lo && y <= hi);
-};
 
 /**
  * Arrows entering the same target from the left merge: each runs from its dot to one trunk lane in the gutter in front

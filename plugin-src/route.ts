@@ -1,5 +1,7 @@
 /** Pure orthogonal arrow router for flow boards. No `figma` global, so it runs under bun test. */
 
+import { GROUP_CLEAR } from './flow-group';
+
 export type Pt = { x: number; y: number };
 export type Rect = { x: number; y: number; width: number; height: number };
 
@@ -272,6 +274,79 @@ export function routeViaBand(source: Rect, target: Rect, trigger: Rect | null, b
     const ey = clamp(midY(target), target.y + EDGE_MARGIN, bottom(target) - EDGE_MARGIN);
     const r = done('gutter', [start, { x: x1, y: start.y }, { x: x1, y: bandY }, { x: x2, y: bandY }, { x: x2, y: ey }, { x: target.x, y: ey }]);
     return { ...r, labelAnchor: { x: (x2 + target.x) / 2, y: ey } };
+}
+
+/** Row-gap band ys (above and below `target`) a line can run along to enter the target's own group; only those within one `rowGap` of the target. */
+export const bandsFor = (target: Rect, rowGap: number): number[] => {
+    const out: number[] = [];
+    const lo = target.y - rowGap + 8;
+    const hi = target.y + target.height + rowGap - 8;
+    for (let k = 0; k <= 8; k++) out.push(target.y - 72 - 32 - k * LANE_STEP);
+    for (let k = 0; k <= 8; k++) out.push(target.y + target.height + 24 + k * LANE_STEP);
+    return out.filter((y) => y >= lo && y <= hi);
+};
+
+/**
+ * Where `routeViaCorridor` runs: `bandY` is the horizontal run through a gap between groups, `dropX` the vertical run
+ * down a channel between groups. `entryBandY` and `entryX` add a second leg into the target's own group through a row
+ * gap (for screens sitting left of the target in its group). `lane` moves the lead-in's vertical leg `LANE_STEP` further out.
+ */
+export type CorridorOptions = { bandY: number; dropX: number; lane: number; entryBandY?: number; entryX?: number };
+
+/**
+ * Route for a long arrow that must travel between group boxes: right out of the source, along the gutter beside it to
+ * `bandY`, along that band to `dropX`, down the channel to the target's entry height, and right into the target's left
+ * edge. With `entryBandY` the drop stops at that band, runs to `entryX` and only then turns down into the entry height.
+ * Never runs left for a target right of the source. The label sits on the lead-in.
+ */
+export function routeViaCorridor(source: Rect, target: Rect, trigger: Rect | null, opts: CorridorOptions): Route {
+    const { bandY, dropX, lane, entryBandY, entryX } = opts;
+    const start: Pt = trigger ? triggerDot(trigger, source) : { x: right(source), y: midY(source) };
+    const x1 = right(source) + FAN_EDGE + lane * LANE_STEP;
+    const ey = clamp(midY(target), target.y + EDGE_MARGIN, bottom(target) - EDGE_MARGIN);
+    const head: Pt[] = [start, { x: x1, y: start.y }, { x: x1, y: bandY }, { x: dropX, y: bandY }];
+    const tail: Pt[] =
+        entryBandY === undefined || entryX === undefined
+            ? [{ x: dropX, y: ey }, { x: target.x, y: ey }]
+            : [{ x: dropX, y: entryBandY }, { x: entryX, y: entryBandY }, { x: entryX, y: ey }, { x: target.x, y: ey }];
+    const r = done('gutter', [...head, ...tail]);
+    const first = r.points[0] as Pt;
+    const second = r.points[1] as Pt;
+    return { ...r, labelAnchor: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 } };
+}
+
+/** Row gap `bandsFor` assumes for entry bands; matches the planner's default `rowGap`. */
+const DEFAULT_ROW_GAP = 260;
+/** Lane steps tried either side of a group edge when listing corridor bands and drops. */
+const CORRIDOR_STEPS = 5;
+
+/**
+ * Candidate corridors for an arrow from `source` to `target` past `groups` (box united with title bar):
+ * `bands` are ys just above and below each group that overlaps the source-target x-range, `drops` are xs just left and
+ * right of each group plus the gutter in front of the target, and `entryBands` are the target's own row-gap bands.
+ * Bands outside the start..entry y-span (plus one source row) and drops not strictly between the source's right edge
+ * and the target's left edge are dropped, so no candidate ever makes a run go left. Entry bands that cut through a screen in `screens` (every screen rect) are dropped too.
+ */
+export function corridorCandidates(source: Rect, target: Rect, groups: readonly Rect[], screens: readonly Rect[]): { bands: number[]; drops: number[]; entryBands: number[] } {
+    const x0 = right(source);
+    const x1 = target.x;
+    const sy = midY(source);
+    const ey = clamp(midY(target), target.y + EDGE_MARGIN, bottom(target) - EDGE_MARGIN);
+    const lo = Math.min(sy, ey) - source.height;
+    const hi = Math.max(sy, ey) + source.height;
+    const bands = new Set<number>();
+    const drops = new Set<number>([x1 - FAN_EDGE]);
+    for (const g of groups) {
+        for (let k = 0; k < CORRIDOR_STEPS; k++) {
+            const step = k * LANE_STEP;
+            if (right(g) > x0 && g.x < x1) {
+                for (const y of [g.y - GROUP_CLEAR - step, bottom(g) + GROUP_CLEAR + step]) if (y >= lo && y <= hi) bands.add(y);
+            }
+            for (const x of [g.x - GROUP_CLEAR - step, right(g) + GROUP_CLEAR + step]) if (x > x0 && x < x1) drops.add(x);
+        }
+    }
+    const entryBands = bandsFor(target, DEFAULT_ROW_GAP).filter((y) => !screens.some((r) => y > r.y && y < bottom(r) && right(r) > x0 && r.x < x1));
+    return { bands: [...bands], drops: [...drops], entryBands };
 }
 
 /** How far in front of the target's left edge the shared trunk lane sits. */
