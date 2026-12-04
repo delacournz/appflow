@@ -186,6 +186,24 @@ describe('case H: an entry band blocked only far from the target still serves', 
     });
 });
 
+describe('case I: a target two rows down its column inside a group, with a screen between', () => {
+    const top = screenAt(20552, 10336);
+    const between = screenAt(20552, 11520);
+    const bottomTarget = screenAt(20552, 12704);
+    const leftTop = screenAt(19852, 10336);
+    const button = rect(20582, 11000, 333, 100);
+    const screens = [...SCREENS, top, between, bottomTarget, leftTop];
+    const e = ends(top, bottomTarget, button);
+    const plans = planRoutes(cfgOf(1, { groups: GROUPS, screens }), [{ id: 'down', ends: e }]);
+
+    test('the line goes around the screen between, crossing no screen or foreign group, with no warning', () => {
+        const r = routeOf(plans, 'down');
+        expect(screensCrossed(r.points, screens, [top, bottomTarget])).toBe(0);
+        expect(crossed(r, e, GROUPS)).toBe(0);
+        expect(plans[0]?.warning).toBeUndefined();
+    });
+});
+
 describe('case D: an arrow inside one group never detours', () => {
     test('source and target in the same group keep the plain route', () => {
         const home = group(rect(0, 0, 3000, 1400));

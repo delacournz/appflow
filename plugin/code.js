@@ -5147,13 +5147,27 @@ ${logs.join(`
     const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map;
     separateLines(final, builders, titles, edges, grp);
     forkStarts(final, items, grp);
+    const screenWarnings = crossingWarnings(final, items, cfg.screens ?? [], groupWarnings);
     return items.map((it, i) => {
       const r = final[i];
       if (!r.ok)
         return { id: it.id, route: null, error: r.error };
-      const warning = [warnings.get(i), groupWarnings.get(i)].filter((w) => !!w).join("; ");
+      const warning = [warnings.get(i), groupWarnings.get(i), screenWarnings.get(i)].filter((w) => !!w).join("; ");
       return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...warning ? { warning } : {} };
     });
+  }
+  function crossingWarnings(routes, items, screens, already) {
+    const out = new Map;
+    if (!screens.length)
+      return out;
+    routes.forEach((r, i) => {
+      if (!r.ok || already.get(i)?.includes("crosses a screen"))
+        return;
+      const { source, target } = items[i].ends;
+      if (screensCrossed(r.points, screens, [source, target]) > 0)
+        out.set(i, "line crosses a screen and no route avoids it");
+    });
+    return out;
   }
   function forkStarts(routes, items, grp) {
     const groups = new Map;
@@ -5556,22 +5570,24 @@ ${logs.join(`
     return warnings;
   }
   var GAP_RUN_STEPS = 48;
+  var GAP_KINDS = new Set(["around", "backwards", "below"]);
   function clearGapRuns(routes, items, screens, titles, edges, builders, gutter, grp) {
     if (!screens.length)
       return;
     routes.forEach((r, i) => {
-      if (!r.ok || r.kind !== "around" && r.kind !== "backwards")
+      if (!r.ok || !GAP_KINDS.has(r.kind))
         return;
       const { source, target, trigger } = items[i].ends;
       if (screensCrossed(r.points, screens, [source, target]) === 0)
         return;
+      const kind = r.kind === "backwards" ? "backwards" : "around";
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
       const cost = (pts) => lineCost(pts, terms, othersOf(routes, i));
       let best = null;
       const base = source.y + source.height + BACKWARDS_DROP;
       for (let k = 0;k <= GAP_RUN_STEPS && (!best || best.c >= 1); k++) {
         const gapY = base + k * LANE_STEP;
-        const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind: r.kind, backwards: r.backwards });
+        const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind, backwards: r.backwards });
         const c = cost(cand.points);
         if (!best || c < best.c)
           best = { route: cand, c, gapY };
@@ -5580,7 +5596,7 @@ ${logs.join(`
       if (!chosen || chosen.c >= cost(r.points))
         return;
       routes[i] = chosen.route;
-      builders[i] = (lane) => lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind: r.kind, backwards: r.backwards }) : { ok: false, error: "no near-column lane" };
+      builders[i] = (lane) => lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind, backwards: r.backwards }) : { ok: false, error: "no near-column lane" };
     });
   }
   function joinPass(order, routes, items, screens, rowGap, titles, edges, builders, gutter, grp, repair = false) {
@@ -9503,7 +9519,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "ace1a4fa", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "41902a07", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -9511,7 +9527,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"ace1a4fa"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"41902a07"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

@@ -149,12 +149,25 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
     const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map<number, string>();
     separateLines(final, builders, titles, edges, grp);
     forkStarts(final, items, grp);
+    const screenWarnings = crossingWarnings(final, items, cfg.screens ?? [], groupWarnings);
     return items.map((it, i) => {
         const r = final[i] as Routed;
         if (!r.ok) return { id: it.id, route: null, error: r.error };
-        const warning = [warnings.get(i), groupWarnings.get(i)].filter((w): w is string => !!w).join('; ');
+        const warning = [warnings.get(i), groupWarnings.get(i), screenWarnings.get(i)].filter((w): w is string => !!w).join('; ');
         return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...(warning ? { warning } : {}) };
     });
+}
+
+/** A warning for every final line that still runs through a screen other than its own two, unless one is already recorded. */
+function crossingWarnings(routes: readonly Routed[], items: { id: string; ends: Endpoints }[], screens: readonly Rect[], already: ReadonlyMap<number, string>): Map<number, string> {
+    const out = new Map<number, string>();
+    if (!screens.length) return out;
+    routes.forEach((r, i) => {
+        if (!r.ok || already.get(i)?.includes('crosses a screen')) return;
+        const { source, target } = (items[i] as (typeof items)[number]).ends;
+        if (screensCrossed(r.points, screens, [source, target]) > 0) out.set(i, 'line crosses a screen and no route avoids it');
+    });
+    return out;
 }
 
 /**
@@ -648,9 +661,12 @@ function detourAroundGroups(
 }
 
 const GAP_RUN_STEPS = 48;
+/** Kinds `clearGapRuns` redraws: gap runs, and straight lines down a column that would pass through a screen in between. */
+const GAP_KINDS: ReadonlySet<string> = new Set(['around', 'backwards', 'below']);
 
 /**
- * Backwards and around routes drop below the source and run left along a gap. With rows that every screen shares that gap
+ * Backwards and around routes drop below the source and run left along a gap. A straight line down a column that
+ * passes through a screen between source and target is redrawn the same way (as an 'around' route into the target's left edge). With rows that every screen shares that gap
  * is always clear; with groups laid out on grids of their own the screens below the source can sit anywhere. When the run
  * crosses a screen, it moves down in lane steps to the first height that is clear of screens, titles, strokes and other lines.
  * Replaces the route and its lane builder; mutates `routes`.
@@ -667,23 +683,24 @@ function clearGapRuns(
 ): void {
     if (!screens.length) return;
     routes.forEach((r, i) => {
-        if (!r.ok || (r.kind !== 'around' && r.kind !== 'backwards')) return;
+        if (!r.ok || !GAP_KINDS.has(r.kind)) return;
         const { source, target, trigger } = (items[i] as (typeof items)[number]).ends;
         if (screensCrossed(r.points, screens, [source, target]) === 0) return;
+        const kind = r.kind === 'backwards' ? 'backwards' : 'around';
         const terms: CostTerms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
         const cost = (pts: readonly Pt[]): number => lineCost(pts, terms, othersOf(routes, i));
         let best: { route: Routed; c: number; gapY: number } | null = null;
         const base = source.y + source.height + BACKWARDS_DROP;
         for (let k = 0; k <= GAP_RUN_STEPS && (!best || best.c >= 1); k++) {
             const gapY = base + k * LANE_STEP;
-            const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind: r.kind, backwards: r.backwards });
+            const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind, backwards: r.backwards });
             const c = cost(cand.points);
             if (!best || c < best.c) best = { route: cand, c, gapY };
         }
         const chosen = best as { route: Routed; c: number; gapY: number } | null;
         if (!chosen || chosen.c >= cost(r.points)) return;
         routes[i] = chosen.route;
-        builders[i] = (lane) => (lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind: r.kind, backwards: r.backwards }) : { ok: false, error: 'no near-column lane' });
+        builders[i] = (lane) => (lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind, backwards: r.backwards }) : { ok: false, error: 'no near-column lane' });
     });
 }
 

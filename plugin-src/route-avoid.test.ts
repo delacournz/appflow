@@ -5,6 +5,7 @@ import { routeArrow, type Pt, type Rect, type Route } from './route';
 import { lintArrows } from './group-lint';
 import { boxEdges, clearLabel, groupRectOf, groupsCrossed, labelObstacles, laneConflicts, ownGroups, screensCrossed, separateLabels, titleHitCount, titleTextRect, type GroupObstacle, type GroupRect } from './route-avoid';
 import { planRoutes, type Endpoints } from './route-plan';
+import { classifyArrow } from './flowlint';
 
 const EDGE = GROUP_PAD + GROUP_STROKE;
 const W = 393;
@@ -620,5 +621,48 @@ describe('groupsCrossed', () => {
         const far: Rect = { x: 5000, y: 0, width: 100, height: 100 };
         expect(ownGroups(inside, far, [g])).toEqual(new Set([0]));
         expect(ownGroups(partial, far, [g])).toEqual(new Set());
+    });
+});
+
+describe('same-column arrows past a screen in between', () => {
+    const PITCH = 1140;
+    const cellAt = (col: number, row: number): Rect => ({ x: 164 + col * PITCH, y: 2174 + row * PITCH_Y, width: W, height: H });
+    const board: Rect[] = [];
+    for (let c = 0; c <= 3; c++) for (let r = 0; r <= 2; r++) board.push(cellAt(c, r));
+    const plan = (pairs: [string, Rect, Rect][], screens: Rect[] = board) =>
+        planRoutes({ gutter: PITCH - W, limits: pairs.map(() => undefined), screens, rowGap: PITCH_Y - H }, pairs.map(([id, s, t]) => ({ id, ends: ends(s, t) })));
+    const only = (plans: ReturnType<typeof plan>) => plans[0] as ReturnType<typeof plan>[number];
+
+    test('a target two rows down never gets a straight line through the screen between', () => {
+        const s = cellAt(1, 0);
+        const t = cellAt(1, 2);
+        const out = only(plan([['down', s, t]]));
+        const pts = (out.route as Route).points;
+        expect(screensCrossed(pts, board, [s, t])).toBe(0);
+        expect(classifyArrow(pts).issues).toEqual([]);
+        const issues = lintArrows([{ id: 'down', points: pts, label: null, from: 's', to: 't' }], [], board.map((r) => ({ id: r === s ? 's' : r === t ? 't' : `${r.x}:${r.y}`, rect: r }))).issues;
+        expect(issues.filter((i) => i.kind === 'line-crosses-screen')).toEqual([]);
+        expect(out.warning).toBeUndefined();
+    });
+
+    test('with nothing between, the straight line down is kept', () => {
+        const out = only(plan([['down', cellAt(1, 0), cellAt(1, 1)]]));
+        expect((out.route as Route).points).toHaveLength(2);
+    });
+
+    test('a target two rows up goes around without crossing the screen between', () => {
+        const s = cellAt(1, 2);
+        const t = cellAt(1, 0);
+        const pts = (only(plan([['up', s, t]])).route as Route).points;
+        expect(screensCrossed(pts, board, [s, t])).toBe(0);
+    });
+
+    test('a screen no line can get around is crossed and a warning is returned', () => {
+        const s = cellAt(1, 0);
+        const t = cellAt(1, 2);
+        const wall: Rect = { x: -100_000, y: s.y + H + 40, width: 200_000, height: t.y - s.y - H - 80 };
+        const out = only(plan([['down', s, t]], [s, t, wall]));
+        expect(screensCrossed((out.route as Route).points, [wall], [s, t])).toBeGreaterThan(0);
+        expect(out.warning).toContain('crosses a screen');
     });
 });
