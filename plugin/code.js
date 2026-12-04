@@ -4847,6 +4847,25 @@ ${logs.join(`
     }
     return scope;
   }
+  function boardsAround(root) {
+    const boards = figma.currentPage.children.filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta));
+    const owned = (n) => {
+      const direct = boards.find((b) => {
+        const m = readMeta(b, BOARD_KEY, parseBoardMeta);
+        return b.id === n.id || m && [m.headingId, m.arrowsGroupId, m.labelsGroupId].includes(n.id);
+      });
+      if (direct)
+        return direct.id;
+      return readMeta(n, SCREEN_KEY, parseScreenMeta)?.boardId ?? readMeta(n, ARROW_KEY, parseArrowMeta)?.boardId ?? readMeta(n, GROUP_KEY, parseGroupMeta)?.boardId ?? (n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) || null);
+    };
+    for (let n = root;n && n.type !== "PAGE" && n.type !== "DOCUMENT"; n = n.parent) {
+      const id = owned(n);
+      const hit = id ? boards.find((b) => b.id === id) : undefined;
+      if (hit)
+        return [hit];
+    }
+    return [];
+  }
   var inScope = (issue, scope) => Object.entries(issue).some(([k, v]) => k !== "boardId" && typeof v === "string" && scope.has(v));
   var lintFlowLayout = async (args) => {
     const id = str(args, "nodeId");
@@ -4855,9 +4874,11 @@ ${logs.join(`
     const wanted = strings(args.ids);
     const issues = [];
     let checked = 0;
-    const boardMetas = ("children" in root ? [root, ...root.children] : [root]).flatMap((n) => readMeta(n, BOARD_KEY, parseBoardMeta) ?? []);
-    const maxLeftHop = Math.max(0, ...boardMetas.map((m) => m.colWidth - m.screenW));
-    for (const n of walk(root, 1e5)) {
+    const resolved = root.type === "PAGE" ? [] : boardsAround(root);
+    const resolvedBoards = await Promise.all(resolved.map((b) => loadBoard(b.id)));
+    const seen = new Set;
+    const scanned = [...walk(root, 1e5), ...resolvedBoards.flatMap((b) => walk(b.arrows, 1e5))].filter((n) => !seen.has(n.id) && !!seen.add(n.id));
+    for (const n of scanned) {
       if (n.type !== "VECTOR" || !isScene(n))
         continue;
       const net = n.vectorNetwork;
@@ -4874,7 +4895,8 @@ ${logs.join(`
     }
     const layoutIssues = [];
     const counts = {};
-    const boardNodes = "children" in root ? [root, ...root.children].filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta)) : [];
+    const boardNodes = resolved.length ? resolved : ("children" in root) ? [root, ...root.children].filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta)) : [];
+    const screensChecked = (await Promise.all(boardNodes.map(async (n) => boardScreens(await loadBoard(n.id)).length))).reduce((a, b) => a + b, 0);
     for (const n of boardNodes) {
       const r = await boardLayoutLint(await loadBoard(n.id));
       if (!r)
@@ -4897,11 +4919,17 @@ ${logs.join(`
       for (const i of insideLayout)
         counts[String(i.kind)] = (counts[String(i.kind)] ?? 0) + 1;
     }
+    const nothing = checked === 0 && screensChecked === 0;
+    const scopeError = nothing ? resolved.length ? `Resolved to board ${resolved[0]?.id}, but it has no arrows and no screens to check.` : id ? `Nothing to lint under ${id}: it is not part of an adopted board and holds no arrows. Pass an adopted board's background, one of its screens or arrows, or omit nodeId to lint the whole page.` : "Nothing to lint on this page: no adopted boards and no arrows." : null;
     return ok({
       checked,
+      screensChecked,
+      boards: boardNodes.map((n) => n.id),
+      ...resolved.length && id ? { resolvedFrom: id } : {},
+      ...scopeError ? { scopeError } : {},
       ...scope ? { scopedTo: wanted } : {},
       globalErrorCount,
-      passed: issues.length === 0 && layoutIssues.every((i) => i.severity === "info"),
+      passed: !nothing && issues.length === 0 && layoutIssues.every((i) => i.severity === "info"),
       issues,
       layoutIssues,
       counts,
@@ -9995,7 +10023,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "f604e9b3", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "5c67330e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10003,7 +10031,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"f604e9b3"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"5c67330e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

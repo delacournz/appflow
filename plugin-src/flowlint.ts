@@ -1,6 +1,6 @@
 import type { JsonObject } from '../shared/protocol';
-import { listArrows, loadBoard, readMeta } from './flow';
-import { BOARD_KEY, parseBoardMeta } from './flowmeta';
+import { boardScreens, listArrows, loadBoard, readMeta } from './flow';
+import { ARROW_KEY, BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseArrowMeta, parseBoardMeta, parseGroupMeta, parseScreenMeta } from './flowmeta';
 import { boardLayoutLint } from './layout-lint';
 import { isScene, requireNode, walk } from './nodes';
 import { type Handler, num, ok, str } from './types';
@@ -85,6 +85,33 @@ async function scopeOf(boardNodes: readonly BaseNode[], ids: readonly string[]):
     return scope;
 }
 
+/**
+ * The adopted boards on the current page that `root` is, or sits inside: the board background, its heading, arrows or labels container,
+ * flow group layer, or any screen, arrow or group box that carries the board's data. Empty when `root` belongs to no board (a page, a plain frame).
+ */
+function boardsAround(root: BaseNode): SceneNode[] {
+    const boards = figma.currentPage.children.filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta));
+    const owned = (n: BaseNode): string | null => {
+        const direct = boards.find((b) => {
+            const m = readMeta(b, BOARD_KEY, parseBoardMeta);
+            return b.id === n.id || (m && [m.headingId, m.arrowsGroupId, m.labelsGroupId].includes(n.id));
+        });
+        if (direct) return direct.id;
+        return (
+            readMeta(n, SCREEN_KEY, parseScreenMeta)?.boardId ??
+            readMeta(n, ARROW_KEY, parseArrowMeta)?.boardId ??
+            readMeta(n, GROUP_KEY, parseGroupMeta)?.boardId ??
+            (n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) || null)
+        );
+    };
+    for (let n: BaseNode | null = root; n && n.type !== 'PAGE' && n.type !== 'DOCUMENT'; n = n.parent) {
+        const id = owned(n);
+        const hit = id ? boards.find((b) => b.id === id) : undefined;
+        if (hit) return [hit];
+    }
+    return [];
+}
+
 const inScope = (issue: JsonObject, scope: Set<string>): boolean => Object.entries(issue).some(([k, v]) => k !== 'boardId' && typeof v === 'string' && scope.has(v));
 
 /**
@@ -99,9 +126,11 @@ export const lintFlowLayout: Handler = async (args: JsonObject) => {
     const wanted = strings(args.ids);
     const issues: JsonObject[] = [];
     let checked = 0;
-    const boardMetas = ('children' in root ? [root, ...root.children] : [root]).flatMap((n) => readMeta(n, BOARD_KEY, parseBoardMeta) ?? []);
-    const maxLeftHop = Math.max(0, ...boardMetas.map((m) => m.colWidth - m.screenW));
-    for (const n of walk(root, 100_000)) {
+    const resolved = root.type === 'PAGE' ? [] : boardsAround(root);
+    const resolvedBoards = await Promise.all(resolved.map((b) => loadBoard(b.id)));
+    const seen = new Set<string>();
+    const scanned = [...walk(root, 100_000), ...resolvedBoards.flatMap((b) => walk(b.arrows, 100_000))].filter((n) => !seen.has(n.id) && !!seen.add(n.id));
+    for (const n of scanned) {
         if (n.type !== 'VECTOR' || !isScene(n)) continue;
         const net = n.vectorNetwork;
         const local = orderPath(net.vertices, net.segments);
@@ -116,7 +145,8 @@ export const lintFlowLayout: Handler = async (args: JsonObject) => {
     }
     const layoutIssues: JsonObject[] = [];
     const counts: Record<string, number> = {};
-    const boardNodes = 'children' in root ? [root, ...root.children].filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta)) : [];
+    const boardNodes = resolved.length ? resolved : 'children' in root ? [root, ...root.children].filter((n) => readMeta(n, BOARD_KEY, parseBoardMeta)) : [];
+    const screensChecked = (await Promise.all(boardNodes.map(async (n) => boardScreens(await loadBoard(n.id)).length))).reduce((a, b) => a + b, 0);
     for (const n of boardNodes) {
         const r = await boardLayoutLint(await loadBoard(n.id));
         if (!r) continue;
@@ -135,11 +165,23 @@ export const lintFlowLayout: Handler = async (args: JsonObject) => {
         for (const k of Object.keys(counts)) delete counts[k];
         for (const i of insideLayout) counts[String(i.kind)] = (counts[String(i.kind)] ?? 0) + 1;
     }
+    const nothing = checked === 0 && screensChecked === 0;
+    const scopeError = nothing
+        ? resolved.length
+            ? `Resolved to board ${resolved[0]?.id}, but it has no arrows and no screens to check.`
+            : id
+            ? `Nothing to lint under ${id}: it is not part of an adopted board and holds no arrows. Pass an adopted board's background, one of its screens or arrows, or omit nodeId to lint the whole page.`
+            : 'Nothing to lint on this page: no adopted boards and no arrows.'
+        : null;
     return ok({
         checked,
+        screensChecked,
+        boards: boardNodes.map((n) => n.id),
+        ...(resolved.length && id ? { resolvedFrom: id } : {}),
+        ...(scopeError ? { scopeError } : {}),
         ...(scope ? { scopedTo: wanted } : {}),
         globalErrorCount,
-        passed: issues.length === 0 && layoutIssues.every((i) => i.severity === 'info'),
+        passed: !nothing && issues.length === 0 && layoutIssues.every((i) => i.severity === 'info'),
         issues,
         layoutIssues,
         counts,
