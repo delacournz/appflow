@@ -5,7 +5,8 @@ import * as z from 'zod/v4';
 
 import type { FileInfo, JsonObject, JsonValue, PluginReply } from '../shared/protocol';
 import { STALE_FIX, stalePlugin } from './build';
-import { pinOf, resolveFile, summarize, type Pin } from './files';
+import { fetchComments, placesCode, postReply, readFigmaToken, threadComments, type Place, type Rect } from './comments';
+import { fileKeyFromUrl, pinOf, resolveFile, summarize, type Pin } from './files';
 import { CONFIG_FILE, loadDesignConfig, readCodeSpec } from './sync/config';
 import { isComponentOp, isTextStyleOp, isTokenOp, type SyncOp } from '../shared/design-ops';
 import type { DesignSpec } from '../shared/design-spec';
@@ -25,6 +26,10 @@ export type ToolContext = {
     downloadDir: string;
     /** Hash of the plugin build the server expects (plugin/build.json). */
     expectedBuild?: string | null;
+    /** A Figma personal access token for REST-only reads (comments), or null when none is set. */
+    figmaToken?: () => Promise<string | null>;
+    /** fetch for Figma REST calls; tests pass a fake. */
+    fetch?: (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
 };
 
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: 'image/png' };
@@ -188,6 +193,27 @@ const syncArgs = (what: string) =>
         verbose: bool(VERBOSE).optional(),
     });
 
+const NO_TOKEN =
+    'No Figma token. Create a personal access token (Figma → Settings → Security → Personal access tokens) with the file_comments:read scope, and file_comments:write to reply, then put it in ~/.appflow/figma-token or the FIGMA_TOKEN env var of the appflow MCP server.';
+
+async function figmaToken(ctx: ToolContext): Promise<string> {
+    const token = await (ctx.figmaToken ?? readFigmaToken)();
+    if (!token) throw new ToolError(NO_TOKEN);
+    return token;
+}
+
+/** The fileKey a comment tool works on (from a URL, a raw key, or the connected/pinned file) and the plugin window for it, if any. */
+function commentFile(file: string | undefined, ctx: ToolContext): { fileKey: string; connected: FileInfo | null } {
+    const files = ctx.files();
+    const urlKey = file === undefined ? null : fileKeyFromUrl(file);
+    const picked = files.length > 0 ? resolveFile(files, urlKey ?? file, ctx.session.pinned) : null;
+    const connected = picked?.ok ? picked.file : null;
+    const rawKey = file !== undefined && /^[A-Za-z0-9]{15,}$/.test(file.trim()) ? file.trim() : null;
+    const fileKey = urlKey ?? connected?.fileKey ?? rawKey;
+    if (!fileKey) throw new ToolError(picked && !picked.ok ? picked.error : 'Pass `file` as a figma.com URL or fileKey, or connect the plugin to the file.');
+    return { fileKey, connected: connected && connected.fileKey === fileKey ? connected : null };
+}
+
 const RAW_TOOLS: ToolDef[] = [
     tool({
         name: 'figma_status',
@@ -232,6 +258,55 @@ const RAW_TOOLS: ToolDef[] = [
             if (!picked.ok) throw new ToolError(picked.error);
             ctx.session.pinned = pinOf(picked.file);
             return asJson({ pinned: ctx.session.pinned, file: summarize(picked.file) });
+        },
+    }),
+    tool({
+        name: 'get_comments',
+        description:
+            'Comments people left on a Figma file, as threads (root comment with its replies, oldest first): author, message (markdown), date, resolved, and the screen and layer each is pinned to. Figma only serves comments over its REST API, so this needs a personal access token with file_comments:read in FIGMA_TOKEN or ~/.appflow/figma-token. Works without the plugin (pass a figma.com URL or fileKey); with the plugin connected to the file it also names screens, and withinNodeId keeps only threads pinned inside that node (a flow group box, a board, a screen). Resolved threads are hidden unless includeResolved.',
+        inputSchema: obj({
+            file: fileArg,
+            withinNodeId: str('Keep only threads pinned inside this node’s bounds, such as a flow group box. Needs the plugin connected to the file.').optional(),
+            includeResolved: bool('Also return resolved threads. Default false.').optional(),
+        }),
+        local: true,
+        async run(args, ctx) {
+            const { fileKey, connected } = commentFile(args.file, ctx);
+            const token = await figmaToken(ctx);
+            const raw = await fetchComments(fileKey, token, ctx.fetch);
+            const onFile = connected;
+            if (args.withinNodeId !== undefined && !onFile) throw new ToolError('withinNodeId needs the AppFlow plugin running in this file.');
+            let places: Record<string, Place> = {};
+            let within: Rect | null = null;
+            if (onFile) {
+                const ids = [...new Set(raw.flatMap((c) => (c.client_meta && 'node_id' in c.client_meta ? [c.client_meta.node_id as string] : [])))];
+                const reply = await ctx.plugin('use_figma', { code: placesCode(ids, args.withinNodeId ?? null) }, DEFAULT_TIMEOUT_MS, onFile.connId);
+                if (!reply.ok) throw new ToolError(reply.error);
+                const r = reply.result as unknown as { places: Record<string, Place>; within: Rect | null };
+                places = r.places;
+                within = r.within;
+            }
+            const out = threadComments(raw, places, { includeResolved: args.includeResolved ?? false, within });
+            return asJson({ fileKey, named: onFile !== null, total: raw.length, ...out });
+        },
+    }),
+    tool({
+        name: 'reply_comment',
+        description:
+            'Reply to a comment thread on a Figma file, as the token’s owner. commentId is the thread id from get_comments (the root comment; Figma does not thread replies on replies). Posts publicly to everyone who can see the file and cannot be undone from here, so confirm the wording with the user first. Needs a personal access token with file_comments:write (see get_comments). Works without the plugin.',
+        inputSchema: obj({
+            file: fileArg,
+            commentId: str('The thread’s root comment id, from get_comments.'),
+            message: str('The reply text. Plain text; @mentions are not resolved.'),
+        }),
+        local: true,
+        async run(args, ctx) {
+            const message = args.message.trim();
+            if (!message) throw new ToolError('`message` is empty.');
+            const { fileKey } = commentFile(args.file, ctx);
+            const token = await figmaToken(ctx);
+            const reply = await postReply(fileKey, args.commentId, message, token, ctx.fetch);
+            return asJson({ fileKey, threadId: args.commentId, reply });
         },
     }),
     passthrough('whoami', 'The signed-in Figma user (name, id) and the open file. Plans and seats are not visible to a plugin.', obj({})),

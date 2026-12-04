@@ -237,10 +237,16 @@ Most tools take an optional `nodeId` (`193:443` or `193-443`). Without one they 
 | `use_figma` | Runs Plugin API JavaScript. It returns the returned value and `console.log` lines. |
 | `html_to_figma` | Renders HTML in the plugin window and rebuilds it as frames, text, SVG and images. |
 | `generate_diagram` | Mermaid flowcharts: shapes and connectors in FigJam, frames and arrows in design files. |
+| `get_comments` | Comment threads (author, markdown message, date, resolved, replies) from Figma's REST API. Names the screen and layer each is pinned to when the plugin runs in the file; `withinNodeId` keeps threads inside a node such as a flow group box. Needs a token: see below. |
+| `reply_comment` | Replies to a comment thread (the root comment id from `get_comments`) as the token's owner. Public and not undoable from AppFlow. |
 
 Prompts: `flow_layout`, `verify_built`, `sync_from_code` and `create_design_system_rules` (arguments `clientLanguages` and `clientFrameworks`).
 
 Skills (MCP resources): `skill://appflow/flow-layout/SKILL.md`, `skill://appflow/verify-built/SKILL.md` and `skill://appflow/sync-from-code/SKILL.md`.
+
+### Comments token
+
+The Plugin API cannot read comments, so `get_comments` calls `GET /v1/files/:key/comments`. Create a personal access token in Figma (Settings → Security → Personal access tokens) with the `file_comments:read` scope, plus `file_comments:write` for `reply_comment`. Put it on the first line of `~/.appflow/figma-token` (`chmod 600`), or set `FIGMA_TOKEN` in the server's `env`. The token is only sent to `api.figma.com`.
 
 ### Not available locally
 
@@ -264,7 +270,7 @@ The MCP side is built on the official [MCP TypeScript SDK](https://ts.sdk.modelc
 
 ## Security
 
-The server listens on 127.0.0.1 only. Any process on this machine that can reach the port can run code in the open Figma file while the plugin window is open. Close the plugin when you are not using it.
+The server listens on 127.0.0.1 only. The optional Figma token for `get_comments` gives read access to every file your account can see; keep `~/.appflow/figma-token` readable only by you. Any process on this machine that can reach the port can run code in the open Figma file while the plugin window is open. Close the plugin when you are not using it.
 
 ## Develop
 

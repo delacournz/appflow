@@ -665,3 +665,78 @@ describe('flow group tools', () => {
         expect(c.calls[1]?.args).toEqual({ groupId: '7:1', parentId: null, add: ['1:2'] });
     });
 });
+
+describe('get_comments', () => {
+    const PAYLOAD = {
+        comments: [
+            { id: '1', parent_id: '', message: 'Rename', created_at: '2026-11-26T10:00:00Z', resolved_at: null, user: { handle: 'Sam' }, client_meta: { node_id: '1:2', node_offset: { x: 1, y: 1 } } },
+            { id: '2', parent_id: '1', message: 'Done', created_at: '2026-11-26T11:00:00Z', resolved_at: null, user: { handle: 'Kai' }, client_meta: null },
+        ],
+    };
+    const withRest = (c: ReturnType<typeof ctx>, token: string | null) => {
+        const urls: string[] = [];
+        const rest: ToolContext = {
+            ...c,
+            figmaToken: async () => token,
+            fetch: async (url) => {
+                urls.push(String(url));
+                return new Response(JSON.stringify(PAYLOAD), { status: 200 });
+            },
+        };
+        return { rest, urls };
+    };
+
+    test('without a token it says how to add one', async () => {
+        const { rest, urls } = withRest(ctx({}, false), null);
+        const r = await call('get_comments', { file: 'https://www.figma.com/design/KEY123/x' }, rest);
+        expect(r.isError).toBe(true);
+        expect(r.content[0]?.text).toContain('FIGMA_TOKEN');
+        expect(urls).toEqual([]);
+    });
+
+    test('works from a URL with no plugin connected', async () => {
+        const { rest, urls } = withRest(ctx({}, false), 'tok');
+        const out = json(await call('get_comments', { file: 'https://www.figma.com/design/KEY123/x?node-id=1-2' }, rest));
+        expect(urls).toEqual(['https://api.figma.com/v1/files/KEY123/comments?as_md=true']);
+        expect(out).toMatchObject({ fileKey: 'KEY123', named: false, threads: [{ id: '1', screen: null, replies: [{ author: 'Kai' }] }] });
+    });
+
+    test('names screens and filters by a node through the connected plugin', async () => {
+        const places = { places: { '1:2': { name: 'Button', screen: { id: '1:1', name: 'Sign-in methods' }, x: 10, y: 10 } }, within: { x: 0, y: 0, width: 100, height: 100 } };
+        const { rest } = withRest(ctx({ use_figma: { ok: true, result: places } }, [fileInfo({ fileKey: 'KEY123' })]), 'tok');
+        const out = json(await call('get_comments', { withinNodeId: '7:1' }, rest));
+        expect(out).toMatchObject({ fileKey: 'KEY123', named: true, outside: 0, threads: [{ id: '1', screen: { name: 'Sign-in methods' } }] });
+    });
+});
+
+describe('reply_comment', () => {
+    const replyCtx = (token: string | null) => {
+        const sent: { url: string; body: unknown }[] = [];
+        const c: ToolContext = {
+            ...ctx({}, false),
+            figmaToken: async () => token,
+            fetch: async (url, init) => {
+                sent.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+                return new Response(JSON.stringify({ id: '9', parent_id: '1', message: 'Fixed', created_at: '2026-11-26T12:00:00Z', resolved_at: null, user: { handle: 'Chris' }, client_meta: null }), { status: 200 });
+            },
+        };
+        return { c, sent };
+    };
+
+    test('posts a reply to the thread', async () => {
+        const { c, sent } = replyCtx('tok');
+        const out = json(await call('reply_comment', { file: 'https://www.figma.com/design/KEY123/x', commentId: '1', message: 'Fixed' }, c));
+        expect(sent).toEqual([{ url: 'https://api.figma.com/v1/files/KEY123/comments', body: { message: 'Fixed', comment_id: '1' } }]);
+        expect(out).toMatchObject({ fileKey: 'KEY123', threadId: '1', reply: { id: '9', author: 'Chris' } });
+    });
+
+    test('refuses an empty message and a missing token without calling Figma', async () => {
+        const empty = replyCtx('tok');
+        expect((await call('reply_comment', { file: 'KEY1234567890123456', commentId: '1', message: '  ' }, empty.c)).isError).toBe(true);
+        const none = replyCtx(null);
+        const r = await call('reply_comment', { file: 'KEY1234567890123456', commentId: '1', message: 'Hi' }, none.c);
+        expect(r.isError).toBe(true);
+        expect(r.content[0]?.text).toContain('file_comments:write');
+        expect([...empty.sent, ...none.sent]).toEqual([]);
+    });
+});
