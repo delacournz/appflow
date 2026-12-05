@@ -163,7 +163,7 @@ export async function buildFixture(variant: Variant): Promise<Fixture> {
         const route = textOf(world, page, `/${NAMES[k].toLowerCase().replace(/\s+/g, '-')}`, { x: at.x, y: at.y - 72 }, 20);
         const pillW = Math.ceil(spec.text.length * 11 * 0.55) + 16;
         const pos = badgePosition({ x: at.x, y: at.y, width: SCREEN_W, height: SCREEN_H }, { x: route.x, y: route.y, width: route.width, height: route.height }, badgeFallbackOffset(20), { width: pillW, height: 20 });
-        const pill = world.create('RECTANGLE', { name: 'Pill', x: pos.x, y: pos.y, width: pillW, height: 20 });
+        const pill = world.create('RECTANGLE', { name: 'Pill', x: pos.x, y: pos.y, width: pillW, height: 20, props: { fills: [{ type: 'SOLID', color: spec.fill }] } });
         const label = textOf(world, page, spec.text, { x: pos.x + 8, y: pos.y + 3 }, 11);
         const badge = world.group([pill, label], page, { name: badgeName(NAMES[k]) });
         screens[k] = { key: k, name: NAMES[k], frameId: frame.id, routeId: route.id, badgeId: badge.id };

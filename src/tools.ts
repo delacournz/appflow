@@ -514,7 +514,7 @@ const RAW_TOOLS: ToolDef[] = [
     ),
     passthrough(
         'describe_board',
-        'Describe adopted flow boards as text. Per board returns { boardId, name, cols, rows, grid, screens, arrows, groups, groupTree, issues }: grid is an ASCII table of screen names by column (c0..) and row (r0..), each prefixed with its build mark (✓ built, ~ drift, · not built); screens lists { id, name, col, row, route, status, verifiedAt } for the verify-built skill; arrows lists each link as "From (c,r) --label--> To (c,r) [trigger: name | auto]" (plus [bottom exit]), and issues lists meta/position mismatches, stale screen meta, two screens in one cell, arrows with missing endpoints arrows pointing left, screens with no build badge, built screens with no route text, and flow-group problems (empty, hidden or stale groups, missing parents); groups lists flow groups as { id, name, parentId, screens: [names], box, scope? } and groupTree draws them indented, with [in scope] or [deferred until after M3] after a scoped group (scope is the effective one, a child inheriting its parent\'s); screens in a deferred group carry deferred: true, and verify-built skips them. On a grouped board grid holds one titled table per layout grid (titled Group name, origin x,y), cells are local to each grid, and grids lists { id, name, originX, originY, cols, rows, grid }; issues add screens off the pitch of their grid. Without boardId it covers every adopted board on the current page.',
+        'Describe adopted flow boards as text. Per board returns { boardId, name, cols, rows, grid, screens, arrows, groups, groupTree, issues }: grid is an ASCII table of screen names by column (c0..) and row (r0..), each prefixed with its build mark (✓ built, ~ drift, · not built); screens lists { id, name, col, row, route, status, verifiedAt } for the verify-built skill; arrows lists each link as "From (c,r) --label--> To (c,r) [trigger: name | auto]" (plus [bottom exit]), and issues lists meta/position mismatches, stale screen meta, two screens in one cell, arrows with missing endpoints arrows pointing left, screens with no build badge, built screens with no route text, and flow-group problems (empty, hidden or stale groups, missing parents); groups lists flow groups as { id, name, parentId, screens: [names], box, scope? } and groupTree draws them indented, with [confirmed], [wip] / [wip: note] or [deferred until after M3] after a scoped group (scope is the effective one, a child inheriting its parent\'s; "in-scope" is a legacy alias of confirmed); screens in a wip group carry wip: true (verify-built checks them but reports them apart), screens in a deferred group carry deferred: true, and verify-built skips them. On a grouped board grid holds one titled table per layout grid (titled Group name, origin x,y), cells are local to each grid, and grids lists { id, name, originX, originY, cols, rows, grid }; issues add screens off the pitch of their grid. Without boardId it covers every adopted board on the current page.',
         obj({
             boardId: boardIdAll,
             width: num('Characters per grid cell before a screen name is truncated. Default 16.').optional(),
@@ -560,12 +560,13 @@ const RAW_TOOLS: ToolDef[] = [
             parentId: str('Nest the new group inside this flow group (one level only).').optional(),
             scope: z
                 .union([
-                    z.enum(['in-scope', 'deferred']),
-                    obj({ kind: z.literal('in-scope') }),
+                    z.enum(['confirmed', 'wip', 'deferred', 'in-scope']),
+                    obj({ kind: z.enum(['confirmed', 'in-scope']) }),
+                    obj({ kind: z.literal('wip'), note: str('What is still open, such as "copy under review".').optional() }),
                     obj({ kind: z.literal('deferred'), milestone: str('When it will be built, such as "M3" or "2027 Q1".').optional(), note: str('Why it is deferred.').optional() }),
                     z.null(),
                 ])
-                .describe('Delivery scope. "in-scope": being built now, drawn with a solid green box. "deferred": designed but not built until a later milestone, drawn with a dashed orange box and a "Deferred" tag in the title bar; its screens\' badges read Deferred (or Built · Deferred / Drift · Deferred). A child group without a scope inherits its parent\'s. Default: none (the style colour).')
+                .describe('Delivery scope. "confirmed": design locked, drawn with a solid green box. "wip": work in progress, expect changes: dashed orange box and a "WIP" tag in the title bar (optional note). "deferred": designed but not built until a later milestone: dotted red box and a "Deferred" tag (optional milestone, note); its screens\' badges read Deferred (or Built · Deferred / Drift · Deferred) on red. "in-scope" is the legacy alias of "confirmed". A child group without a scope inherits its parent\'s. Default: none (the style colour).')
                 .optional(),
             style: obj({
                 color: str('#RRGGBB for the box line. Default #FFFFFF.').optional(),
@@ -584,7 +585,7 @@ const RAW_TOOLS: ToolDef[] = [
     ),
     passthrough(
         'update_flow_group',
-        'Change a flow group: rename it, add or remove screens, nest it under another group (parentId) or promote it to the top level (parentId null), restyle it, or mark its delivery scope (scope: in-scope green, deferred orange dashed with a Deferred tag). The board refits automatically (boundaries, screens, box, title, background) and arrows are rerouted. A refit that would push a group other than this one or its parent is refused unless allowPush: true (only with the user\'s OK). Rules as in create_flow_group: a screen is in at most one group, one level of nesting, a group cannot be emptied (use delete_flow_group). A child may add screens its parent holds. Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched }.',
+        'Change a flow group: rename it, add or remove screens, nest it under another group (parentId) or promote it to the top level (parentId null), restyle it, or mark its delivery scope (scope: confirmed solid green, wip dashed orange with a WIP tag, deferred dotted red with a Deferred tag). The board refits automatically (boundaries, screens, box, title, background) and arrows are rerouted. A refit that would push a group other than this one or its parent is refused unless allowPush: true (only with the user\'s OK). Rules as in create_flow_group: a screen is in at most one group, one level of nesting, a group cannot be emptied (use delete_flow_group). A child may add screens its parent holds. Returns { groupId, name, screens, box, title, extras, screensShifted, board, issues, nesting, reroute, touched }.',
         obj({
             groupId: str('The flow group ID (from create_flow_group).'),
             name: str().optional(),
@@ -593,12 +594,13 @@ const RAW_TOOLS: ToolDef[] = [
             parentId: z.union([z.string(), z.null()]).describe('Group ID to nest under, or null to move a child to the top level.').optional(),
             scope: z
                 .union([
-                    z.enum(['in-scope', 'deferred']),
-                    obj({ kind: z.literal('in-scope') }),
+                    z.enum(['confirmed', 'wip', 'deferred', 'in-scope']),
+                    obj({ kind: z.enum(['confirmed', 'in-scope']) }),
+                    obj({ kind: z.literal('wip'), note: str('What is still open, such as "copy under review".').optional() }),
                     obj({ kind: z.literal('deferred'), milestone: str('When it will be built, such as "M3" or "2027 Q1".').optional(), note: str('Why it is deferred.').optional() }),
                     z.null(),
                 ])
-                .describe('Set the delivery scope (see create_flow_group): "in-scope", "deferred" or { kind: "deferred", milestone?, note? }; null clears it. Member badges are redrawn.')
+                .describe('Set the delivery scope (see create_flow_group): "confirmed", "wip", "deferred", { kind: "wip", note? } or { kind: "deferred", milestone?, note? } ("in-scope" = legacy alias of confirmed); null clears it. This group\'s box and its members\' badges are redrawn.')
                 .optional(),
             style: obj({
                 color: str('#RRGGBB.').optional(),

@@ -191,7 +191,8 @@ describe('flow group meta', () => {
     });
     test('keeps a valid scope and drops an invalid one', () => {
         expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'deferred', milestone: 'M3' } }))?.scope).toEqual({ kind: 'deferred', milestone: 'M3', note: null });
-        expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'in-scope' } }))?.scope).toEqual({ kind: 'in-scope' });
+        expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'in-scope' } }))?.scope).toEqual({ kind: 'confirmed' });
+        expect(parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'wip', note: 'n' } }))?.scope).toEqual({ kind: 'wip', note: 'n' });
         const junk = parseGroupMeta(JSON.stringify({ ...ok, scope: { kind: 'later' } }));
         expect(junk).not.toBeNull();
         expect(junk?.scope).toBeUndefined();

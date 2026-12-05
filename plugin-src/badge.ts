@@ -3,7 +3,7 @@ import type { JsonObject } from '../shared/protocol';
 import { boardsFor, collectBadges, collectScreens, raiseArrows, readMeta, rectOf, sceneById, type Board } from './flow';
 import { orphanBadges } from './badge-link';
 import { FLOW_NAMESPACE, GROUP_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type BuildStatus, type ScreenMeta } from './flowmeta';
-import { badgeSpecFor, effectiveScope } from './scope';
+import { badgeNeedsRedraw, badgeSpecFor, effectiveScope } from './scope';
 import { fitRoute } from './anatomy';
 import { badgeFallbackOffset } from './screen-group';
 import { badgeName, badgePosition, buildStatusOf, statusFromBadgeText, statusFromInput, type StatusInput } from './screen-status';
@@ -47,14 +47,16 @@ export async function isDeferredScreen(meta: ScreenMeta): Promise<boolean> {
 }
 
 /**
- * Redraws a screen's badge when its text no longer matches its status and deferral (its group's scope or membership
+ * Redraws a screen's badge when its text or fill no longer matches its status and deferral (its group's scope or membership
  * changed). Screens without a badge are left alone. Returns whether it redrew.
  */
 export async function refreshBadge(frame: FrameNode, meta: ScreenMeta, deferred: boolean): Promise<boolean> {
     const parts = partsOf(meta.badgeId ? await sceneById(meta.badgeId) : null);
     if (!parts) return false;
     const build = buildStatusOf(meta.build);
-    if (parts.text.characters === badgeSpecFor(build, deferred).text) return false;
+    const solid = Array.isArray(parts.pill.fills) ? parts.pill.fills.find((f): f is SolidPaint => f.type === 'SOLID') : undefined;
+    const fill = solid ? { r: solid.color.r, g: solid.color.g, b: solid.color.b } : null;
+    if (!badgeNeedsRedraw({ text: parts.text.characters, fill }, badgeSpecFor(build, deferred))) return false;
     await ensureBadge(frame, meta, build, deferred);
     return true;
 }

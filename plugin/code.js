@@ -1298,11 +1298,15 @@ ${logs.join(`
   function parseScope(v) {
     if (!isObj(v))
       return null;
-    if (v.kind === "in-scope")
-      return { kind: "in-scope" };
-    if (v.kind !== "deferred")
+    if (v.kind === "confirmed" || v.kind === "in-scope")
+      return { kind: "confirmed" };
+    if (v.kind !== "deferred" && v.kind !== "wip")
       return null;
     const text = (x) => x === undefined || x === null ? null : isStr(x) ? x : false;
+    if (v.kind === "wip") {
+      const note = text(v.note);
+      return note === false ? null : { kind: "wip", note };
+    }
     const milestone = text(v.milestone);
     const note = text(v.note);
     if (milestone === false || note === false)
@@ -3058,7 +3062,8 @@ ${logs.join(`
   }
 
   // plugin-src/scope.ts
-  var SCOPE_COLORS = { "in-scope": "#1F9D55", deferred: "#F97316" };
+  var SCOPE_COLORS = { confirmed: "#1F9D55", wip: "#F97316", deferred: "#DC2626" };
+  var WIP_TAG = "WIP";
   var DEFERRED_TAG = "Deferred";
   var hex3 = (h) => ({ r: parseInt(h.slice(1, 3), 16) / 255, g: parseInt(h.slice(3, 5), 16) / 255, b: parseInt(h.slice(5, 7), 16) / 255 });
   var optText = (v, field) => {
@@ -3075,13 +3080,21 @@ ${logs.join(`
     if (raw === null)
       return { ok: true, value: null };
     const o = typeof raw === "string" ? { kind: raw } : typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    if (o.kind === "in-scope") {
+    if (o.kind === "confirmed" || o.kind === "in-scope") {
       if (o.milestone !== undefined || o.note !== undefined)
-        return { ok: false, error: 'scope milestone and note only go with kind "deferred".' };
-      return { ok: true, value: { kind: "in-scope" } };
+        return { ok: false, error: 'scope milestone and note only go with kind "deferred" (note also with "wip").' };
+      return { ok: true, value: { kind: "confirmed" } };
+    }
+    if (o.kind === "wip") {
+      if (o.milestone !== undefined)
+        return { ok: false, error: 'scope milestone only goes with kind "deferred".' };
+      const note = optText(o.note, "note");
+      if (!note.ok)
+        return note;
+      return { ok: true, value: { kind: "wip", note: note.value } };
     }
     if (o.kind !== "deferred")
-      return { ok: false, error: `Unknown scope ${JSON.stringify(raw)}. Use "in-scope", "deferred", { kind: "deferred", milestone?, note? } or null.` };
+      return { ok: false, error: `Unknown scope ${JSON.stringify(raw)}. Use "confirmed", "wip", "deferred", { kind: "wip", note? }, { kind: "deferred", milestone?, note? } or null ("in-scope" is a legacy alias of "confirmed").` };
     const milestone = optText(o.milestone, "milestone");
     if (!milestone.ok)
       return milestone;
@@ -3102,13 +3115,16 @@ ${logs.join(`
     return new Set(groups.filter((g) => effectiveScope(g, byId)?.kind === "deferred").map((g) => g.id));
   }
   function scopeLook(scope, style) {
+    const sw = style.strokeWeight;
     if (!scope)
-      return { stroke: style.color, dash: [], tag: null };
-    if (scope.kind === "in-scope")
-      return { stroke: SCOPE_COLORS["in-scope"], dash: [], tag: null };
-    return { stroke: SCOPE_COLORS.deferred, dash: [style.strokeWeight * 4, style.strokeWeight * 2], tag: DEFERRED_TAG };
+      return { stroke: style.color, dash: [], tag: null, tagText: "#1A1A1A" };
+    if (scope.kind === "confirmed")
+      return { stroke: SCOPE_COLORS.confirmed, dash: [], tag: null, tagText: "#1A1A1A" };
+    if (scope.kind === "wip")
+      return { stroke: SCOPE_COLORS.wip, dash: [sw * 4, sw * 2], tag: WIP_TAG, tagText: "#1A1A1A" };
+    return { stroke: SCOPE_COLORS.deferred, dash: [sw * 1, sw * 2], tag: DEFERRED_TAG, tagText: "#FFFFFF" };
   }
-  var DEFERRED_SPEC = { text: DEFERRED_TAG, fill: hex3(SCOPE_COLORS.deferred), textColor: hex3("#1A1A1A") };
+  var DEFERRED_SPEC = { text: DEFERRED_TAG, fill: hex3(SCOPE_COLORS.deferred), textColor: hex3("#FFFFFF") };
   function badgeSpecFor(build, deferred) {
     const spec = BADGE_SPECS[build.status];
     if (!deferred)
@@ -3116,6 +3132,12 @@ ${logs.join(`
     if (build.status === "not-built")
       return DEFERRED_SPEC;
     return { ...spec, text: `${spec.text} · ${DEFERRED_TAG}` };
+  }
+  var FILL_EPSILON = 0.002;
+  function badgeNeedsRedraw(current, spec) {
+    if (current.text !== spec.text || !current.fill)
+      return true;
+    return Math.abs(current.fill.r - spec.fill.r) > FILL_EPSILON || Math.abs(current.fill.g - spec.fill.g) > FILL_EPSILON || Math.abs(current.fill.b - spec.fill.b) > FILL_EPSILON;
   }
 
   // plugin-src/flow-groups.ts
@@ -3326,7 +3348,7 @@ ${logs.join(`
       pill.appendChild(label);
     put(label, "fontName", TITLE_FONT);
     put(label, "fontSize", size);
-    put(label, "fills", [{ type: "SOLID", color: hexToRgb(TAG_TEXT) }]);
+    put(label, "fills", [{ type: "SOLID", color: hexToRgb(look.tagText) }]);
     put(label, "textAutoResize", "WIDTH_AND_HEIGHT");
     if (label.characters !== look.tag)
       label.characters = look.tag;
@@ -3337,7 +3359,6 @@ ${logs.join(`
     put(label, "y", Math.round((line - label.height) / 2));
     return width;
   }
-  var TAG_TEXT = "#1A1A1A";
   function naturalWidth(text) {
     text.textAutoResize = "WIDTH_AND_HEIGHT";
     const w = Math.ceil(text.width);
@@ -7353,7 +7374,9 @@ ${logs.join(`
     if (!parts)
       return false;
     const build = buildStatusOf(meta.build);
-    if (parts.text.characters === badgeSpecFor(build, deferred).text)
+    const solid = Array.isArray(parts.pill.fills) ? parts.pill.fills.find((f) => f.type === "SOLID") : undefined;
+    const fill = solid ? { r: solid.color.r, g: solid.color.g, b: solid.color.b } : null;
+    if (!badgeNeedsRedraw({ text: parts.text.characters, fill }, badgeSpecFor(build, deferred)))
       return false;
     await ensureBadge(frame, meta, build, deferred);
     return true;
@@ -8682,7 +8705,7 @@ ${body}
   };
 
   // plugin-src/board-text.ts
-  var scopeText = (s) => s.kind === "in-scope" ? "in scope" : s.milestone ? `deferred until after ${s.milestone}` : "deferred";
+  var scopeText = (s) => s.kind === "confirmed" ? "confirmed" : s.kind === "wip" ? s.note ? `wip: ${s.note}` : "wip" : s.milestone ? `deferred until after ${s.milestone}` : "deferred";
   var LABEL_TOLERANCE2 = 1;
   var cell = (col, row) => `(c${col},r${row})`;
   function fit(text, width) {
@@ -8708,8 +8731,11 @@ ${body}
     return [header, rule, ...body].join(`
 `);
   }
-  function statusRows(screens, deferredGroups) {
-    return [...screens].sort((a, b) => a.row - b.row || a.col - b.col).map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? "not-built", verifiedAt: s.verifiedAt ?? null, ...s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true } : {} }));
+  function groupsOfKind(rows, kind) {
+    return new Set(rows.flatMap((r) => r.scope?.kind === kind ? [r.id] : []));
+  }
+  function statusRows(screens, deferredGroups, wipGroups) {
+    return [...screens].sort((a, b) => a.row - b.row || a.col - b.col).map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? "not-built", verifiedAt: s.verifiedAt ?? null, ...s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true } : {}, ...s.flowGroupId && wipGroups.has(s.flowGroupId) ? { wip: true } : {} }));
   }
   function renderGroups(groups, screens) {
     const names = new Map(screens.map((s) => [s.id, s.name]));
@@ -8829,7 +8855,7 @@ ${body}
 ${v.grid}`).join(`
 
 `) : renderGrid(screens, cols, rows, width);
-    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...views ? { grids: views } : {}, screens: statusRows(screens, new Set(g.rows.flatMap((r) => r.scope?.kind === "deferred" ? [r.id] : []))), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
+    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...views ? { grids: views } : {}, screens: statusRows(screens, groupsOfKind(g.rows, "deferred"), groupsOfKind(g.rows, "wip")), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
   }
 
   // plugin-src/describe.ts
@@ -10322,7 +10348,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "10d6a91f", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "0be231a0", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10330,7 +10356,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"10d6a91f"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"0be231a0"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

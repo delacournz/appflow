@@ -146,15 +146,34 @@ describe('flow groups', () => {
                 [
                     { id: 'g1', name: 'Sign in', screenIds: ['a'], box, visible: true, scope: deferred },
                     { id: 'g2', name: 'Passkeys', parentId: 'g1', screenIds: ['b'], box, visible: true },
-                    { id: 'g3', name: 'Home', screenIds: ['c'], box, visible: true, scope: { kind: 'in-scope' } },
+                    { id: 'g3', name: 'Home', screenIds: ['c'], box, visible: true, scope: { kind: 'confirmed' } },
                 ],
                 screens,
             ),
             10,
         );
-        expect(out.groups.map((g) => g.scope)).toEqual([deferred, deferred, { kind: 'in-scope' }]);
-        expect(out.groupTree).toBe('Sign in (g1) [deferred until after M3]: Welcome\n  Passkeys (g2) [deferred until after M3]: Passkey\nHome (g3) [in scope]: Home');
+        expect(out.groups.map((g) => g.scope)).toEqual([deferred, deferred, { kind: 'confirmed' }]);
+        expect(out.groupTree).toBe('Sign in (g1) [deferred until after M3]: Welcome\n  Passkeys (g2) [deferred until after M3]: Passkey\nHome (g3) [confirmed]: Home');
         expect(out.screens.filter((s) => s.deferred).map((s) => s.name)).toEqual(['Welcome', 'Passkey']);
+    });
+
+    test('wip groups read [wip] or [wip: note] and flag their screens, children inheriting', () => {
+        const screens = [at('a', 'Welcome', 0, 0, { flowGroupId: 'g1' }), at('b', 'Passkey', 1, 0, { flowGroupId: 'g2' }), at('c', 'Home', 1, 1, { flowGroupId: 'g3' }), at('d', 'Tabs', 2, 1, { flowGroupId: 'g4' })];
+        const out = renderBoard(
+            withGroups(
+                [
+                    { id: 'g1', name: 'Sign in', screenIds: ['a'], box, visible: true, scope: { kind: 'wip', note: 'copy changing' } },
+                    { id: 'g2', name: 'Passkeys', parentId: 'g1', screenIds: ['b'], box, visible: true },
+                    { id: 'g3', name: 'Home', screenIds: ['c'], box, visible: true, scope: { kind: 'wip', note: null } },
+                    { id: 'g4', name: 'Tabs', screenIds: ['d'], box, visible: true, scope: { kind: 'confirmed' } },
+                ],
+                screens,
+            ),
+            10,
+        );
+        expect(out.groupTree).toBe('Sign in (g1) [wip: copy changing]: Welcome\n  Passkeys (g2) [wip: copy changing]: Passkey\nHome (g3) [wip]: Home\nTabs (g4) [confirmed]: Tabs');
+        expect(out.screens.filter((s) => s.wip).map((s) => s.name)).toEqual(['Welcome', 'Passkey', 'Home']);
+        expect(out.screens.filter((s) => s.deferred)).toEqual([]);
     });
 
     test('no groups gives empty output', () => {

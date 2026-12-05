@@ -86,14 +86,14 @@ export type GroupMeta = {
     /** Set on a nested child. One level only. */
     parentId?: string;
     style: GroupStyle;
-    /** Delivery scope: in scope (to be built now) or deferred to a later milestone. Absent: not marked. A child inherits its parent's. */
+    /** Delivery scope: confirmed (design locked), wip (to be reviewed or adjusted) or deferred to a later milestone. Absent: not marked. A child inherits its parent's. */
     scope?: GroupScope;
     /** Where this group's own layout grid starts (cell 0,0) in absolute coordinates; the pitch is the board's. Only on grouped boards. */
     layout?: { originX: number; originY: number };
 };
 
-/** Whether a flow group's designs are being built now or are deferred to a later milestone. */
-export type GroupScope = { kind: 'in-scope' } | { kind: 'deferred'; milestone: string | null; note: string | null };
+/** Where a flow group's designs stand: confirmed (locked, built or building), work in progress, or deferred to a later milestone. Stored `in-scope` reads as confirmed. */
+export type GroupScope = { kind: 'confirmed' } | { kind: 'wip'; note: string | null } | { kind: 'deferred'; milestone: string | null; note: string | null };
 
 export const MILESTONE_MAX = 40;
 
@@ -150,12 +150,16 @@ function parse(raw: string): Record<string, unknown> | null {
     }
 }
 
-/** A stored scope, or null when it is missing or malformed. */
+/** A stored scope, or null when it is missing or malformed. The legacy kind `in-scope` reads as `confirmed`. */
 export function parseScope(v: unknown): GroupScope | null {
     if (!isObj(v)) return null;
-    if (v.kind === 'in-scope') return { kind: 'in-scope' };
-    if (v.kind !== 'deferred') return null;
+    if (v.kind === 'confirmed' || v.kind === 'in-scope') return { kind: 'confirmed' };
+    if (v.kind !== 'deferred' && v.kind !== 'wip') return null;
     const text = (x: unknown): string | null | false => (x === undefined || x === null ? null : isStr(x) ? x : false);
+    if (v.kind === 'wip') {
+        const note = text(v.note);
+        return note === false ? null : { kind: 'wip', note };
+    }
     const milestone = text(v.milestone);
     const note = text(v.note);
     if (milestone === false || note === false) return null;

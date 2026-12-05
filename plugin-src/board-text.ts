@@ -26,8 +26,8 @@ export type BoardScreen = {
     layoutId?: string;
 };
 
-/** `deferred` is present (true) only when the screen's flow group, or its parent, is deferred. */
-export type ScreenStatusRow = { id: string; name: string; col: number; row: number; route: string | null; status: BuildState; verifiedAt: string | null; deferred?: true };
+/** `deferred` / `wip` are present (true) only when the screen's flow group, or its parent, has that scope. */
+export type ScreenStatusRow = { id: string; name: string; col: number; row: number; route: string | null; status: BuildState; verifiedAt: string | null; deferred?: true; wip?: true };
 
 export type BoardArrow = {
     from: string;
@@ -43,7 +43,7 @@ export type BoardGroup = { id: string; name: string; parentId?: string; screenId
 /** `scope` is the effective one (own, else the parent's); absent when neither has one. */
 export type GroupRow = { id: string; name: string; parentId: string | null; screens: string[]; box: Rect; scope?: GroupScope };
 
-const scopeText = (s: GroupScope): string => (s.kind === 'in-scope' ? 'in scope' : s.milestone ? `deferred until after ${s.milestone}` : 'deferred');
+const scopeText = (s: GroupScope): string => (s.kind === 'confirmed' ? 'confirmed' : s.kind === 'wip' ? (s.note ? `wip: ${s.note}` : 'wip') : s.milestone ? `deferred until after ${s.milestone}` : 'deferred');
 
 export type BoardInput = {
     boardId: string;
@@ -101,10 +101,15 @@ function renderGrid(screens: readonly BoardScreen[], cols: number, rows: number,
     return [header, rule, ...body].join('\n');
 }
 
-function statusRows(screens: readonly BoardScreen[], deferredGroups: ReadonlySet<string>): ScreenStatusRow[] {
+/** Ids of the groups whose effective scope is `kind`. */
+function groupsOfKind(rows: readonly GroupRow[], kind: GroupScope['kind']): Set<string> {
+    return new Set(rows.flatMap((r) => (r.scope?.kind === kind ? [r.id] : [])));
+}
+
+function statusRows(screens: readonly BoardScreen[], deferredGroups: ReadonlySet<string>, wipGroups: ReadonlySet<string>): ScreenStatusRow[] {
     return [...screens]
         .sort((a, b) => a.row - b.row || a.col - b.col)
-        .map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? 'not-built', verifiedAt: s.verifiedAt ?? null, ...(s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true as const } : {}) }));
+        .map((s) => ({ id: s.id, name: s.name, col: s.col, row: s.row, route: s.route ?? null, status: s.status ?? 'not-built', verifiedAt: s.verifiedAt ?? null, ...(s.flowGroupId && deferredGroups.has(s.flowGroupId) ? { deferred: true as const } : {}), ...(s.flowGroupId && wipGroups.has(s.flowGroupId) ? { wip: true as const } : {}) }));
 }
 
 function renderGroups(groups: readonly BoardGroup[], screens: readonly BoardScreen[]): { rows: GroupRow[]; tree: string; issues: string[] } {
@@ -208,5 +213,5 @@ export function renderBoard(input: BoardInput, width = 16): BoardDescription {
         return { id: l.id, name: l.name, originX: l.originX, originY: l.originY, cols: c, rows: r, grid: renderGrid(own, c, r, width) };
     });
     const grid = views ? views.filter((v) => v.cols).map((v) => `${v.name} (origin ${v.originX},${v.originY})\n${v.grid}`).join('\n\n') : renderGrid(screens, cols, rows, width);
-    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...(views ? { grids: views } : {}), screens: statusRows(screens, new Set(g.rows.flatMap((r) => (r.scope?.kind === 'deferred' ? [r.id] : [])))), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
+    return { boardId: input.boardId, name: input.name, cols, rows, grid, ...(views ? { grids: views } : {}), screens: statusRows(screens, groupsOfKind(g.rows, 'deferred'), groupsOfKind(g.rows, 'wip')), arrows: lines, groups: g.rows, groupTree: g.tree, issues };
 }

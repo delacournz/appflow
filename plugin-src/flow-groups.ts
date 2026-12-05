@@ -299,7 +299,7 @@ async function paintTag(bar: FrameNode, look: ScopeLook, style: GroupStyle): Pro
     if (label.parent !== pill) pill.appendChild(label);
     put(label, 'fontName', TITLE_FONT);
     put(label, 'fontSize', size);
-    put(label, 'fills', [{ type: 'SOLID', color: hexToRgb(TAG_TEXT) }]);
+    put(label, 'fills', [{ type: 'SOLID', color: hexToRgb(look.tagText) }]);
     put(label, 'textAutoResize', 'WIDTH_AND_HEIGHT');
     if (label.characters !== look.tag) label.characters = look.tag;
     put(label, 'name', look.tag);
@@ -309,8 +309,6 @@ async function paintTag(bar: FrameNode, look: ScopeLook, style: GroupStyle): Pro
     put(label, 'y', Math.round((line - label.height) / 2));
     return width;
 }
-
-const TAG_TEXT = '#1A1A1A';
 
 /** The width a text needs on one line, so a tag after it sits right after the name. Leaves the text at fixed size. */
 function naturalWidth(text: TextNode): number {
