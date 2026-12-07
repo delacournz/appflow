@@ -4,7 +4,7 @@
  * Arrow LINES may cross a box stroke (perpendicular). A stroke or title must never touch an arrow label,
  * and a lane must not run alongside a stroke closer than `GROUP_CLEAR`.
  */
-import { GROUP_CLEAR, GROUP_STROKE, TITLE_LINE_HEIGHT, TITLE_PAD_X, TITLE_PAD_Y, strokeBands } from './flow-group';
+import { GROUP_CLEAR, GROUP_STROKE, TITLE_LABEL_CLEAR, TITLE_LINE_HEIGHT, TITLE_PAD_X, TITLE_PAD_Y, strokeBands } from './flow-group';
 import type { Pt, Rect, Route } from './route';
 
 /**
@@ -50,11 +50,13 @@ export function boxEdges(box: StrokedBox): Edge[] {
     ];
 }
 
-/** Rects a label must not overlap: each box's stroke bands (stroke plus `GROUP_CLEAR` each side) and each title inflated by `GROUP_CLEAR`. */
+export { TITLE_LABEL_CLEAR };
+
+/** Rects a label must not overlap: each box's stroke bands (stroke plus `GROUP_CLEAR` each side) and each title inflated by `TITLE_LABEL_CLEAR`. */
 export function labelObstacles(groups: readonly GroupObstacle[]): Rect[] {
     return groups.flatMap((g) => [
         ...strokeBands(g.box, g.strokeWeight),
-        { x: g.title.x - GROUP_CLEAR, y: g.title.y - GROUP_CLEAR, width: g.title.width + 2 * GROUP_CLEAR, height: g.title.height + 2 * GROUP_CLEAR },
+        { x: g.title.x - TITLE_LABEL_CLEAR, y: g.title.y - TITLE_LABEL_CLEAR, width: g.title.width + 2 * TITLE_LABEL_CLEAR, height: g.title.height + 2 * TITLE_LABEL_CLEAR },
     ]);
 }
 
@@ -131,7 +133,7 @@ export function clearLabel(route: Route, size: LabelSize, obstacles: readonly Re
         const spot = slideOnSegment(a, b, size, from, obstacles);
         if (spot && !obstacles.some((o) => overlapsRect(labelRect(spot, size), o)) && (!best || dist(spot, from) < dist(best, from))) best = spot;
     }
-    return best ? { ok: true, anchor: best, moved: true } : { ok: false, blocked: 'no spot on the arrow keeps its label 48px clear of group box strokes and titles' };
+    return best ? { ok: true, anchor: best, moved: true } : { ok: false, blocked: 'no spot on the arrow keeps its label clear of group box strokes (48px) and titles (16px)' };
 }
 
 export type LabelItem = { id: string; route: Route; anchor: Pt; size: LabelSize };

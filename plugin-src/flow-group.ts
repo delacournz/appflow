@@ -25,6 +25,11 @@ export const GROUP_PAD = 160;
 export const GROUP_STROKE = 12;
 /** Minimum distance from a stroke to any non-member content or arrow label. */
 export const GROUP_CLEAR = 48;
+/**
+ * Gap between an arrow label and a group title bar. Smaller than `GROUP_CLEAR`: a title is a solid filled bar, so a
+ * label beside it reads clearly, and the row gap above a nested group (often under 120px) must still hold a label.
+ */
+export const TITLE_LABEL_CLEAR = 16;
 export const TITLE_SIZE = 96;
 /** Title bar padding around the text (vertical, horizontal). */
 export const TITLE_PAD_Y = 48;
@@ -334,7 +339,8 @@ export type GroupIssue =
 
 /**
  * Everything wrong with a set of fitted groups. Stroke bands (stroke + CLEAR) must miss all content;
- * titles must miss content, other titles and other boxes' bands; unrelated boxes must stay CLEAR apart.
+ * titles must miss content (labels by TITLE_LABEL_CLEAR, the rest by CLEAR), other titles and other boxes' bands;
+ * unrelated boxes must stay CLEAR apart.
  * A child fully inside its declared parent is allowed. Non-member screens may not sit inside a box.
  */
 export function groupConflicts(groups: readonly ConflictGroup[], contents: readonly ConflictContent[]): GroupIssue[] {
@@ -344,6 +350,7 @@ export function groupConflicts(groups: readonly ConflictGroup[], contents: reado
     for (const g of groups) {
         const bands = strokeBands(g.box, g.strokeWeight);
         const titleZone = inflate(g.title, GROUP_CLEAR);
+        const labelTitleZone = inflate(g.title, TITLE_LABEL_CLEAR);
         const family = descendants(g.id);
         for (const c of contents) {
             if (overlapsAny(c.rect, bands) >= 0) {
@@ -356,7 +363,7 @@ export function groupConflicts(groups: readonly ConflictGroup[], contents: reado
             if (c.kind === 'screen' && overlaps(c.rect, g.box) && !(c.ownerGroupId && family.has(c.ownerGroupId))) {
                 issues.push({ kind: 'group-encloses-foreign', groupId: g.id, screenId: c.id });
             }
-            if (overlaps(titleZone, c.rect)) issues.push({ kind: 'title-overlaps', groupId: g.id, withKind: c.kind, withId: c.id });
+            if (overlaps(c.kind === 'label' ? labelTitleZone : titleZone, c.rect)) issues.push({ kind: 'title-overlaps', groupId: g.id, withKind: c.kind, withId: c.id });
         }
         for (const o of groups) {
             if (o.id === g.id) continue;

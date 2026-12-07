@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { GROUP_CLEAR, GROUP_PAD, GROUP_STROKE, fitBox } from './flow-group';
 import { routeArrow, type Pt, type Rect, type Route } from './route';
 import { lintArrows } from './group-lint';
-import { boxEdges, clearLabel, groupRectOf, groupsCrossed, labelObstacles, laneConflicts, ownGroups, screensCrossed, separateLabels, titleHitCount, titleTextRect, type GroupObstacle, type GroupRect } from './route-avoid';
+import { boxEdges, clearLabel, groupRectOf, groupsCrossed, labelObstacles, laneConflicts, ownGroups, screensCrossed, separateLabels, titleHitCount, titleTextRect, TITLE_LABEL_CLEAR, type GroupObstacle, type GroupRect } from './route-avoid';
 import { planRoutes, planRoutesSticky, type Endpoints } from './route-plan';
 import { classifyArrow } from './flowlint';
 
@@ -717,5 +717,23 @@ describe('straight drop into a nested group under its title', () => {
         ]);
         const { plans } = planRoutesSticky(cfg, items, hints);
         for (const p of plans) expect(titleHitCount((p.route as Route).points, [text])).toBe(0);
+    });
+});
+
+describe('label clearance from titles', () => {
+    const g: GroupObstacle = { box: { x: 0, y: 300, width: 1000, height: 800 }, title: { x: 0, y: 128, width: 1000, height: 172 }, strokeWeight: 12 };
+    const label = (y: number) => ({ x: 400, y, width: 200, height: 32 });
+    const hitsAny = (r: Rect) => labelObstacles([g]).some((o) => r.x < o.x + o.width && o.x < r.x + r.width && r.y < o.y + o.height && o.y < r.y + r.height);
+
+    test('a label TITLE_LABEL_CLEAR above a title bar is clear', () => {
+        expect(hitsAny(label(128 - TITLE_LABEL_CLEAR - 32))).toBe(false);
+    });
+
+    test('a label closer than TITLE_LABEL_CLEAR to a title bar is blocked', () => {
+        expect(hitsAny(label(128 - TITLE_LABEL_CLEAR - 31))).toBe(true);
+    });
+
+    test('box strokes keep the full GROUP_CLEAR', () => {
+        expect(hitsAny({ x: 400, y: 300 + 12 + GROUP_CLEAR - 1, width: 200, height: 32 })).toBe(true);
     });
 });

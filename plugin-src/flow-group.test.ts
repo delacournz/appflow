@@ -13,6 +13,7 @@ import {
     strokeBands,
     defaultMetrics,
     titleLineOf,
+    TITLE_LABEL_CLEAR,
     TITLE_PAD_Y,
     titleHeightOf,
     TITLE_SIZE,
@@ -290,6 +291,17 @@ describe('groupConflicts', () => {
         const label: ConflictContent = { kind: 'label', id: 'l1', rect: { x: 990, y: 300, width: 60, height: 20 } };
         const issues = groupConflicts([A], [label]);
         expect(issues).toEqual([{ kind: 'group-crosses-label', groupId: 'A', labelId: 'l1' }]);
+    });
+    test('title-overlaps: a label TITLE_LABEL_CLEAR above a title is fine, one closer is flagged', () => {
+        const top = A.title.y;
+        const clear: ConflictContent = { kind: 'label', id: 'l2', rect: { x: 400, y: top - TITLE_LABEL_CLEAR - 32, width: 200, height: 32 } };
+        const close: ConflictContent = { kind: 'label', id: 'l3', rect: { x: 400, y: top - TITLE_LABEL_CLEAR - 31, width: 200, height: 32 } };
+        expect(groupConflicts([A], [clear]).filter((i) => i.kind === 'title-overlaps')).toEqual([]);
+        expect(groupConflicts([A], [close]).map((i) => i.kind)).toContain('title-overlaps');
+    });
+    test('title-overlaps: a screen keeps the full GROUP_CLEAR from a title', () => {
+        const near: ConflictContent = { kind: 'route', id: 'r2', rect: { x: 400, y: A.title.y - GROUP_CLEAR - 27, width: 200, height: 28 } };
+        expect(groupConflicts([A], [near]).map((i) => i.kind)).toContain('title-overlaps');
     });
     test('group-overlaps-group: partial overlap', () => {
         const B = group('B', { x: 800, y: 300, width: 1000, height: 800 });

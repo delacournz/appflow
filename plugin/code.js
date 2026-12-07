@@ -2023,6 +2023,7 @@ ${logs.join(`
   var GROUP_PAD = 160;
   var GROUP_STROKE = 12;
   var GROUP_CLEAR = 48;
+  var TITLE_LABEL_CLEAR = 16;
   var TITLE_SIZE = 96;
   var TITLE_PAD_Y = 48;
   var TITLE_PAD_X = 64;
@@ -2228,6 +2229,7 @@ ${logs.join(`
     for (const g of groups) {
       const bands = strokeBands(g.box, g.strokeWeight);
       const titleZone = inflate(g.title, GROUP_CLEAR);
+      const labelTitleZone = inflate(g.title, TITLE_LABEL_CLEAR);
       const family = descendants(g.id);
       for (const c of contents) {
         if (overlapsAny(c.rect, bands) >= 0) {
@@ -2236,7 +2238,7 @@ ${logs.join(`
         if (c.kind === "screen" && overlaps2(c.rect, g.box) && !(c.ownerGroupId && family.has(c.ownerGroupId))) {
           issues.push({ kind: "group-encloses-foreign", groupId: g.id, screenId: c.id });
         }
-        if (overlaps2(titleZone, c.rect))
+        if (overlaps2(c.kind === "label" ? labelTitleZone : titleZone, c.rect))
           issues.push({ kind: "title-overlaps", groupId: g.id, withKind: c.kind, withId: c.id });
       }
       for (const o of groups) {
@@ -4686,7 +4688,7 @@ ${logs.join(`
   function labelObstacles(groups) {
     return groups.flatMap((g) => [
       ...strokeBands(g.box, g.strokeWeight),
-      { x: g.title.x - GROUP_CLEAR, y: g.title.y - GROUP_CLEAR, width: g.title.width + 2 * GROUP_CLEAR, height: g.title.height + 2 * GROUP_CLEAR }
+      { x: g.title.x - TITLE_LABEL_CLEAR, y: g.title.y - TITLE_LABEL_CLEAR, width: g.title.width + 2 * TITLE_LABEL_CLEAR, height: g.title.height + 2 * TITLE_LABEL_CLEAR }
     ]);
   }
   function laneConflicts(points, edges) {
@@ -4756,7 +4758,7 @@ ${logs.join(`
       if (spot && !obstacles.some((o) => overlapsRect(labelRect(spot, size), o)) && (!best || dist(spot, from) < dist(best, from)))
         best = spot;
     }
-    return best ? { ok: true, anchor: best, moved: true } : { ok: false, blocked: "no spot on the arrow keeps its label 48px clear of group box strokes and titles" };
+    return best ? { ok: true, anchor: best, moved: true } : { ok: false, blocked: "no spot on the arrow keeps its label clear of group box strokes (48px) and titles (16px)" };
   }
   var LABEL_PAD = 8;
   var inflate2 = (r, by) => ({ x: r.x - by, y: r.y - by, width: r.width + 2 * by, height: r.height + 2 * by });
@@ -10384,7 +10386,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "181af391", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "c19c3d4b", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10392,7 +10394,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"181af391"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"c19c3d4b"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }
