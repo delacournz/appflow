@@ -5700,6 +5700,42 @@ ${logs.join(`
           routes[i] = { ...r, points, labelAnchor: { x: (fx + p1.x) / 2, y }, lead: 2, ...r.trunkFrom !== undefined ? { trunkFrom: r.trunkFrom + 2 } : {} };
         });
       }
+      forkBottomStarts(routes, items, members, grp);
+    }
+  }
+  function forkBottomStarts(routes, items, members, grp) {
+    const drop = (i) => {
+      const r = routes[i];
+      if (!r.ok || r.points.length < 4)
+        return null;
+      const [p0, p1, p2, p3] = r.points;
+      if (p1.x !== p0.x || p1.y <= p0.y || p2.y !== p1.y || p2.x === p1.x || p3.x !== p2.x || p3.y <= p2.y)
+        return null;
+      return { dir: p2.x < p1.x ? -1 : 1, reach: Math.abs(p2.x - p1.x) };
+    };
+    for (const dir of [-1, 1]) {
+      const list = members.filter((i) => drop(i)?.dir === dir).sort((a, b) => (drop(b)?.reach ?? 0) - (drop(a)?.reach ?? 0));
+      if (list.length < 2)
+        continue;
+      list.forEach((i, rank) => {
+        const r = routes[i];
+        if (rank === 0) {
+          const [, q1, q2] = r.points;
+          routes[i] = { ...r, labelAnchor: { x: (q1.x + q2.x) / 2, y: q1.y } };
+          return;
+        }
+        const { source } = items[i].ends;
+        const [p0, p1, p2, p3] = r.points;
+        const x = p0.x - dir * LANE_STEP * rank;
+        const y = p1.y + FORK_ROW * rank;
+        if (x < source.x + EDGE_MARGIN || x > right4(source) - EDGE_MARGIN || p3.y - y < EDGE_MARGIN)
+          return;
+        const points = [{ x, y: p0.y }, { x, y }, { x: p2.x, y }, ...r.points.slice(3)];
+        const own = grp.owns[i];
+        if (grp.groups.length && groupsCrossed(points, grp.groups, own) > groupsCrossed(r.points, grp.groups, own))
+          return;
+        routes[i] = { ...r, points, dot: { ...r.dot, x }, labelAnchor: { x: (x + p2.x) / 2, y } };
+      });
     }
   }
   var right4 = (r) => r.x + r.width;
@@ -10348,7 +10384,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "0be231a0", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "181af391", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10356,7 +10392,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"0be231a0"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"181af391"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }

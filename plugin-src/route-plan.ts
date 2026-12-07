@@ -222,6 +222,45 @@ function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], 
                 routes[i] = { ...r, points, labelAnchor: { x: (fx + p1.x) / 2, y }, lead: 2, ...(r.trunkFrom !== undefined ? { trunkFrom: r.trunkFrom + 2 } : {}) };
             });
         }
+        forkBottomStarts(routes, items, members, grp);
+    }
+}
+
+/**
+ * Bottom-exit arrows that leave one dot (a drop, then a run along the row gap, then a lane) would share both the drop and
+ * the run. The arrow whose lane is furthest out keeps the dot and the top row. Each one further in moves its dot
+ * `LANE_STEP` away from the turn and its run `FORK_ROW` lower, so the branches nest without crossing. Every forked
+ * arrow puts its label on its own run, so the labels sit a row apart. A move that would leave the source's bottom edge,
+ * reach the lane's next turn, or cross more groups is skipped. Mutates `routes`.
+ */
+function forkBottomStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], members: readonly number[], grp: GroupCtx): void {
+    const drop = (i: number): { dir: 1 | -1; reach: number } | null => {
+        const r = routes[i] as Routed;
+        if (!r.ok || r.points.length < 4) return null;
+        const [p0, p1, p2, p3] = r.points as [Pt, Pt, Pt, Pt];
+        if (p1.x !== p0.x || p1.y <= p0.y || p2.y !== p1.y || p2.x === p1.x || p3.x !== p2.x || p3.y <= p2.y) return null;
+        return { dir: p2.x < p1.x ? -1 : 1, reach: Math.abs(p2.x - p1.x) };
+    };
+    for (const dir of [-1, 1] as const) {
+        const list = members.filter((i) => drop(i)?.dir === dir).sort((a, b) => (drop(b)?.reach ?? 0) - (drop(a)?.reach ?? 0));
+        if (list.length < 2) continue;
+        list.forEach((i, rank) => {
+            const r = routes[i] as Extract<Routed, { ok: true }>;
+            if (rank === 0) {
+                const [, q1, q2] = r.points as [Pt, Pt, Pt];
+                routes[i] = { ...r, labelAnchor: { x: (q1.x + q2.x) / 2, y: q1.y } };
+                return;
+            }
+            const { source } = (items[i] as (typeof items)[number]).ends;
+            const [p0, p1, p2, p3] = r.points as [Pt, Pt, Pt, Pt];
+            const x = p0.x - dir * LANE_STEP * rank;
+            const y = p1.y + FORK_ROW * rank;
+            if (x < source.x + EDGE_MARGIN || x > right(source) - EDGE_MARGIN || p3.y - y < EDGE_MARGIN) return;
+            const points: Pt[] = [{ x, y: p0.y }, { x, y }, { x: p2.x, y }, ...r.points.slice(3)];
+            const own = grp.owns[i] as ReadonlySet<number>;
+            if (grp.groups.length && groupsCrossed(points, grp.groups, own) > groupsCrossed(r.points, grp.groups, own)) return;
+            routes[i] = { ...r, points, dot: { ...r.dot, x }, labelAnchor: { x: (x + p2.x) / 2, y } };
+        });
     }
 }
 

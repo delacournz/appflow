@@ -4,7 +4,7 @@ import { GROUP_CLEAR, GROUP_PAD, GROUP_STROKE, fitBox } from './flow-group';
 import { routeArrow, type Pt, type Rect, type Route } from './route';
 import { lintArrows } from './group-lint';
 import { boxEdges, clearLabel, groupRectOf, groupsCrossed, labelObstacles, laneConflicts, ownGroups, screensCrossed, separateLabels, titleHitCount, titleTextRect, type GroupObstacle, type GroupRect } from './route-avoid';
-import { planRoutes, type Endpoints } from './route-plan';
+import { planRoutes, planRoutesSticky, type Endpoints } from './route-plan';
 import { classifyArrow } from './flowlint';
 
 const EDGE = GROUP_PAD + GROUP_STROKE;
@@ -664,5 +664,58 @@ describe('same-column arrows past a screen in between', () => {
         const out = only(plan([['down', s, t]], [s, t, wall]));
         expect(screensCrossed((out.route as Route).points, [wall], [s, t])).toBeGreaterThan(0);
         expect(out.warning).toContain('crosses a screen');
+    });
+});
+
+describe('straight drop into a nested group under its title', () => {
+    const activity: Rect = { x: 10829.5, y: 2624, width: W, height: H };
+    const list: Rect = { x: 10829.5, y: 4036, width: W, height: H };
+    const child: GroupObstacle = { box: { x: 10657.5, y: 3764, width: 1437, height: 3520 }, title: { x: 10657.5, y: 3592, width: 1437, height: 172 }, strokeWeight: 12, titleChars: 29 };
+    const parent: GroupObstacle = { box: { x: 9257.5, y: 2452, width: 4200, height: 5200 }, title: { x: 9257.5, y: 2280, width: 4200, height: 172 }, strokeWeight: 12, titleChars: 14 };
+    const pay: Rect = { x: 10129.5, y: 2624, width: W, height: H };
+
+    test('a tab root straight above a child group leaves the title text alone', () => {
+        const text = titleTextRect(child) as Rect;
+        const groups = [child, parent];
+        const plans = planRoutes(
+            { gutter: 700 - W, limits: [undefined], titles: groups.flatMap((g) => titleTextRect(g) ?? []), boxes: groups.map((g) => ({ ...g.box, strokeWeight: 12 })), screens: [activity, list, pay], rowGap: 1112 - H, groups: groups.map((g) => ({ box: g.box, title: g.title })) },
+            [{ id: 'has-items', ends: ends(activity, list) }],
+        );
+        const r = (plans[0] as (typeof plans)[number]).route as Route;
+        expect(titleHitCount(r.points, [text])).toBe(0);
+        expect(r.points.at(-1)?.y).toBeLessThanOrEqual(list.y + H);
+        const issues = lintArrows([{ id: 'a', points: r.points, label: null, from: 'act', to: 'list' }], [{ id: 'g', text }], [{ id: 'act', rect: activity }, { id: 'list', rect: list }, { id: 'pay', rect: pay }]).issues;
+        expect(issues).toEqual([]);
+    });
+
+    test('with a second arrow from the same tab root to a screen further down, neither crosses the title text', () => {
+        const empty: Rect = { x: 10829.5, y: 6260, width: W, height: H };
+        const failed: Rect = { x: 10829.5, y: 5148, width: W, height: H };
+        const text = titleTextRect(child) as Rect;
+        const groups = [child, parent];
+        const screens = [activity, list, pay, failed, empty];
+        const plans = planRoutes(
+            { gutter: 700 - W, limits: [undefined, undefined], titles: groups.flatMap((g) => titleTextRect(g) ?? []), boxes: groups.map((g) => ({ ...g.box, strokeWeight: 12 })), screens, rowGap: 1112 - H, groups: groups.map((g) => ({ box: g.box, title: g.title })) },
+            [{ id: 'has-items', ends: ends(activity, list) }, { id: 'empty', ends: ends(activity, empty) }],
+        );
+        const labelAt = (a: Pt) => ({ x: a.x - 130, y: a.y - 16, width: 260, height: 32 });
+        const shapes = plans.map((p) => ({ id: p.id, points: (p.route as Route).points, label: labelAt((p.route as Route).labelAnchor), from: 'act', to: p.id === 'empty' ? 'empty' : 'list' }));
+        for (const sh of shapes) expect(titleHitCount(sh.points, [text])).toBe(0);
+        const issues = lintArrows(shapes, [{ id: 'g', text }], [{ id: 'act', rect: activity }, { id: 'list', rect: list }, { id: 'pay', rect: pay }, { id: 'failed', rect: failed }, { id: 'empty', rect: empty }]).issues;
+        expect(issues.filter((i) => i.kind !== 'shared-start')).toEqual([]);
+    });
+    test('a drawn straight line through the title text is not kept when the arrows are redrawn', () => {
+        const empty: Rect = { x: 10829.5, y: 6260, width: W, height: H };
+        const failed: Rect = { x: 10829.5, y: 5148, width: W, height: H };
+        const text = titleTextRect(child) as Rect;
+        const groups = [child, parent];
+        const cfg = { gutter: 700 - W, limits: [undefined, undefined], titles: groups.flatMap((g) => titleTextRect(g) ?? []), boxes: groups.map((g) => ({ ...g.box, strokeWeight: 12 })), screens: [activity, list, pay, failed, empty], rowGap: 1112 - H, groups: groups.map((g) => ({ box: g.box, title: g.title })) };
+        const items = [{ id: 'has-items', ends: ends(activity, list) }, { id: 'empty', ends: ends(activity, empty) }];
+        const hints = new Map([
+            ['has-items', { points: [{ x: 11193.5, y: 3476 }, { x: 11193.5, y: 4036 }], dot: { x: 11193.5, y: 3476 } }],
+            ['empty', { points: [{ x: 11026, y: 3476 }, { x: 11026, y: 3536 }, { x: 10676, y: 3536 }, { x: 10676, y: 6686 }, { x: 10829.5, y: 6686 }], dot: { x: 11026, y: 3476 } }],
+        ]);
+        const { plans } = planRoutesSticky(cfg, items, hints);
+        for (const p of plans) expect(titleHitCount((p.route as Route).points, [text])).toBe(0);
     });
 });
