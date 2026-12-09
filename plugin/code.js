@@ -2019,6 +2019,54 @@ ${logs.join(`
     return { kind: "repair", pitch };
   }
 
+  // plugin-src/group-tree.ts
+  function ancestorsOf(nodes, id) {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const out = [];
+    const seen = new Set([id]);
+    for (let up = byId.get(id)?.parentId;up && !seen.has(up); up = byId.get(up)?.parentId) {
+      out.push(up);
+      seen.add(up);
+    }
+    return out;
+  }
+  function descendantsOf(nodes, id) {
+    const out = [];
+    const seen = new Set([id]);
+    for (let frontier = [id];frontier.length; ) {
+      const next = [];
+      for (const n of nodes) {
+        if (n.parentId && frontier.includes(n.parentId) && !seen.has(n.id)) {
+          seen.add(n.id);
+          out.push(n.id);
+          next.push(n.id);
+        }
+      }
+      frontier = next;
+    }
+    return out;
+  }
+  var depthOf = (nodes, id) => ancestorsOf(nodes, id).length;
+  function inCycle(nodes, id) {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const seen = new Set([id]);
+    for (let up = byId.get(id)?.parentId;up; up = byId.get(up)?.parentId) {
+      if (up === id)
+        return true;
+      if (seen.has(up))
+        return false;
+      seen.add(up);
+    }
+    return false;
+  }
+  var wouldCycle = (nodes, id, parentId) => parentId === id || descendantsOf(nodes, id).includes(parentId);
+  function orderParentsFirst(nodes) {
+    return nodes.map((n, i) => ({ n, i, d: depthOf(nodes, n.id) })).sort((a, b) => a.d - b.d || a.i - b.i).map((x) => x.n);
+  }
+  function orderDeepestFirst(nodes) {
+    return nodes.map((n, i) => ({ n, i, d: depthOf(nodes, n.id) })).sort((a, b) => b.d - a.d || a.i - b.i).map((x) => x.n);
+  }
+
   // plugin-src/flow-group.ts
   var GROUP_PAD = 160;
   var GROUP_STROKE = 12;
@@ -2030,13 +2078,14 @@ ${logs.join(`
   var TITLE_FILL = "#2C2C2C";
   var TITLE_COLOR = "#FFFFFF";
   var CHILD_TITLE_SCALE = 0.66;
+  var TITLE_SIZE_FLOOR = 48;
   var TITLE_LINE_HEIGHT = 1.2;
   var FRAME_TITLE_CLEAR = 28;
   var ROUTE_TOP = ROUTE_ABOVE + FRAME_TITLE_CLEAR;
-  var defaultMetrics = (nested = false) => ({
+  var defaultMetrics = (depth = 0) => ({
     padding: GROUP_PAD,
     strokeWeight: GROUP_STROKE,
-    titleSize: nested ? Math.round(TITLE_SIZE * CHILD_TITLE_SCALE) : TITLE_SIZE
+    titleSize: depth <= 0 ? TITLE_SIZE : Math.max(TITLE_SIZE_FLOOR, Math.round(TITLE_SIZE * CHILD_TITLE_SCALE ** depth))
   });
   var titleLineOf = (size) => Math.ceil(size * TITLE_LINE_HEIGHT);
   var titleHeightOf = (size) => titleLineOf(size) + 2 * TITLE_PAD_Y;
@@ -2057,6 +2106,16 @@ ${logs.join(`
     const height = titleHeightOf(metrics.titleSize);
     const title = { x: box.x, y: box.y - height, width: box.width, height };
     return { box, title };
+  }
+  function fitTree(groups, membersOf) {
+    const out = new Map;
+    for (const g of orderDeepestFirst(groups)) {
+      const members = membersOf(g.id);
+      const inner = groups.flatMap((k) => k.parentId === g.id && out.has(k.id) ? [out.get(k.id)] : []);
+      if (members.length || inner.length)
+        out.set(g.id, fitBox(members, inner, g.metrics));
+    }
+    return out;
   }
   function strokeBands(box, stroke = GROUP_STROKE) {
     const t = stroke + 2 * GROUP_CLEAR;
@@ -2090,14 +2149,15 @@ ${logs.join(`
     const { groups, ungrouped, base, laneBand } = input;
     const ranges = new Map;
     for (const g of groups) {
-      const own = [...g.cells, ...groups.filter((k) => k.parentId === g.id).flatMap((k) => k.cells)];
+      const kin = new Set(descendantsOf(groups, g.id));
+      const own = [...g.cells, ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.cells)];
       const r = rangeOf(own);
       if (r)
         ranges.set(g.id, r);
     }
     const ungroupedKeys = new Set(ungrouped.map((c) => `${c.col},${c.row}`));
     const ranged = groups.filter((g) => ranges.has(g.id));
-    const chainAt = (col, row) => ranged.filter((g) => inRange(ranges.get(g.id), col, row)).sort((a, b) => Number(!!a.parentId) - Number(!!b.parentId));
+    const chainAt = (col, row) => ranged.filter((g) => inRange(ranges.get(g.id), col, row)).sort((a, b) => depthOf(groups, a.id) - depthOf(groups, b.id));
     const occupied = (col, row, chain) => chain.length > 0 || ungroupedKeys.has(`${col},${row}`);
     const allRanges = [...ranges.values()];
     const cols = [...allRanges.flatMap((r) => [r.c0, r.c1]), ...ungrouped.map((c) => c.col)];
@@ -2105,7 +2165,7 @@ ${logs.join(`
     if (!cols.length)
       return { extras: { colExtra: [], rowExtra: [] }, need: { col: 0, row: 0 } };
     const [minC, maxC, minR, maxR] = [Math.min(...cols), Math.max(...cols), Math.min(...rows), Math.max(...rows)];
-    const metricsOf = (g) => g.metrics ?? defaultMetrics(!!g.parentId);
+    const metricsOf = (g) => g.metrics ?? defaultMetrics(depthOf(groups, g.id));
     const titleOf = (g) => titleHeightOf(metricsOf(g).titleSize);
     const needed = (a, b, vertical) => {
       const ids = (xs) => new Set(xs.map((g) => g.id));
@@ -2225,7 +2285,7 @@ ${logs.join(`
   }
   function groupConflicts(groups, contents) {
     const issues = [];
-    const descendants = (id) => new Set([id, ...groups.filter((g) => g.parentId === id).map((g) => g.id)]);
+    const descendants = (id) => new Set([id, ...descendantsOf(groups, id)]);
     for (const g of groups) {
       const bands = strokeBands(g.box, g.strokeWeight);
       const titleZone = inflate(g.title, GROUP_CLEAR);
@@ -2253,7 +2313,7 @@ ${logs.join(`
     for (let i = 0;i < groups.length; i++) {
       for (let j = i + 1;j < groups.length; j++) {
         const [a, b] = [groups[i], groups[j]];
-        const child = a.parentId === b.id ? a : b.parentId === a.id ? b : null;
+        const child = ancestorsOf(groups, a.id).includes(b.id) ? a : ancestorsOf(groups, b.id).includes(a.id) ? b : null;
         const parent = child === a ? b : a;
         const bad = child ? overlaps2(child.box, parent.box) && !contains(parent.box, child.box) : overlaps2(inflate(a.box, GROUP_CLEAR), b.box);
         if (bad)
@@ -2273,8 +2333,8 @@ ${logs.join(`
         issues.push({ kind: "parent-missing", groupId: g.id, parentId: g.parentId });
         continue;
       }
-      if (parent.parentId)
-        issues.push({ kind: "nesting-too-deep", groupId: g.id });
+      if (inCycle(groups, g.id))
+        issues.push({ kind: "nesting-cycle", groupId: g.id });
       if (!contains(parent.box, g.box))
         issues.push({ kind: "child-outside-parent", groupId: g.id, parentId: parent.id });
     }
@@ -2298,15 +2358,14 @@ ${logs.join(`
     if (req.parentId) {
       if (!parent)
         return { ok: false, error: `No parent flow group ${req.parentId}.` };
-      if (parent.parentId)
-        return { ok: false, error: `Nesting is one level: "${parent.name}" (${parent.id}) is already a child.` };
     }
+    const lineage = new Set(parent ? [parent.id, ...ancestorsOf(existing, parent.id)] : []);
     const takeFromParent = [];
     for (const id of ids) {
       const owner = ownerOf2(existing, id);
       if (!owner)
         continue;
-      if (parent && owner.id === parent.id)
+      if (lineage.has(owner.id))
         takeFromParent.push(id);
       else
         return { ok: false, error: `${id} is already in "${owner.name}" (${owner.id}). Remove it there first.` };
@@ -2329,10 +2388,8 @@ ${logs.join(`
         return { ok: false, error: `No parent flow group ${req.parentId}.` };
       if (parent.id === group.id)
         return { ok: false, error: "A flow group cannot be its own parent." };
-      if (parent.parentId)
-        return { ok: false, error: `Nesting is one level: "${parent.name}" (${parent.id}) is already a child.` };
-      if (existing.some((k) => k.parentId === group.id))
-        return { ok: false, error: `Nesting is one level: "${group.name}" has children, so it cannot become a child.` };
+      if (wouldCycle(existing, group.id, parent.id))
+        return { ok: false, error: `"${parent.name}" (${parent.id}) is a descendant of "${group.name}", so it cannot be its parent.` };
       parentId = parent.id;
     }
     const remove = unique(req.remove ?? []);
@@ -2343,12 +2400,13 @@ ${logs.join(`
     const unknown = add.filter((id) => !onBoard.has(id));
     if (unknown.length)
       return { ok: false, error: `Not screens on this board: ${unknown.join(", ")}.` };
+    const lineage = new Set(parentId ? [parentId, ...ancestorsOf(existing, parentId)] : []);
     const takeFromParent = [];
     for (const id of add) {
       const owner = ownerOf2(existing, id);
       if (!owner || owner.id === group.id)
         continue;
-      if (parentId && owner.id === parentId)
+      if (lineage.has(owner.id))
         takeFromParent.push(id);
       else
         return { ok: false, error: `${id} is already in "${owner.name}" (${owner.id}). Remove it there first.` };
@@ -2363,7 +2421,7 @@ ${logs.join(`
     const group = existing.find((g) => g.id === groupId);
     if (!group)
       return { ok: false, error: `No flow group ${groupId}.` };
-    return { ok: true, screenIds: [...group.screenIds], promote: existing.filter((k) => k.parentId === groupId).map((k) => k.id) };
+    return { ok: true, screenIds: [...group.screenIds], promote: existing.filter((k) => k.parentId === groupId).map((k) => k.id), newParentId: group.parentId };
   }
   function planAssign(existing, screenId, target) {
     if (target !== null && !existing.some((g) => g.id === target))
@@ -2415,6 +2473,7 @@ ${logs.join(`
     const claimed = new Set;
     const owner = new Map;
     const changed = new Set;
+    const resolved = new Map;
     const out = groups.map((g) => {
       const screenIds = unique(g.screenIds).filter((id) => {
         if (!present.has(id) || claimed.has(id))
@@ -2424,7 +2483,10 @@ ${logs.join(`
         return true;
       });
       const parent = g.parentId ? byId.get(g.parentId) : undefined;
-      const parentId = parent && !parent.parentId && parent.id !== g.id ? g.parentId : undefined;
+      const loops = !!parent && (parent.id === g.id || wouldCycle([...resolved].map(([id, parentId]) => ({ id, parentId })), g.id, parent.id));
+      const parentId = parent && !loops ? g.parentId : undefined;
+      if (parentId)
+        resolved.set(g.id, parentId);
       if (screenIds.length !== g.screenIds.length || parentId !== g.parentId)
         changed.add(g.id);
       return { id: g.id, name: g.name, screenIds, ...parentId ? { parentId } : {}, ...g.style ? { style: g.style } : {} };
@@ -2502,7 +2564,7 @@ ${logs.join(`
     const n = parseInt(m[1], 16);
     return { r: (n >> 16 & 255) / 255, g: (n >> 8 & 255) / 255, b: (n & 255) / 255 };
   }
-  function groupRectsIn(kids, depth = 3) {
+  function groupRectsIn(kids, depth = 64) {
     const out = [];
     for (const k of kids) {
       if (k.type === "RECTANGLE")
@@ -2513,9 +2575,7 @@ ${logs.join(`
     return out;
   }
   function wrapPlan(groups) {
-    const kids = groups.filter((g) => g.parentId);
-    const tops = groups.filter((g) => !g.parentId);
-    return [...kids.map((k) => ({ id: k.id, childIds: [] })), ...tops.map((t) => ({ id: t.id, childIds: kids.filter((k) => k.parentId === t.id).map((k) => k.id) }))];
+    return orderDeepestFirst(groups).map((g) => ({ id: g.id, childIds: groups.filter((k) => k.parentId === g.id).map((k) => k.id) }));
   }
   var wrapperName = (name) => `Flow group · ${name}`;
   var holderName = (boardName) => `Flow groups · ${boardName}`;
@@ -2524,7 +2584,8 @@ ${logs.join(`
   function internalArrowRects(groups, arrows) {
     const out = new Map;
     for (const g of groups) {
-      const family = new Set([...g.screenIds, ...groups.filter((k) => k.parentId === g.id).flatMap((k) => k.screenIds)]);
+      const kin = new Set(descendantsOf(groups, g.id));
+      const family = new Set([...g.screenIds, ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.screenIds)]);
       const rects = arrows.filter((a) => family.has(a.from) && family.has(a.to)).flatMap((a) => [...a.rects]);
       if (rects.length)
         out.set(g.id, rects);
@@ -2901,20 +2962,7 @@ ${logs.join(`
       });
       const inside = internalArrowRects(recs, arrowRects);
       const membersOf = (g) => [...g.screenIds.flatMap((id) => contents.has(id) ? [moveRect(contents.get(id), shiftOf(id))] : []), ...inside.get(g.id) ?? []];
-      const out = new Map;
-      const kids = groups.filter((g) => g.parentId);
-      for (const g of kids) {
-        const m = membersOf(g);
-        if (m.length)
-          out.set(g.id, fitBox(m, [], g.metrics));
-      }
-      for (const g of groups.filter((x) => !x.parentId)) {
-        const m = membersOf(g);
-        const inner = kids.flatMap((k) => k.parentId === g.id && out.has(k.id) ? [out.get(k.id)] : []);
-        if (m.length || inner.length)
-          out.set(g.id, fitBox(m, inner, g.metrics));
-      }
-      return out;
+      return fitTree(groups.map((g) => ({ id: g.id, ...g.parentId ? { parentId: g.parentId } : {}, metrics: g.metrics })), (id) => membersOf(groups.find((g) => g.id === id)));
     };
     let boxes = fit();
     const placesOf = () => groups.flatMap((g) => {
@@ -2974,14 +3022,15 @@ ${logs.join(`
     const [ac, bc, ar, br] = [span(a, "col"), span(b, "col"), span(a, "row"), span(b, "row")];
     return ac[0] <= bc[1] && bc[0] <= ac[1] && ar[0] <= br[1] && br[0] <= ar[1];
   };
-  var wanted = (a, b) => {
+  var wanted = (a, b, tree) => {
     if (!a.grouped && !b.grouped)
       return null;
-    if (a.parentId === b.id || b.parentId === a.id)
+    if (ancestorsOf(tree, a.id).includes(b.id) || ancestorsOf(tree, b.id).includes(a.id))
       return null;
     return a.grouped && b.grouped ? GROUP_GAP : CONTENT_GAP;
   };
   function gapDeficits(blocks) {
+    const tree = blocks.map((b) => ({ id: b.id, ...b.parentId ? { parentId: b.parentId } : {} }));
     const need = new Map;
     const uniform = { col: 0, row: 0 };
     const raise = (axis, at, from, to, px) => {
@@ -2993,7 +3042,7 @@ ${logs.join(`
     for (let i = 0;i < blocks.length; i++) {
       for (let j = i + 1;j < blocks.length; j++) {
         const [a, b] = [blocks[i], blocks[j]];
-        const gap = wanted(a, b);
+        const gap = wanted(a, b, tree);
         if (gap === null || !a.cells.length || !b.cells.length)
           continue;
         if (interleaved(a.cells, b.cells))
@@ -3110,7 +3159,14 @@ ${logs.join(`
   function effectiveScope(group, byId) {
     if (group.scope)
       return group.scope;
-    return group.parentId ? byId.get(group.parentId)?.scope : undefined;
+    const seen = new Set;
+    for (let up = group.parentId;up && !seen.has(up); up = byId.get(up)?.parentId) {
+      seen.add(up);
+      const scope = byId.get(up)?.scope;
+      if (scope)
+        return scope;
+    }
+    return;
   }
   function deferredGroupIds(groups) {
     const byId = new Map(groups.map((g) => [g.id, g]));
@@ -3149,7 +3205,9 @@ ${logs.join(`
   var TITLE_FONT = { family: "Inter", style: "Bold" };
   var recOf = (g) => ({ id: g.id, name: g.meta.name, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, style: g.meta.style });
   var metricsOf = (style) => ({ padding: style.padding, strokeWeight: style.strokeWeight, titleSize: style.titleSize });
-  var defaultStyle = (nested) => ({ color: "#FFFFFF", titleFill: TITLE_FILL, titleColor: TITLE_COLOR, ...defaultMetrics(nested) });
+  var defaultStyle = (depth) => ({ color: "#FFFFFF", titleFill: TITLE_FILL, titleColor: TITLE_COLOR, ...defaultMetrics(depth) });
+  var lineageOf = (recs, parentId) => parentId ? [parentId, ...ancestorsOf(recs, parentId)] : [];
+  var depthUnder = (recs, parentId) => parentId ? depthOf(recs, parentId) + 1 : 0;
   var boardNameOf = (board) => board.node.name.replace(/^Board background\s*·\s*/, "");
   function findHolder(board) {
     const parent = board.node.parent;
@@ -3514,13 +3572,12 @@ ${logs.join(`
       dirty?.screens.add(id);
     await snapBadges(screens, dirty ? dirty.screens : null);
     const { prints, fitted } = await measureBoxes(board, groups, screens);
-    const children = groups.filter((g) => g.meta.parentId);
-    const tops = groups.filter((g) => !g.meta.parentId);
+    const parentsFirst = orderParentsFirst(groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, g }))).map((x) => x.g);
     const emptyGroups = [];
     const boxes = [];
     const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
     const painted = [];
-    for (const g of [...tops, ...children]) {
+    for (const g of parentsFirst) {
       const fit = fitted.get(g.id);
       if (!fit) {
         if (g.rect.visible)
@@ -3542,7 +3599,7 @@ ${logs.join(`
     const wrapped = groups.filter((g) => fitted.has(g.id));
     wrapGroups(layer, wrapped);
     if (!wrappersIntact(layer, wrapped)) {
-      for (const g of [...tops, ...children]) {
+      for (const g of parentsFirst) {
         if (!fitted.has(g.id))
           continue;
         layer.appendChild(g.rect);
@@ -3571,7 +3628,11 @@ ${logs.join(`
     const issues = groupConflicts(conflictGroups, contents);
     const nesting = validateNesting(conflictGroups);
     const extent = unionRect(boxes.flatMap((b) => [b.box, b.title]));
-    const familyOf = (id) => [...groups.find((g) => g.id === id)?.meta.screenIds ?? [], ...groups.filter((k) => k.meta.parentId === id).flatMap((k) => k.meta.screenIds)];
+    const recs = groups.map(recOf);
+    const familyOf = (id) => {
+      const kin = new Set(descendantsOf(recs, id));
+      return [...groups.find((g) => g.id === id)?.meta.screenIds ?? [], ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.meta.screenIds)];
+    };
     const cellOfId = new Map(cells.map((c) => [c.id, { col: c.col, row: c.row }]));
     const blocks = [
       ...boxes.map((b) => ({
@@ -3611,20 +3672,7 @@ ${logs.join(`
       }),
       ...inside.get(g.id) ?? []
     ];
-    const fitted = new Map;
-    const children = groups.filter((g) => g.meta.parentId);
-    const tops = groups.filter((g) => !g.meta.parentId);
-    for (const g of children) {
-      const m = membersOf(g);
-      if (m.length)
-        fitted.set(g.id, fitBox(m, [], metricsOf(g.meta.style)));
-    }
-    for (const g of tops) {
-      const m = membersOf(g);
-      const kids = children.flatMap((k) => k.meta.parentId === g.id && fitted.has(k.id) ? [fitted.get(k.id)] : []);
-      if (m.length || kids.length)
-        fitted.set(g.id, fitBox(m, kids, metricsOf(g.meta.style)));
-    }
+    const fitted = fitTree(groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, metrics: metricsOf(g.meta.style) })), (id) => membersOf(groups.find((g) => g.id === id)));
     return { prints, fitted };
   }
   var groupGrids = (board, groups) => gridLookup(board, groups.map((g) => ({ id: g.id, ...g.meta.layout ? { layout: g.meta.layout } : {} })));
@@ -3756,12 +3804,13 @@ ${logs.join(`
     for (const g of groups)
       if (g.meta.screenIds.some((id) => targets.has(id)))
         mine.add(g.id);
-    for (const g of groups)
-      if (mine.has(g.id) && g.meta.parentId)
-        mine.add(g.meta.parentId);
-    for (const g of groups)
-      if (g.meta.parentId && mine.has(g.meta.parentId))
-        mine.add(g.id);
+    const recs = groups.map(recOf);
+    for (const id of [...mine]) {
+      for (const up of ancestorsOf(recs, id))
+        mine.add(up);
+      for (const down of descendantsOf(recs, id))
+        mine.add(down);
+    }
     return preview.moving.filter((m) => !mine.has(m.id));
   }
   function pushRefusal(tool, stray) {
@@ -3891,12 +3940,16 @@ ${logs.join(`
     const b = fit.boxes.find((x) => x.id === id);
     return b ? { box: { ...b.box }, title: { ...b.title } } : {};
   };
-  function takeFromParent(groups, parentId, taken) {
-    const parent = parentId ? groups.find((g) => g.id === parentId) : undefined;
-    if (!parent || !taken.length)
+  function takeFromParent(groups, lineage, taken) {
+    if (!taken.length)
       return;
-    parent.meta = { ...parent.meta, screenIds: parent.meta.screenIds.filter((id) => !taken.includes(id)) };
-    writeGroup(parent);
+    for (const id of lineage) {
+      const holder = groups.find((g) => g.id === id);
+      if (!holder || !holder.meta.screenIds.some((s) => taken.includes(s)))
+        continue;
+      holder.meta = { ...holder.meta, screenIds: holder.meta.screenIds.filter((s) => !taken.includes(s)) };
+      writeGroup(holder);
+    }
   }
   var createFlowGroup = async (args) => {
     const name = str(args, "name");
@@ -3913,7 +3966,8 @@ ${logs.join(`
     const plan = planCreateGroup(groups.map(recOf), { name, screenIds: picked, parentId }, new Set(screens.map((s) => s.node.id)));
     if (!plan.ok)
       return fail(plan.error);
-    const base = defaultStyle(!!plan.parentId);
+    const lineage = lineageOf(groups.map(recOf), plan.parentId);
+    const base = defaultStyle(depthUnder(groups.map(recOf), plan.parentId));
     const styled = mergeStyle(base, args.style);
     if (!styled.ok)
       return fail(styled.error);
@@ -3922,28 +3976,28 @@ ${logs.join(`
       return fail(scoped.error);
     const allowPush = bool(args, "allowPush", false);
     const newDefs = [
-      ...pushGroupsOf(groups).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
+      ...pushGroupsOf(groups).map((g) => lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
       { id: "new", ...plan.parentId ? { parentId: plan.parentId } : {}, screenIds: plan.screenIds, metrics: metricsOf(styled.style) }
     ];
     const preview = isGrouped(board) && groups.length ? await previewPush(board, screens, groups, { groups: newDefs }) : null;
     if (!dryRun && preview && !allowPush) {
-      const stray = strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...plan.parentId ? [plan.parentId] : []]);
+      const stray = strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...lineage]);
       if (stray.length)
         return fail(pushRefusal("create_flow_group", stray));
     }
     if (dryRun) {
       const planned = (shifted, resized) => {
-        const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ["new", ...plan.parentId ? [plan.parentId] : []] });
+        const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ["new", ...lineage] });
         return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), pushed: [], boardResized: resized, rippled: [] });
       };
       const next = [
-        ...groups.map(recOf).map((g) => g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
+        ...groups.map(recOf).map((g) => lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g),
         { id: "new", name: plan.name, ...plan.parentId ? { parentId: plan.parentId } : {}, screenIds: plan.screenIds, style: styled.style }
       ];
       if (isGrouped(board)) {
-        const dirty = newDirty({ screens: plan.screenIds, groups: ["new", ...plan.parentId ? [plan.parentId] : []] });
-        const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...plan.parentId ? [plan.parentId] : []]) : [];
-        const pushed = preview ? addPreviewTo(dirty, preview, new Set(["new", ...plan.parentId ? [plan.parentId] : []]), groups) : [];
+        const dirty = newDirty({ screens: plan.screenIds, groups: ["new", ...lineage] });
+        const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ["new", ...lineage]) : [];
+        const pushed = preview ? addPreviewTo(dirty, preview, new Set(["new", ...lineage]), groups) : [];
         const touched = { screens: [...dirty.screens].sort(), arrows: [...arrowScope(board, dirty) ?? []].sort(), groups: [...dirty.groups].sort(), pushed, boardResized: preview?.boardResized ?? false, rippled: [] };
         return ok({
           dryRun: true,
@@ -4005,13 +4059,13 @@ ${logs.join(`
     };
     const created = { id: rect.id, rect, title, meta };
     writeGroup(created);
-    takeFromParent(groups, plan.parentId, plan.takeFromParent);
+    takeFromParent(groups, lineage, plan.takeFromParent);
     for (const id of plan.screenIds) {
       const s = screens.find((x) => x.node.id === id);
       if (s)
         setFlowGroup(s, rect.id);
     }
-    const seedDirty = newDirty({ screens: plan.screenIds, groups: [rect.id, ...plan.parentId ? [plan.parentId] : []] });
+    const seedDirty = newDirty({ screens: plan.screenIds, groups: [rect.id, ...lineage] });
     seedDirty.baseline = preview?.baseline ?? null;
     const { fit, size, reroute, touched } = await syncBoard(board, screens, seedDirty);
     return ok({
@@ -4065,27 +4119,30 @@ ${logs.join(`
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok)
       return fail(scoped.error);
+    const recs = groups.map(recOf);
+    const lineage = lineageOf(recs, plan.parentId);
+    const lineageBefore = lineageOf(recs, group.meta.parentId);
+    const subtree = descendantsOf(recs, group.id);
     if (isGrouped(board) && !bool(args, "allowPush", false)) {
       const defs = pushGroupsOf(groups).map((g) => {
         if (g.id === group.id) {
           const { parentId: _was, ...rest } = g;
           return { ...rest, screenIds: plan.screenIds, metrics: metricsOf(styled.style), ...plan.parentId ? { parentId: plan.parentId } : {} };
         }
-        return g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
+        return lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
       });
       const preview = await previewPush(board, screens, groups, { groups: defs });
-      const own = [group.id, ...plan.parentId ? [plan.parentId] : [], ...group.meta.parentId ? [group.meta.parentId] : []];
+      const own = [group.id, ...lineage, ...lineageBefore, ...subtree];
       const stray = strayPushes(preview, groups, new Set([...plan.removed, ...plan.screenIds]), own);
       if (stray.length)
         return fail(pushRefusal("update_flow_group", stray));
     }
     const before = group.meta.screenIds;
-    const parentBefore = group.meta.parentId;
     const { parentId: _old, scope: oldScope, ...rest } = group.meta;
     const scope = scoped.value === undefined ? oldScope : scoped.value ?? undefined;
     group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...plan.parentId ? { parentId: plan.parentId } : {}, ...scope ? { scope } : {}, style: styled.style };
     writeGroup(group);
-    takeFromParent(groups, plan.parentId, plan.takeFromParent);
+    takeFromParent(groups, lineage, plan.takeFromParent);
     for (const id of plan.removed) {
       const s = screens.find((x) => x.node.id === id);
       if (s)
@@ -4097,7 +4154,7 @@ ${logs.join(`
         setFlowGroup(s, group.id);
     }
     const changed = [...plan.removed, ...plan.screenIds.filter((id) => !before.includes(id))];
-    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...plan.parentId ? [plan.parentId] : [], ...parentBefore ? [parentBefore] : [], ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...lineage, ...lineageBefore, ...subtree] }));
     return ok({
       groupId: group.id,
       boardId: board.node.id,
@@ -4132,7 +4189,7 @@ ${logs.join(`
       if (!kid)
         continue;
       const { parentId: _p, ...rest } = kid.meta;
-      kid.meta = rest;
+      kid.meta = { ...rest, ...plan.newParentId ? { parentId: plan.newParentId } : {} };
       writeGroup(kid);
     }
     for (const id of plan.screenIds) {
@@ -4144,7 +4201,7 @@ ${logs.join(`
     if (group.title)
       group.title.remove();
     const remaining = groups.length - 1;
-    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [...plan.promote, ...plan.newParentId ? [plan.newParentId, ...ancestorsOf(groups.map(recOf), plan.newParentId)] : [], ...plan.promote.flatMap((id) => descendantsOf(groups.map(recOf), id))] }), { releaseExtras: remaining === 0 });
     return ok({
       deleted: group.id,
       boardId: board.node.id,
@@ -4364,10 +4421,10 @@ ${logs.join(`
       layer.appendChild(rect);
       const title = figma.createFrame();
       layer.appendChild(title);
-      const meta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...plan.parentId ? { parentId: plan.parentId } : {}, style: defaultStyle(!!plan.parentId) };
+      const meta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...plan.parentId ? { parentId: plan.parentId } : {}, style: defaultStyle(depthUnder(groups.map(recOf), plan.parentId)) };
       const made = { id: rect.id, rect, title, meta };
       writeGroup(made);
-      takeFromParent(groups, plan.parentId, plan.takeFromParent);
+      takeFromParent(groups, lineageOf(groups.map(recOf), plan.parentId), plan.takeFromParent);
       groups.push(made);
       for (const id of plan.screenIds) {
         const s = screens.find((x) => x.node.id === id);
@@ -4397,8 +4454,8 @@ ${logs.join(`
         return `Group ${i.groupId} encloses screen ${i.screenId} that is not a member`;
       case "title-overlaps":
         return `Title of group ${i.groupId} overlaps ${i.withKind} ${i.withId}`;
-      case "nesting-too-deep":
-        return `Group ${i.groupId} is nested more than one level`;
+      case "nesting-cycle":
+        return `Group ${i.groupId} is its own ancestor; give it a parent outside its own subtree`;
       case "child-outside-parent":
         return `Group ${i.groupId} sticks out of its parent ${i.parentId}`;
       case "parent-missing":
@@ -7402,9 +7459,15 @@ ${logs.join(`
     const group = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
     if (!group)
       return false;
-    const parentNode = group.parentId ? await sceneById(group.parentId) : null;
-    const parent = parentNode ? readMeta(parentNode, GROUP_KEY, parseGroupMeta) : null;
-    const byId = new Map(group.parentId && parent ? [[group.parentId, parent]] : []);
+    const byId = new Map;
+    for (let up = group.parentId;up && !byId.has(up); ) {
+      const upNode = await sceneById(up);
+      const upMeta = upNode ? readMeta(upNode, GROUP_KEY, parseGroupMeta) : null;
+      if (!upMeta)
+        break;
+      byId.set(up, upMeta);
+      up = upMeta.parentId;
+    }
     return effectiveScope(group, byId)?.kind === "deferred";
   }
   async function refreshBadge(frame, meta, deferred) {
@@ -7594,10 +7657,6 @@ ${logs.join(`
     for (const c of rawBoxes) {
       const parent = [...kept].reverse().find((k) => contains2(k.c.rect, c.rect) && k.c.id !== c.id);
       const depth = parent ? parent.depth + 1 : 0;
-      if (depth > 1) {
-        skipped.push({ id: c.id, name: c.name, reason: `nesting deeper than one level (inside "${parent?.c.name}"); its screens stay with the enclosing group` });
-        continue;
-      }
       kept.push({ c, ...parent ? { parent } : {}, depth });
     }
     const titleCands = live.filter((c) => c.type === "TEXT" && titleOf(c) || isHeading(c)).filter((c) => !insideScreen(c));
@@ -7693,6 +7752,15 @@ ${logs.join(`
     }
     return { groups, skipped };
   }
+  function adoptSpecs(groups) {
+    const ordered = orderParentsFirst(groups.map((g) => ({ id: g.key, ...g.parentKey ? { parentId: g.parentKey } : {}, g }))).map((x) => x.g);
+    return ordered.map((g) => ({
+      key: g.key,
+      name: g.name,
+      screenIds: g.parentKey ? g.memberIds.length ? g.memberIds : g.allMemberIds : g.allMemberIds,
+      ...g.parentKey ? { parentKey: g.parentKey } : {}
+    }));
+  }
 
   // plugin-src/flow-group-adopt-handler.ts
   var MAX_DEPTH = 4;
@@ -7761,16 +7829,6 @@ ${logs.join(`
     return out;
   }
   var json2 = (v) => v;
-  function specsOf(groups) {
-    const parents = groups.filter((g) => !g.parentKey);
-    const children = groups.filter((g) => g.parentKey);
-    return [...parents, ...children].map((g) => ({
-      key: g.key,
-      name: g.name,
-      screenIds: g.parentKey ? g.memberIds : g.allMemberIds,
-      ...g.parentKey ? { parentKey: g.parentKey } : {}
-    }));
-  }
   async function adoptBoard2(board, dryRun, removeOld) {
     const { screens } = await loadScreens(board);
     const screenIds = new Set(screens.map((s) => s.node.id));
@@ -7785,7 +7843,7 @@ ${logs.join(`
       const wouldRemove = plan.groups.flatMap((g) => g.sourceNodeIds);
       return { dryRun: true, ...base, wouldRemove: removeOld ? wouldRemove : [], note: "Nothing changed. Re-run with dryRun false to create the groups; removeOld true also deletes the old nodes (only with the user's say-so)." };
     }
-    const batch = await createGroupsBatch(board, screens, specsOf(plan.groups));
+    const batch = await createGroupsBatch(board, screens, adoptSpecs(plan.groups));
     const made = new Set(batch.created.map((c) => c.key));
     const removed = [];
     if (removeOld) {
@@ -8809,11 +8867,19 @@ ${body}
       return `${"  ".repeat(depth)}${g.name} (${g.id})${scope}${members ? `: ${members}` : ""}`;
     };
     const lines = [];
-    for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId))) {
-      lines.push(line(g, 0));
+    const placed = new Set;
+    const walk = (g, depth) => {
+      if (placed.has(g.id))
+        return;
+      placed.add(g.id);
+      lines.push(line(g, depth));
       for (const k of groups.filter((x) => x.parentId === g.id))
-        lines.push(line(k, 1));
-    }
+        walk(k, depth + 1);
+    };
+    for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId)))
+      walk(g, 0);
+    for (const g of groups)
+      walk(g, 0);
     return { rows, tree: lines.join(`
 `), issues };
   }
@@ -10386,7 +10452,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "c19c3d4b", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "948bd18f", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10394,7 +10460,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"c19c3d4b"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"948bd18f"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }
