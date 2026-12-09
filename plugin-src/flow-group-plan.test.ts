@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
     extrasMoves,
     groupBoundaryExtras,
+    internalArrowRects,
     holderIndex,
     mergeStyle,
     planAssign,
@@ -45,11 +46,19 @@ describe('planCreateGroup', () => {
         const sibling = g('s', ['c'], 'p');
         expect(planCreateGroup([parent, sibling], { name: 'X', screenIds: ['c'], parentId: 'p' }, onBoard).ok).toBe(false);
     });
-    test('rejects missing parent and depth over one', () => {
+    test('rejects a missing parent', () => {
         expect(planCreateGroup([], { name: 'X', screenIds: ['a'], parentId: 'nope' }, onBoard).ok).toBe(false);
+    });
+    test('nests under a child (a child of a child), to any depth', () => {
         const r = planCreateGroup([g('p', ['b']), g('k', ['c'], 'p')], { name: 'X', screenIds: ['a'], parentId: 'k' }, onBoard);
-        expect(r.ok).toBe(false);
-        if (!r.ok) expect(r.error).toContain('one level');
+        expect(r).toMatchObject({ ok: true, parentId: 'k', takeFromParent: [] });
+        const deep = [g('p', ['a']), g('k', ['b'], 'p'), g('m', ['c'], 'k')];
+        expect(planCreateGroup(deep, { name: 'X', screenIds: ['d'], parentId: 'm' }, onBoard)).toMatchObject({ ok: true, parentId: 'm' });
+    });
+    test('a grandchild takes screens from any ancestor, not from a sibling branch', () => {
+        const tree = [g('p', ['a', 'b']), g('k', ['c'], 'p'), g('side', ['d'], 'p')];
+        expect(planCreateGroup(tree, { name: 'X', screenIds: ['a', 'c'], parentId: 'k' }, onBoard)).toMatchObject({ ok: true, takeFromParent: ['a', 'c'] });
+        expect(planCreateGroup(tree, { name: 'X', screenIds: ['d'], parentId: 'k' }, onBoard).ok).toBe(false);
     });
 });
 
@@ -72,14 +81,29 @@ describe('planUpdateGroup', () => {
         const withKid = [g('p', ['a']), g('k', ['b'], 'p')];
         expect(planUpdateGroup(withKid, 'p', { remove: ['a'] }, onBoard).ok).toBe(true);
     });
-    test('nest under a parent, promote with null, reject cycles and depth', () => {
+    test('nest under a parent and promote with null', () => {
         expect(planUpdateGroup(groups, 'q', { parentId: 'p' }, onBoard)).toMatchObject({ ok: true, parentId: 'p' });
         const nested = [g('p', ['a']), g('k', ['b'], 'p')];
         expect(planUpdateGroup(nested, 'k', { parentId: null }, onBoard)).toMatchObject({ ok: true, parentId: undefined });
-        expect(planUpdateGroup(nested, 'k', { parentId: 'k' }, onBoard).ok).toBe(false);
-        const three = [...nested, g('z', ['c'])];
-        expect(planUpdateGroup(three, 'p', { parentId: 'z' }, onBoard).ok).toBe(false);
-        expect(planUpdateGroup(three, 'z', { parentId: 'k' }, onBoard).ok).toBe(false);
+    });
+    test('refuses a group as its own parent or under its own descendant', () => {
+        const three = [g('p', ['a']), g('k', ['b'], 'p'), g('m', ['c'], 'k'), g('z', ['d'])];
+        const self = planUpdateGroup(three, 'k', { parentId: 'k' }, onBoard);
+        expect(self.ok).toBe(false);
+        const kid = planUpdateGroup(three, 'p', { parentId: 'k' }, onBoard);
+        const grandkid = planUpdateGroup(three, 'p', { parentId: 'm' }, onBoard);
+        expect(kid.ok).toBe(false);
+        expect(grandkid.ok).toBe(false);
+        if (!grandkid.ok) expect(grandkid.error).toContain('descendant');
+    });
+    test('re-parents a group that has children (its subtree moves with it) and can go under a child', () => {
+        const three = [g('p', ['a']), g('k', ['b'], 'p'), g('m', ['c'], 'k'), g('z', ['d'])];
+        expect(planUpdateGroup(three, 'k', { parentId: 'z' }, onBoard)).toMatchObject({ ok: true, parentId: 'z' });
+        expect(planUpdateGroup(three, 'z', { parentId: 'm' }, onBoard)).toMatchObject({ ok: true, parentId: 'm' });
+    });
+    test('a nested group may add screens held by any ancestor', () => {
+        const three = [g('p', ['a', 'b']), g('k', ['c'], 'p'), g('m', ['d'], 'k')];
+        expect(planUpdateGroup(three, 'm', { add: ['a', 'c'] }, onBoard)).toMatchObject({ ok: true, takeFromParent: ['a', 'c'] });
     });
     test('a child may add screens its parent holds', () => {
         const nested = [g('p', ['a', 'b']), g('k', ['c'], 'p')];
@@ -93,8 +117,12 @@ describe('planUpdateGroup', () => {
 describe('planDeleteGroup', () => {
     test('children are promoted, screens listed', () => {
         const r = planDeleteGroup([g('p', ['a']), g('k', ['b'], 'p'), g('x', ['c'])], 'p');
-        expect(r).toEqual({ ok: true, screenIds: ['a'], promote: ['k'] });
+        expect(r).toEqual({ ok: true, screenIds: ['a'], promote: ['k'], newParentId: undefined });
         expect(planDeleteGroup([], 'p').ok).toBe(false);
+    });
+    test('deleting a middle group re-parents its children to its own parent', () => {
+        const r = planDeleteGroup([g('top', ['a']), g('mid', ['b'], 'top'), g('leaf', ['c'], 'mid'), g('leaf2', ['d'], 'mid')], 'mid');
+        expect(r).toEqual({ ok: true, screenIds: ['b'], promote: ['leaf', 'leaf2'], newParentId: 'top' });
     });
 });
 
@@ -119,6 +147,14 @@ describe('reconcileMembership', () => {
             { screenId: 'c', flowGroupId: 'q' },
             { screenId: 'd', flowGroupId: null },
         ]);
+    });
+    test('keeps a three-deep chain and un-nests a cycle', () => {
+        const chain = reconcileMembership([g('a', ['a']), g('b', ['b'], 'a'), g('c', ['c'], 'b')], [{ id: 'a', flowGroupId: 'a' }, { id: 'b', flowGroupId: 'b' }, { id: 'c', flowGroupId: 'c' }]);
+        expect(chain.groups.map((x) => x.parentId)).toEqual([undefined, 'a', 'b']);
+        expect(chain.changedGroups).toEqual([]);
+        const loop = reconcileMembership([g('p', ['a'], 'q'), g('q', ['b'], 'p')], [{ id: 'a', flowGroupId: 'p' }, { id: 'b', flowGroupId: 'q' }]);
+        expect(loop.groups.map((x) => x.parentId)).toEqual(['q', undefined]);
+        expect(loop.changedGroups).toEqual(['q']);
     });
     test('consistent data changes nothing', () => {
         const r = reconcileMembership([g('p', ['a'])], [{ id: 'a', flowGroupId: 'p' }, { id: 'b' }]);
@@ -228,6 +264,11 @@ describe('groupRectsIn', () => {
         ];
         expect(groupRectsIn(kids).map((n) => n.id)).toEqual(['loose', 'r1', 'r2']);
     });
+    test('finds rectangles in wrappers nested more than three deep', () => {
+        const leaf: N = { id: 'deep', type: 'RECTANGLE' };
+        const wrap = (id: string, inner: N): N => ({ id, type: 'GROUP', children: [inner] });
+        expect(groupRectsIn([wrap('w1', wrap('w2', wrap('w3', wrap('w4', wrap('w5', leaf)))))]).map((n) => n.id)).toEqual(['deep']);
+    });
     test('never looks inside title frames', () => {
         const kids: N[] = [{ id: 't', type: 'FRAME', children: [{ id: 'r', type: 'RECTANGLE' }] }];
         expect(groupRectsIn(kids)).toEqual([]);
@@ -244,7 +285,27 @@ describe('wrapPlan', () => {
             { id: 'solo', childIds: [] },
         ]);
     });
+    test('wraps deepest groups first so each wrapper holds its children wrappers, at any depth', () => {
+        const plan = wrapPlan([g('p', ['a']), g('k', ['b'], 'p'), g('m', ['c'], 'k'), g('solo', ['d'])]);
+        expect(plan).toEqual([
+            { id: 'm', childIds: [] },
+            { id: 'k', childIds: ['m'] },
+            { id: 'p', childIds: ['k'] },
+            { id: 'solo', childIds: [] },
+        ]);
+    });
     test('wrapperName', () => {
         expect(wrapperName('Payments')).toBe('Flow group · Payments');
+    });
+});
+
+describe('internalArrowRects', () => {
+    const r = { x: 0, y: 0, width: 10, height: 10 };
+    test('a grandparent counts arrows between screens of any descendant', () => {
+        const tree = [g('p', ['a']), g('k', ['b'], 'p'), g('m', ['c'], 'k')];
+        const out = internalArrowRects(tree, [{ from: 'a', to: 'c', rects: [r] }, { from: 'b', to: 'c', rects: [r, r] }, { from: 'c', to: 'x', rects: [r] }]);
+        expect(out.get('p')?.length).toBe(3);
+        expect(out.get('k')?.length).toBe(2);
+        expect(out.get('m')).toBeUndefined();
     });
 });

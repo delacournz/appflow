@@ -4,6 +4,7 @@ import { GROUP_CLEAR, ROUTE_TOP } from './flow-group';
 import type { Move } from './grid';
 import type { GroupStyle } from './flowmeta';
 import type { Rect } from './rect';
+import { ancestorsOf, descendantsOf, orderDeepestFirst, wouldCycle } from './group-tree';
 import { cleanExtras, trackStart, type Extras, type ExtrasInput } from './tracks';
 
 /** The group fields the rules need. A group's `screenIds` are its own screens only; a child's screens are not repeated on its parent. */
@@ -18,8 +19,8 @@ export type CreatePlan = { ok: true; name: string; screenIds: string[]; parentId
 
 /**
  * Membership rules for a new group. A screen is in at most one group, so every screen must be free, except that a
- * child may take screens from its parent (they move down into the child; the parent's box still wraps them).
- * Nesting is one level deep.
+ * child may take screens from its parent or any ancestor (they move down into the child; the ancestors' boxes still wrap
+ * them). Groups nest to any depth.
  */
 export function planCreateGroup(existing: readonly GroupRec[], req: { name: string; screenIds: readonly string[]; parentId?: string }, onBoard: ReadonlySet<string>): CreatePlan {
     const name = req.name.trim();
@@ -31,13 +32,13 @@ export function planCreateGroup(existing: readonly GroupRec[], req: { name: stri
     const parent = req.parentId ? existing.find((g) => g.id === req.parentId) : undefined;
     if (req.parentId) {
         if (!parent) return { ok: false, error: `No parent flow group ${req.parentId}.` };
-        if (parent.parentId) return { ok: false, error: `Nesting is one level: "${parent.name}" (${parent.id}) is already a child.` };
     }
+    const lineage = new Set(parent ? [parent.id, ...ancestorsOf(existing, parent.id)] : []);
     const takeFromParent: string[] = [];
     for (const id of ids) {
         const owner = ownerOf(existing, id);
         if (!owner) continue;
-        if (parent && owner.id === parent.id) takeFromParent.push(id);
+        if (lineage.has(owner.id)) takeFromParent.push(id);
         else return { ok: false, error: `${id} is already in "${owner.name}" (${owner.id}). Remove it there first.` };
     }
     return { ok: true, name, screenIds: ids, parentId: parent?.id, takeFromParent };
@@ -63,8 +64,7 @@ export function planUpdateGroup(
         const parent = existing.find((g) => g.id === req.parentId);
         if (!parent) return { ok: false, error: `No parent flow group ${req.parentId}.` };
         if (parent.id === group.id) return { ok: false, error: 'A flow group cannot be its own parent.' };
-        if (parent.parentId) return { ok: false, error: `Nesting is one level: "${parent.name}" (${parent.id}) is already a child.` };
-        if (existing.some((k) => k.parentId === group.id)) return { ok: false, error: `Nesting is one level: "${group.name}" has children, so it cannot become a child.` };
+        if (wouldCycle(existing, group.id, parent.id)) return { ok: false, error: `"${parent.name}" (${parent.id}) is a descendant of "${group.name}", so it cannot be its parent.` };
         parentId = parent.id;
     }
 
@@ -75,11 +75,12 @@ export function planUpdateGroup(
     const add = unique(req.add ?? []).filter((id) => !group.screenIds.includes(id) || remove.includes(id));
     const unknown = add.filter((id) => !onBoard.has(id));
     if (unknown.length) return { ok: false, error: `Not screens on this board: ${unknown.join(', ')}.` };
+    const lineage = new Set(parentId ? [parentId, ...ancestorsOf(existing, parentId)] : []);
     const takeFromParent: string[] = [];
     for (const id of add) {
         const owner = ownerOf(existing, id);
         if (!owner || owner.id === group.id) continue;
-        if (parentId && owner.id === parentId) takeFromParent.push(id);
+        if (lineage.has(owner.id)) takeFromParent.push(id);
         else return { ok: false, error: `${id} is already in "${owner.name}" (${owner.id}). Remove it there first.` };
     }
 
@@ -89,13 +90,13 @@ export function planUpdateGroup(
     return { ok: true, name, screenIds, parentId, takeFromParent, removed: remove.filter((id) => !add.includes(id)) };
 }
 
-export type DeletePlan = { ok: true; screenIds: string[]; promote: string[] } | Fail;
+export type DeletePlan = { ok: true; screenIds: string[]; promote: string[]; newParentId: string | undefined } | Fail;
 
-/** Deleting a group frees its screens and promotes its children to the top level. */
+/** Deleting a group frees its screens and re-parents its children to the deleted group's own parent (the top level when it had none). */
 export function planDeleteGroup(existing: readonly GroupRec[], groupId: string): DeletePlan {
     const group = existing.find((g) => g.id === groupId);
     if (!group) return { ok: false, error: `No flow group ${groupId}.` };
-    return { ok: true, screenIds: [...group.screenIds], promote: existing.filter((k) => k.parentId === groupId).map((k) => k.id) };
+    return { ok: true, screenIds: [...group.screenIds], promote: existing.filter((k) => k.parentId === groupId).map((k) => k.id), newParentId: group.parentId };
 }
 
 export type AssignPlan = { ok: true; changes: { id: string; screenIds: string[] }[] } | Fail;
@@ -148,7 +149,7 @@ export type Reconciled = { groups: GroupRec[]; changedGroups: string[]; screenFi
 
 /**
  * Group metas are the truth for membership; a screen's `flowGroupId` is a copy. Drops screens that are gone from a group,
- * keeps a screen in the first group that lists it, un-nests a child whose parent is missing or itself nested, and reports
+ * keeps a screen in the first group that lists it, un-nests a child whose parent is missing or would make a cycle, and reports
  * which screens' `flowGroupId` must be rewritten (a hand-duplicated frame carries its source's).
  */
 export function reconcileMembership(groups: readonly GroupRec[], screens: readonly ScreenFlowRef[]): Reconciled {
@@ -157,6 +158,7 @@ export function reconcileMembership(groups: readonly GroupRec[], screens: readon
     const claimed = new Set<string>();
     const owner = new Map<string, string>();
     const changed = new Set<string>();
+    const resolved = new Map<string, string>();
     const out: GroupRec[] = groups.map((g) => {
         const screenIds = unique(g.screenIds).filter((id) => {
             if (!present.has(id) || claimed.has(id)) return false;
@@ -165,7 +167,9 @@ export function reconcileMembership(groups: readonly GroupRec[], screens: readon
             return true;
         });
         const parent = g.parentId ? byId.get(g.parentId) : undefined;
-        const parentId = parent && !parent.parentId && parent.id !== g.id ? g.parentId : undefined;
+        const loops = !!parent && (parent.id === g.id || wouldCycle([...resolved].map(([id, parentId]) => ({ id, parentId })), g.id, parent.id));
+        const parentId = parent && !loops ? g.parentId : undefined;
+        if (parentId) resolved.set(g.id, parentId);
         if (screenIds.length !== g.screenIds.length || parentId !== g.parentId) changed.add(g.id);
         return { id: g.id, name: g.name, screenIds, ...(parentId ? { parentId } : {}), ...(g.style ? { style: g.style } : {}) };
     });
@@ -278,9 +282,9 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
 
 /**
  * Box rectangles in the group holder: loose ones (older boards) and ones inside the per-group `Flow group · {name}`
- * wrappers, nested children included. Title frames are never searched.
+ * wrappers, nested children of any depth included. Title frames are never searched.
  */
-export function groupRectsIn<T extends { type: string; children?: readonly T[] }>(kids: readonly T[], depth = 3): T[] {
+export function groupRectsIn<T extends { type: string; children?: readonly T[] }>(kids: readonly T[], depth = 64): T[] {
     const out: T[] = [];
     for (const k of kids) {
         if (k.type === 'RECTANGLE') out.push(k);
@@ -290,13 +294,11 @@ export function groupRectsIn<T extends { type: string; children?: readonly T[] }
 }
 
 /**
- * Order to build the per-group wrappers in: every child group first (wrapping its own box and title), then each top-level
- * group wrapping its box, title and its children's wrappers. Keeps the input order within each level.
+ * Order to build the per-group wrappers in: deepest groups first, so each wrapper holds its own box, title and the wrappers
+ * of its children (at any depth). Keeps the input order within a depth.
  */
 export function wrapPlan(groups: readonly GroupRec[]): { id: string; childIds: string[] }[] {
-    const kids = groups.filter((g) => g.parentId);
-    const tops = groups.filter((g) => !g.parentId);
-    return [...kids.map((k) => ({ id: k.id, childIds: [] })), ...tops.map((t) => ({ id: t.id, childIds: kids.filter((k) => k.parentId === t.id).map((k) => k.id) }))];
+    return orderDeepestFirst(groups).map((g) => ({ id: g.id, childIds: groups.filter((k) => k.parentId === g.id).map((k) => k.id) }));
 }
 
 export const wrapperName = (name: string): string => `Flow group · ${name}`;
@@ -308,12 +310,13 @@ export type InternalArrow = { from: string; to: string; rects: readonly Rect[] }
 
 /**
  * Rects (arrow labels and lines) a group's box must wrap: those of arrows whose BOTH ends are screens of the group or of
- * its children. Arrows that cross a box edge are not included; their labels belong in the gap between boxes.
+ * its descendants. Arrows that cross a box edge are not included; their labels belong in the gap between boxes.
  */
 export function internalArrowRects(groups: readonly GroupRec[], arrows: readonly InternalArrow[]): Map<string, Rect[]> {
     const out = new Map<string, Rect[]>();
     for (const g of groups) {
-        const family = new Set([...g.screenIds, ...groups.filter((k) => k.parentId === g.id).flatMap((k) => k.screenIds)]);
+        const kin = new Set(descendantsOf(groups, g.id));
+        const family = new Set([...g.screenIds, ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.screenIds)]);
         const rects = arrows.filter((a) => family.has(a.from) && family.has(a.to)).flatMap((a) => [...a.rects]);
         if (rects.length) out.set(g.id, rects);
     }
