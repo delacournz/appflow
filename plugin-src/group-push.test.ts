@@ -50,4 +50,29 @@ describe('planGroupPush', () => {
         const b = whole(p, 'b');
         expect(b.x - (a.x + a.width)).toBeLessThan(60);
     });
+
+    test('a grandchild that widens its parent and grandparent pushes the grandparent sibling, and the whole subtree stays inside', () => {
+        const groups = [g('gp', ['gp1']), g('p', ['p1'], 'gp'), g('c', ['c1', 'c2'], 'p'), g('s', ['s1'])];
+        const contents = new Map([['gp1', r(0, 0)], ['p1', r(0, 400)], ['c1', r(0, 800)], ['c2', r(300, 800)], ['s1', r(500, 0)]]);
+        const p = planGroupPush(groups, contents, []);
+        expect(p.settled).toBe(true);
+        expect(noOverlap(p, ['gp', 's'])).toBe(true);
+        expect(p.screens.get('s1')?.dx).toBeGreaterThan(0);
+        const [gp, pp, c] = ['gp', 'p', 'c'].map((id) => whole(p, id));
+        const inside = (o: Rect, i: Rect) => i.x >= o.x && i.y >= o.y && i.x + i.width <= o.x + o.width && i.y + i.height <= o.y + o.height;
+        expect(inside(gp as Rect, pp as Rect) && inside(pp as Rect, c as Rect)).toBe(true);
+    });
+
+    test('a pushed middle group carries every descendant and their grid origins', () => {
+        const groups = [g('a', ['a1', 'a2']), g('m', ['m1'], undefined), g('k', ['k1'], 'm'), g('kk', ['kk1'], 'k')];
+        const contents = new Map([['a1', r(0, 0)], ['a2', r(300, 0)], ['m1', r(200, 0)], ['k1', r(200, 300)], ['kk1', r(200, 600)]]);
+        const p = planGroupPush(groups, contents, []);
+        expect(p.settled).toBe(true);
+        const d = p.screens.get('m1');
+        expect((d?.dx ?? 0) + (d?.dy ?? 0)).toBeGreaterThan(0);
+        expect(p.screens.get('k1')).toEqual(d);
+        expect(p.screens.get('kk1')).toEqual(d);
+        expect([...p.groupIds].sort()).toEqual(['k', 'kk', 'm']);
+        expect(p.screens.has('a1')).toBe(false);
+    });
 });

@@ -61,7 +61,8 @@ import {
     type GroupRec,
 } from './flow-group-plan';
 import { FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type GroupMeta, type GroupStyle } from './flowmeta';
-import { defaultMetrics } from './flow-group';
+import { defaultMetrics, fitTree } from './flow-group';
+import { ancestorsOf, depthOf, descendantsOf, orderParentsFirst } from './group-tree';
 import { deferredGroupIds, effectiveScope, scopeFromInput, scopeLook, type ScopeLook } from './scope';
 import { refreshBadge } from './badge';
 import type { Rect } from './rect';
@@ -82,7 +83,13 @@ const recOf = (g: LoadedGroup): GroupRec => ({ id: g.id, name: g.meta.name, ...(
 
 const metricsOf = (style: GroupStyle) => ({ padding: style.padding, strokeWeight: style.strokeWeight, titleSize: style.titleSize });
 
-const defaultStyle = (nested: boolean): GroupStyle => ({ color: '#FFFFFF', titleFill: TITLE_FILL, titleColor: TITLE_COLOR, ...defaultMetrics(nested) });
+const defaultStyle = (depth: number): GroupStyle => ({ color: '#FFFFFF', titleFill: TITLE_FILL, titleColor: TITLE_COLOR, ...defaultMetrics(depth) });
+
+/** `parentId` and its ancestors, nearest first: the groups whose boxes wrap a group nested under `parentId`. */
+const lineageOf = (recs: readonly GroupRec[], parentId: string | undefined): string[] => (parentId ? [parentId, ...ancestorsOf(recs, parentId)] : []);
+
+/** Nesting depth a new group under `parentId` gets (0 = top level). */
+const depthUnder = (recs: readonly GroupRec[], parentId: string | undefined): number => (parentId ? depthOf(recs, parentId) + 1 : 0);
 
 const boardNameOf = (board: Board): string => board.node.name.replace(/^Board background\s*·\s*/, '');
 
@@ -507,14 +514,13 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     for (const id of movedIds) dirty?.screens.add(id);
     await snapBadges(screens, dirty ? dirty.screens : null);
     const { prints, fitted } = await measureBoxes(board, groups, screens);
-    const children = groups.filter((g) => g.meta.parentId);
-    const tops = groups.filter((g) => !g.meta.parentId);
+    const parentsFirst = orderParentsFirst(groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), g }))).map((x) => x.g);
 
     const emptyGroups: string[] = [];
     const boxes: RefitResult['boxes'] = [];
     const scopeById = new Map(groups.map((g) => [g.id, g.meta]));
     const painted: string[] = [];
-    for (const g of [...tops, ...children]) {
+    for (const g of parentsFirst) {
         const fit = fitted.get(g.id);
         if (!fit) {
             if (g.rect.visible) g.rect.visible = false;
@@ -534,7 +540,7 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     const wrapped = groups.filter((g) => fitted.has(g.id));
     wrapGroups(layer, wrapped);
     if (!wrappersIntact(layer, wrapped)) {
-        for (const g of [...tops, ...children]) {
+        for (const g of parentsFirst) {
             if (!fitted.has(g.id)) continue;
             layer.appendChild(g.rect);
             if (g.title) layer.appendChild(g.title);
@@ -559,7 +565,11 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
     const nesting = validateNesting(conflictGroups);
     const extent = unionRect(boxes.flatMap((b) => [b.box, b.title]));
 
-    const familyOf = (id: string): string[] => [...(groups.find((g) => g.id === id)?.meta.screenIds ?? []), ...groups.filter((k) => k.meta.parentId === id).flatMap((k) => k.meta.screenIds)];
+    const recs = groups.map(recOf);
+    const familyOf = (id: string): string[] => {
+        const kin = new Set(descendantsOf(recs, id));
+        return [...(groups.find((g) => g.id === id)?.meta.screenIds ?? []), ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.meta.screenIds)];
+    };
     const cellOfId = new Map(cells.map((c) => [c.id, { col: c.col, row: c.row }]));
     const blocks: Block[] = [
         ...boxes.map((b) => ({
@@ -605,18 +615,10 @@ async function measureBoxes(board: Board, groups: LoadedGroup[], screens: Screen
         }),
         ...(inside.get(g.id) ?? []),
     ];
-    const fitted = new Map<string, FittedBox>();
-    const children = groups.filter((g) => g.meta.parentId);
-    const tops = groups.filter((g) => !g.meta.parentId);
-    for (const g of children) {
-        const m = membersOf(g);
-        if (m.length) fitted.set(g.id, fitBox(m, [], metricsOf(g.meta.style)));
-    }
-    for (const g of tops) {
-        const m = membersOf(g);
-        const kids = children.flatMap((k) => (k.meta.parentId === g.id && fitted.has(k.id) ? [fitted.get(k.id) as FittedBox] : []));
-        if (m.length || kids.length) fitted.set(g.id, fitBox(m, kids, metricsOf(g.meta.style)));
-    }
+    const fitted = fitTree(
+        groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), metrics: metricsOf(g.meta.style) })),
+        (id) => membersOf(groups.find((g) => g.id === id) as LoadedGroup),
+    );
     return { prints, fitted };
 }
 
@@ -798,13 +800,16 @@ export async function previewPush(board: Board, screens: readonly Screen[], grou
 
 /**
  * The groups a simulated push moves that the change did not mean to touch: not holding a target screen, not one of `own`, and not
- * an ancestor or child of either. Growing the target's own group and its parent is fine, pushing siblings is not.
+ * an ancestor or descendant of either. Growing the target's own group and its parent is fine, pushing siblings is not.
  */
 export function strayPushes(preview: PushPreview, groups: readonly LoadedGroup[], targets: ReadonlySet<string>, own: readonly string[] = []): PushedGroup[] {
     const mine = new Set(own);
     for (const g of groups) if (g.meta.screenIds.some((id) => targets.has(id))) mine.add(g.id);
-    for (const g of groups) if (mine.has(g.id) && g.meta.parentId) mine.add(g.meta.parentId);
-    for (const g of groups) if (g.meta.parentId && mine.has(g.meta.parentId)) mine.add(g.id);
+    const recs = groups.map(recOf);
+    for (const id of [...mine]) {
+        for (const up of ancestorsOf(recs, id)) mine.add(up);
+        for (const down of descendantsOf(recs, id)) mine.add(down);
+    }
     return preview.moving.filter((m) => !mine.has(m.id));
 }
 
@@ -962,11 +967,15 @@ const boxOf = (fit: RefitResult, id: string): JsonObject => {
     return b ? { box: { ...b.box }, title: { ...b.title } } : {};
 };
 
-function takeFromParent(groups: LoadedGroup[], parentId: string | undefined, taken: readonly string[]): void {
-    const parent = parentId ? groups.find((g) => g.id === parentId) : undefined;
-    if (!parent || !taken.length) return;
-    parent.meta = { ...parent.meta, screenIds: parent.meta.screenIds.filter((id) => !taken.includes(id)) };
-    writeGroup(parent);
+/** Removes screens a nested group took from whichever of its ancestors (`lineage`: the parent and above) held them. */
+function takeFromParent(groups: LoadedGroup[], lineage: readonly string[], taken: readonly string[]): void {
+    if (!taken.length) return;
+    for (const id of lineage) {
+        const holder = groups.find((g) => g.id === id);
+        if (!holder || !holder.meta.screenIds.some((s) => taken.includes(s))) continue;
+        holder.meta = { ...holder.meta, screenIds: holder.meta.screenIds.filter((s) => !taken.includes(s)) };
+        writeGroup(holder);
+    }
 }
 
 export const createFlowGroup: Handler = async (args) => {
@@ -982,7 +991,8 @@ export const createFlowGroup: Handler = async (args) => {
 
     const plan = planCreateGroup(groups.map(recOf), { name, screenIds: picked, parentId }, new Set(screens.map((s) => s.node.id)));
     if (!plan.ok) return fail(plan.error);
-    const base = defaultStyle(!!plan.parentId);
+    const lineage = lineageOf(groups.map(recOf), plan.parentId);
+    const base = defaultStyle(depthUnder(groups.map(recOf), plan.parentId));
     const styled = mergeStyle(base, args.style);
     if (!styled.ok) return fail(styled.error);
     const scoped = scopeFromInput(args.scope);
@@ -990,28 +1000,28 @@ export const createFlowGroup: Handler = async (args) => {
 
     const allowPush = bool(args, 'allowPush', false);
     const newDefs: PushGroup[] = [
-        ...pushGroupsOf(groups).map((g) => (g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
+        ...pushGroupsOf(groups).map((g) => (lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
         { id: 'new', ...(plan.parentId ? { parentId: plan.parentId } : {}), screenIds: plan.screenIds, metrics: metricsOf(styled.style) },
     ];
     const preview = isGrouped(board) && groups.length ? await previewPush(board, screens, groups, { groups: newDefs }) : null;
     if (!dryRun && preview && !allowPush) {
-        const stray = strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...(plan.parentId ? [plan.parentId] : [])]);
+        const stray = strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...lineage]);
         if (stray.length) return fail(pushRefusal('create_flow_group', stray));
     }
 
     if (dryRun) {
         const planned = (shifted: readonly string[], resized: boolean): JsonObject => {
-            const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ['new', ...(plan.parentId ? [plan.parentId] : [])] });
+            const dirty = newDirty({ screens: [...plan.screenIds, ...shifted], groups: ['new', ...lineage] });
             return touchedJson({ screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), pushed: [], boardResized: resized, rippled: [] });
         };
         const next: GroupRec[] = [
-            ...groups.map(recOf).map((g) => (g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
+            ...groups.map(recOf).map((g) => (lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g)),
             { id: 'new', name: plan.name, ...(plan.parentId ? { parentId: plan.parentId } : {}), screenIds: plan.screenIds, style: styled.style },
         ];
         if (isGrouped(board)) {
-            const dirty = newDirty({ screens: plan.screenIds, groups: ['new', ...(plan.parentId ? [plan.parentId] : [])] });
-            const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...(plan.parentId ? [plan.parentId] : [])]) : [];
-            const pushed = preview ? addPreviewTo(dirty, preview, new Set(['new', ...(plan.parentId ? [plan.parentId] : [])]), groups) : [];
+            const dirty = newDirty({ screens: plan.screenIds, groups: ['new', ...lineage] });
+            const stray = preview ? strayPushes(preview, groups, new Set(plan.screenIds), ['new', ...lineage]) : [];
+            const pushed = preview ? addPreviewTo(dirty, preview, new Set(['new', ...lineage]), groups) : [];
             const touched: Touched = { screens: [...dirty.screens].sort(), arrows: [...(arrowScope(board, dirty) ?? [])].sort(), groups: [...dirty.groups].sort(), pushed, boardResized: preview?.boardResized ?? false, rippled: [] };
             return ok({
                 dryRun: true,
@@ -1074,13 +1084,13 @@ export const createFlowGroup: Handler = async (args) => {
     };
     const created: LoadedGroup = { id: rect.id, rect, title, meta };
     writeGroup(created);
-    takeFromParent(groups, plan.parentId, plan.takeFromParent);
+    takeFromParent(groups, lineage, plan.takeFromParent);
     for (const id of plan.screenIds) {
         const s = screens.find((x) => x.node.id === id);
         if (s) setFlowGroup(s, rect.id);
     }
 
-    const seedDirty = newDirty({ screens: plan.screenIds, groups: [rect.id, ...(plan.parentId ? [plan.parentId] : [])] });
+    const seedDirty = newDirty({ screens: plan.screenIds, groups: [rect.id, ...lineage] });
     seedDirty.baseline = preview?.baseline ?? null;
     const { fit, size, reroute, touched } = await syncBoard(board, screens, seedDirty);
     return ok({
@@ -1136,27 +1146,30 @@ export const updateFlowGroup: Handler = async (args) => {
     const scoped = scopeFromInput(args.scope);
     if (!scoped.ok) return fail(scoped.error);
 
+    const recs = groups.map(recOf);
+    const lineage = lineageOf(recs, plan.parentId);
+    const lineageBefore = lineageOf(recs, group.meta.parentId);
+    const subtree = descendantsOf(recs, group.id);
     if (isGrouped(board) && !bool(args, 'allowPush', false)) {
         const defs: PushGroup[] = pushGroupsOf(groups).map((g) => {
             if (g.id === group.id) {
                 const { parentId: _was, ...rest } = g;
                 return { ...rest, screenIds: plan.screenIds, metrics: metricsOf(styled.style), ...(plan.parentId ? { parentId: plan.parentId } : {}) };
             }
-            return g.id === plan.parentId ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
+            return lineage.includes(g.id) ? { ...g, screenIds: g.screenIds.filter((id) => !plan.takeFromParent.includes(id)) } : g;
         });
         const preview = await previewPush(board, screens, groups, { groups: defs });
-        const own = [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(group.meta.parentId ? [group.meta.parentId] : [])];
+        const own = [group.id, ...lineage, ...lineageBefore, ...subtree];
         const stray = strayPushes(preview, groups, new Set([...plan.removed, ...plan.screenIds]), own);
         if (stray.length) return fail(pushRefusal('update_flow_group', stray));
     }
 
     const before = group.meta.screenIds;
-    const parentBefore = group.meta.parentId;
     const { parentId: _old, scope: oldScope, ...rest } = group.meta;
     const scope = scoped.value === undefined ? oldScope : (scoped.value ?? undefined);
     group.meta = { ...rest, name: plan.name, screenIds: plan.screenIds, ...(plan.parentId ? { parentId: plan.parentId } : {}), ...(scope ? { scope } : {}), style: styled.style };
     writeGroup(group);
-    takeFromParent(groups, plan.parentId, plan.takeFromParent);
+    takeFromParent(groups, lineage, plan.takeFromParent);
     for (const id of plan.removed) {
         const s = screens.find((x) => x.node.id === id);
         if (s) setFlowGroup(s, null);
@@ -1167,7 +1180,7 @@ export const updateFlowGroup: Handler = async (args) => {
     }
 
     const changed = [...plan.removed, ...plan.screenIds.filter((id) => !before.includes(id))];
-    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...(plan.parentId ? [plan.parentId] : []), ...(parentBefore ? [parentBefore] : []), ...groups.filter((g) => g.meta.parentId === group.id).map((g) => g.id)] }));
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: changed, groups: [group.id, ...lineage, ...lineageBefore, ...subtree] }));
     return ok({
         groupId: group.id,
         boardId: board.node.id,
@@ -1200,7 +1213,7 @@ export const deleteFlowGroup: Handler = async (args) => {
         const kid = groups.find((g) => g.id === id);
         if (!kid) continue;
         const { parentId: _p, ...rest } = kid.meta;
-        kid.meta = rest;
+        kid.meta = { ...rest, ...(plan.newParentId ? { parentId: plan.newParentId } : {}) };
         writeGroup(kid);
     }
     for (const id of plan.screenIds) {
@@ -1211,7 +1224,7 @@ export const deleteFlowGroup: Handler = async (args) => {
     if (group.title) group.title.remove();
 
     const remaining = groups.length - 1;
-    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: plan.promote }), { releaseExtras: remaining === 0 });
+    const { fit, size, reroute, touched } = await syncBoard(board, screens, newDirty({ screens: plan.screenIds, groups: [...plan.promote, ...(plan.newParentId ? [plan.newParentId, ...ancestorsOf(groups.map(recOf), plan.newParentId)] : []), ...plan.promote.flatMap((id) => descendantsOf(groups.map(recOf), id))] }), { releaseExtras: remaining === 0 });
     return ok({
         deleted: group.id,
         boardId: board.node.id,
@@ -1441,10 +1454,10 @@ export async function createGroupsBatch(board: Board, screens: Screen[], specs: 
         layer.appendChild(rect);
         const title = figma.createFrame();
         layer.appendChild(title);
-        const meta: GroupMeta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...(plan.parentId ? { parentId: plan.parentId } : {}), style: defaultStyle(!!plan.parentId) };
+        const meta: GroupMeta = { boardId: board.node.id, name: plan.name, screenIds: plan.screenIds, rectId: rect.id, titleId: title.id, ...(plan.parentId ? { parentId: plan.parentId } : {}), style: defaultStyle(depthUnder(groups.map(recOf), plan.parentId)) };
         const made: LoadedGroup = { id: rect.id, rect, title, meta };
         writeGroup(made);
-        takeFromParent(groups, plan.parentId, plan.takeFromParent);
+        takeFromParent(groups, lineageOf(groups.map(recOf), plan.parentId), plan.takeFromParent);
         groups.push(made);
         for (const id of plan.screenIds) {
             const s = screens.find((x) => x.node.id === id);

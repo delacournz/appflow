@@ -2,12 +2,12 @@
  * Pure simulation of a grouped board's push: what moves when a box grows into a sibling. No `figma` global, no writes, so
  * `placeGroups` applies it and a dry run can read it.
  *
- * Each pass fits every box around its members (content footprints, internal arrow rects, children), takes the box together
+ * Each pass fits every box around its members (content footprints, internal arrow rects, children of any depth, deepest first), takes the box together
  * with its title bar as the footprint, and lets `resolveOverlaps` push right or down. Pushed screens carry their footprint
  * and the arrows that run between two screens moved by the same amount, so a push never stretches a box over lines it left
  * behind. Repeats because a push can grow a parent, up to `maxPasses`.
  */
-import { fitBox, GROUP_CLEAR, type BoxMetrics, type FittedBox } from './flow-group';
+import { fitTree, GROUP_CLEAR, type BoxMetrics, type FittedBox } from './flow-group';
 import { internalArrowRects, type GroupRec } from './flow-group-plan';
 import { planBlockShifts } from './grid-plan';
 import { overlapPairs, resolveOverlaps, type PlaceBox } from './group-place';
@@ -57,18 +57,7 @@ export function planGroupPush(groups: readonly PushGroup[], contents: ReadonlyMa
         });
         const inside = internalArrowRects(recs, arrowRects);
         const membersOf = (g: PushGroup): Rect[] => [...g.screenIds.flatMap((id) => (contents.has(id) ? [moveRect(contents.get(id) as Rect, shiftOf(id))] : [])), ...(inside.get(g.id) ?? [])];
-        const out = new Map<string, FittedBox>();
-        const kids = groups.filter((g) => g.parentId);
-        for (const g of kids) {
-            const m = membersOf(g);
-            if (m.length) out.set(g.id, fitBox(m, [], g.metrics));
-        }
-        for (const g of groups.filter((x) => !x.parentId)) {
-            const m = membersOf(g);
-            const inner = kids.flatMap((k) => (k.parentId === g.id && out.has(k.id) ? [out.get(k.id) as FittedBox] : []));
-            if (m.length || inner.length) out.set(g.id, fitBox(m, inner, g.metrics));
-        }
-        return out;
+        return fitTree(groups.map((g) => ({ id: g.id, ...(g.parentId ? { parentId: g.parentId } : {}), metrics: g.metrics })), (id) => membersOf(groups.find((g) => g.id === id) as PushGroup));
     };
 
     let boxes = fit();
