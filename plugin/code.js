@@ -2046,6 +2046,7 @@ ${logs.join(`
     }
     return out;
   }
+  var familyIdsOf = (nodes, id) => [id, ...descendantsOf(nodes, id)];
   var depthOf = (nodes, id) => ancestorsOf(nodes, id).length;
   function inCycle(nodes, id) {
     const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -4087,7 +4088,7 @@ ${logs.join(`
       touched: touchedJson(touched)
     });
   };
-  async function groupContext(groupId) {
+  async function groupContext(groupId, write = true) {
     const node = await sceneById(groupId);
     const meta = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
     if (!node || !meta)
@@ -4095,7 +4096,7 @@ ${logs.join(`
     const board = await loadBoard(meta.boardId);
     const { screens } = await loadScreens(board);
     const groups = await loadGroups(board);
-    reconcile(groups, screens, true);
+    reconcile(groups, screens, write);
     const group = groups.find((g) => g.id === node.id);
     return group ? { board, screens, groups, group } : { error: `${groupId} is not in the flow groups of its board.` };
   }
@@ -7631,6 +7632,102 @@ ${logs.join(`
     return ok({ dryRun, boards: boards.map((b) => b.node.id), added, refreshed, removed, skipped });
   };
 
+  // plugin-src/move-group-plan.ts
+  function resolveDelta(args, boxTopLeft) {
+    const absolute = args.x !== undefined || args.y !== undefined;
+    const relative = args.dx !== undefined || args.dy !== undefined;
+    if (absolute && relative)
+      return { ok: false, error: "Pass either x / y (target top-left of the group box) or dx / dy (distance), not both." };
+    if (!absolute && !relative)
+      return { ok: false, error: "move_group needs x and/or y (target top-left of the group box) or dx and/or dy (distance)." };
+    if (absolute)
+      return { ok: true, dx: args.x === undefined ? 0 : args.x - boxTopLeft.x, dy: args.y === undefined ? 0 : args.y - boxTopLeft.y };
+    return { ok: true, dx: args.dx ?? 0, dy: args.dy ?? 0 };
+  }
+  var intersects = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  var contains2 = (outer, inner) => inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
+  function findOverlaps(moved, others, ancestors) {
+    const out = [];
+    for (const o of others)
+      if (moved.some((m) => intersects(m, o.rect)))
+        out.push({ id: o.id, name: o.name, kind: "overlaps" });
+    for (const a of ancestors)
+      if (moved.some((m) => !contains2(a.rect, m)))
+        out.push({ id: a.id, name: a.name, kind: "outside-parent" });
+    return out;
+  }
+
+  // plugin-src/move-group.ts
+  var footprintOf2 = (g) => unionRect([rectOf(g.rect), ...g.title ? [rectOf(g.title)] : []]);
+  var shifted = (r, d) => ({ ...r, x: r.x + d.dx, y: r.y + d.dy });
+  var named = (g) => ({ id: g.id, name: g.meta.name });
+  var moveGroup = async (args) => {
+    const groupId = str(args, "groupId")?.replace("-", ":");
+    if (!groupId)
+      return fail("move_group needs groupId.");
+    const dryRun = bool(args, "dryRun", false);
+    const ctx = await groupContext(groupId, !dryRun);
+    if ("error" in ctx)
+      return fail(ctx.error);
+    const { board, screens, groups, group } = ctx;
+    if (!isGrouped(board))
+      return fail('move_group works on grouped boards only (each group has its own grid). Convert with reroute_flow { spacing: "grouped", dryRun: true } first.');
+    const tree = groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {} }));
+    const subtreeIds = new Set(familyIdsOf(tree, group.id));
+    const ancestorIds = new Set(ancestorsOf(tree, group.id));
+    const subtree = groups.filter((g) => subtreeIds.has(g.id));
+    const box = rectOf(group.rect);
+    const planned = resolveDelta({ x: num(args, "x"), y: num(args, "y"), dx: num(args, "dx"), dy: num(args, "dy") }, box);
+    if (!planned.ok)
+      return fail(planned.error);
+    const delta = { dx: planned.dx, dy: planned.dy };
+    const members = new Set(subtree.flatMap((g) => g.meta.screenIds));
+    const moving = screens.filter((s) => members.has(s.node.id));
+    const arrowIds = [...arrowScope(board, newDirty({ screens: moving.map((s) => s.node.id) })) ?? []].sort();
+    const landing = subtree.flatMap((g) => {
+      const r = footprintOf2(g);
+      return r ? [shifted(r, delta)] : [];
+    });
+    const asFootprint = (g, rect) => rect ? [{ id: g.id, name: g.meta.name, rect }] : [];
+    const overlaps = findOverlaps(landing, groups.filter((g) => !subtreeIds.has(g.id) && !ancestorIds.has(g.id)).flatMap((g) => asFootprint(g, footprintOf2(g))), groups.filter((g) => ancestorIds.has(g.id)).flatMap((g) => asFootprint(g, rectOf(g.rect))));
+    const allowOverlap = bool(args, "allowOverlap", false);
+    const refused = overlaps.length > 0 && !allowOverlap;
+    const list = overlaps.map((o) => `"${o.name}" (${o.id}, ${o.kind === "overlaps" ? "overlaps it" : "would leave its box"})`).join("; ");
+    if (refused && !dryRun)
+      return fail(`move_group would put "${group.meta.name}" on ${overlaps.length} other group${overlaps.length === 1 ? "" : "s"}: ${list}. Nothing was changed. Choose another position, or pass allowOverlap: true (only with the user's OK).`);
+    const dirty = newDirty({ screens: moving.map((s) => s.node.id), groups: subtree.map((g) => g.id) });
+    const summary = {
+      groupId: group.id,
+      boardId: board.node.id,
+      delta,
+      moved: { groups: subtree.map(named), screens: moving.map((s) => ({ id: s.node.id, name: s.node.name })) },
+      overlaps
+    };
+    const none = delta.dx === 0 && delta.dy === 0;
+    if (dryRun) {
+      const touched = { screens: [...dirty.screens].sort(), arrows: arrowIds, groups: [...dirty.groups].sort(), pushed: [], boardResized: false, rippled: [] };
+      return ok({ dryRun: true, ...summary, ...refused ? { needsAllowOverlap: true } : {}, reroute: { arrowIds }, touched: touchedJson(none ? { ...touched, screens: [], arrows: [], groups: [] } : touched) });
+    }
+    if (none)
+      return ok({ ...summary, reroute: { rerouted: 0, errors: [], warnings: [] }, touched: touchedJson({ screens: [], arrows: [], groups: [], pushed: [], boardResized: false, rippled: [] }) });
+    const before = boardFrameOf(board);
+    for (const s of moving)
+      await shiftScreen(s, delta.dx, delta.dy);
+    for (const g of subtree) {
+      for (const node of [g.rect, ...g.title ? [g.title] : []]) {
+        node.x += delta.dx;
+        node.y += delta.dy;
+      }
+      if (g.meta.layout)
+        setGroupLayout(g, { originX: g.meta.layout.originX + delta.dx, originY: g.meta.layout.originY + delta.dy });
+    }
+    await resizeBoard(board, screens, false, unionRect(subtree.flatMap((g) => footprintOf2(g) ?? [])));
+    const tally = newTally();
+    const reroute = tallyReroute(tally, await rerouteBoards([board], new Set(arrowIds)));
+    const touched = buildTouched({ board, before, dirty, tally });
+    return ok({ ...summary, reroute: { rerouted: reroute.rerouted ?? 0, errors: reroute.errors ?? [], warnings: reroute.warnings ?? [] }, touched: touchedJson(touched) });
+  };
+
   // plugin-src/flow-group-adopt.ts
   var TOL = 1;
   var MAX_FILL = 0.3;
@@ -7639,7 +7736,7 @@ ${logs.join(`
   var EXCLUDED_NAME = /^(Flow groups\s*·|Board background\s*·|Flow arrows|Flow arrow labels|Arrows)/;
   var HEADING_NAME = /^Section Heading/;
   var area = (r) => r.width * r.height;
-  var contains2 = (o, i) => i.x >= o.x - TOL && i.y >= o.y - TOL && i.x + i.width <= o.x + o.width + TOL && i.y + i.height <= o.y + o.height + TOL;
+  var contains3 = (o, i) => i.x >= o.x - TOL && i.y >= o.y - TOL && i.x + i.width <= o.x + o.width + TOL && i.y + i.height <= o.y + o.height + TOL;
   var hOverlap = (a, b) => Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > TOL;
   var centerX = (r) => r.x + r.width / 2;
   var isHeading = (c) => c.type === "INSTANCE" && HEADING_NAME.test(c.name);
@@ -7651,11 +7748,11 @@ ${logs.join(`
     const skipped = [];
     const screenIds = new Set(input.screens.map((s) => s.id));
     const live = input.candidates.filter((c) => !screenIds.has(c.id) && !EXCLUDED_NAME.test(c.name));
-    const insideScreen = (c) => input.screens.some((s) => contains2(s.rect, c.rect));
-    const rawBoxes = live.filter((c) => (c.type === "RECTANGLE" || c.type === "FRAME") && c.hasStroke && c.fillAlpha <= MAX_FILL && !insideScreen(c)).filter((c) => input.screens.some((s) => contains2(c.rect, s.rect))).sort((a, b) => area(b.rect) - area(a.rect));
+    const insideScreen = (c) => input.screens.some((s) => contains3(s.rect, c.rect));
+    const rawBoxes = live.filter((c) => (c.type === "RECTANGLE" || c.type === "FRAME") && c.hasStroke && c.fillAlpha <= MAX_FILL && !insideScreen(c)).filter((c) => input.screens.some((s) => contains3(c.rect, s.rect))).sort((a, b) => area(b.rect) - area(a.rect));
     const kept = [];
     for (const c of rawBoxes) {
-      const parent = [...kept].reverse().find((k) => contains2(k.c.rect, c.rect) && k.c.id !== c.id);
+      const parent = [...kept].reverse().find((k) => contains3(k.c.rect, c.rect) && k.c.id !== c.id);
       const depth = parent ? parent.depth + 1 : 0;
       kept.push({ c, ...parent ? { parent } : {}, depth });
     }
@@ -7669,13 +7766,13 @@ ${logs.join(`
       for (const t of titleCands) {
         if (used.has(t.id) || !hOverlap(t.rect, r))
           continue;
-        if (children.some((k) => contains2(k.c.rect, t.rect)))
+        if (children.some((k) => contains3(k.c.rect, t.rect)))
           continue;
         const bottom = t.rect.y + t.rect.height;
         let d;
         if (bottom <= r.y + TOL)
           d = r.y - bottom > ABOVE_GAP ? Infinity : r.y - bottom;
-        else if (t.rect.y >= r.y - TOL && contains2(r, t.rect) && t.rect.y - r.y <= r.height * TOP_BAND)
+        else if (t.rect.y >= r.y - TOL && contains3(r, t.rect) && t.rect.y - r.y <= r.height * TOP_BAND)
           d = t.rect.y - r.y;
         else
           d = Infinity;
@@ -7687,7 +7784,7 @@ ${logs.join(`
         titles.set(b.c.id, best.t);
       }
     }
-    const owner = (s) => kept.filter((b) => contains2(b.c.rect, s.rect)).sort((a, b) => area(a.c.rect) - area(b.c.rect))[0];
+    const owner = (s) => kept.filter((b) => contains3(b.c.rect, s.rect)).sort((a, b) => area(a.c.rect) - area(b.c.rect))[0];
     const own = new Map;
     for (const s of input.screens) {
       const o = owner(s);
@@ -7701,7 +7798,7 @@ ${logs.join(`
       const t = titles.get(b.c.id);
       const title = t ? titleOf(t) : null;
       const memberIds = own.get(b.c.id) ?? [];
-      const allMemberIds = input.screens.filter((s) => contains2(b.c.rect, s.rect)).map((s) => s.id);
+      const allMemberIds = input.screens.filter((s) => contains3(b.c.rect, s.rect)).map((s) => s.id);
       const notes = [];
       if (!title) {
         n += 1;
@@ -10408,6 +10505,7 @@ ${v.grid}`).join(`
     create_flow_group: createFlowGroup,
     update_flow_group: updateFlowGroup,
     delete_flow_group: deleteFlowGroup,
+    move_group: moveGroup,
     adopt_flow_groups: adoptFlowGroups,
     repair_board: repairBoard,
     adopt_board: adoptBoard,
@@ -10452,7 +10550,7 @@ ${v.grid}`).join(`
   figma.on("currentpagechange", activity);
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "948bd18f", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "b4b03f0e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10460,7 +10558,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"948bd18f"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"b4b03f0e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }
