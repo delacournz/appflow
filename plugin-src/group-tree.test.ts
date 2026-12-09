@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ancestorsOf, depthOf, descendantsOf, familyIdsOf, orderDeepestFirst, orderParentsFirst, wouldCycle } from './group-tree';
+import { ancestorsOf, depthOf, descendantsOf, familyIdsOf, inCycle, orderDeepestFirst, orderParentsFirst, wouldCycle } from './group-tree';
 
 const tree = [
     { id: 'c', parentId: 'b' },
@@ -31,6 +31,11 @@ describe('group-tree', () => {
         const loop = [{ id: 'p', parentId: 'q' }, { id: 'q', parentId: 'p' }];
         expect(ancestorsOf(loop, 'p')).toEqual(['q']);
         expect(descendantsOf(loop, 'p')).toEqual(['q']);
+    });
+    test('inCycle is true only for groups on a loop', () => {
+        const loop = [{ id: 'p', parentId: 'q' }, { id: 'q', parentId: 'p' }, { id: 't', parentId: 'p' }];
+        expect([inCycle(loop, 'p'), inCycle(loop, 'q'), inCycle(loop, 't')]).toEqual([true, true, false]);
+        expect(inCycle(tree, 'c')).toBe(false);
     });
     test('wouldCycle refuses self and descendants as parent', () => {
         expect(wouldCycle(tree, 'a', 'a')).toBe(true);

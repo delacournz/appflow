@@ -38,6 +38,18 @@ export const familyIdsOf = (nodes: readonly TreeNode[], id: string): string[] =>
 /** How many ancestors the group has (0 = top level). */
 export const depthOf = (nodes: readonly TreeNode[], id: string): number => ancestorsOf(nodes, id).length;
 
+/** Whether `id` is on a parent loop (walking up from it comes back to it). */
+export function inCycle(nodes: readonly TreeNode[], id: string): boolean {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const seen = new Set([id]);
+    for (let up = byId.get(id)?.parentId; up; up = byId.get(up)?.parentId) {
+        if (up === id) return true;
+        if (seen.has(up)) return false;
+        seen.add(up);
+    }
+    return false;
+}
+
 /** Whether making `parentId` the parent of `id` would make a group its own ancestor. */
 export const wouldCycle = (nodes: readonly TreeNode[], id: string, parentId: string): boolean => parentId === id || descendantsOf(nodes, id).includes(parentId);
 

@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
     boundaryExtras,
     CHILD_TITLE_SCALE,
+    edgeOf,
     fitBox,
     GROUP_CLEAR,
     GROUP_PAD,
@@ -12,6 +13,8 @@ import {
     ROUTE_TOP,
     strokeBands,
     defaultMetrics,
+    fitTree,
+    TITLE_SIZE_FLOOR,
     titleLineOf,
     TITLE_LABEL_CLEAR,
     TITLE_PAD_Y,
@@ -23,6 +26,7 @@ import {
     type ConflictContent,
     type ConflictGroup,
 } from './flow-group';
+import { depthOf } from './group-tree';
 import type { Rect } from './rect';
 import { trackStart, type Band } from './tracks';
 
@@ -68,14 +72,10 @@ function simulate(groups: SimGroup[], ungrouped: Cell[], e: Extras) {
     for (const c of ungrouped) addScreen(c);
     const fitted = new Map<string, ConflictGroup>();
     const rectsOf = (g: SimGroup) => (ids.get(g.id) ?? []).map((i) => contentOf.get(i) as Rect);
-    for (const g of groups.filter((x) => x.parentId)) {
-        const { box, title } = fitBox(rectsOf(g), [], defaultMetrics(true));
-        fitted.set(g.id, { id: g.id, parentId: g.parentId, box, title });
-    }
-    for (const g of groups.filter((x) => !x.parentId)) {
-        const kids = groups.filter((x) => x.parentId === g.id).map((k) => fitted.get(k.id) as ConflictGroup);
-        const { box, title } = fitBox(rectsOf(g), kids);
-        fitted.set(g.id, { id: g.id, box, title });
+    const fits = fitTree(groups.map((g) => ({ id: g.id, ...(g.parentId ? { parentId: g.parentId } : {}), metrics: defaultMetrics(depthOf(groups, g.id)) })), (id) => rectsOf(groups.find((x) => x.id === id) as SimGroup));
+    for (const g of groups) {
+        const f = fits.get(g.id);
+        if (f) fitted.set(g.id, { id: g.id, ...(g.parentId ? { parentId: g.parentId } : {}), box: f.box, title: f.title });
     }
     return { groups: [...fitted.values()], contents };
 }
@@ -102,6 +102,39 @@ describe('memberContentRect', () => {
     });
 });
 
+describe('defaultMetrics', () => {
+    test('title size steps down per depth and stops at the floor', () => {
+        expect([0, 1, 2, 3, 6].map((d) => defaultMetrics(d).titleSize)).toEqual([TITLE_SIZE, Math.round(TITLE_SIZE * CHILD_TITLE_SCALE), TITLE_SIZE_FLOOR, TITLE_SIZE_FLOOR, TITLE_SIZE_FLOOR]);
+        expect(defaultMetrics().titleSize).toBe(TITLE_SIZE);
+        expect(defaultMetrics(2).padding).toBe(GROUP_PAD);
+    });
+});
+
+describe('fitTree', () => {
+    const m = (id: string, x: number): Rect => ({ x, y: 0, width: W, height: H });
+    test('a grandparent wraps its child box and title, which wrap the grandchild box and title', () => {
+        const nodes = [
+            { id: 'gp', metrics: defaultMetrics(0) },
+            { id: 'p', parentId: 'gp', metrics: defaultMetrics(1) },
+            { id: 'c', parentId: 'p', metrics: defaultMetrics(2) },
+        ];
+        const fits = fitTree(nodes, (id) => (id === 'gp' ? [m('gp', 0)] : id === 'p' ? [m('p', 700)] : [m('c', 1400)]));
+        const [gp, p, c] = ['gp', 'p', 'c'].map((id) => fits.get(id) as { box: Rect; title: Rect });
+        const edge = (d: number) => edgeOf(defaultMetrics(d));
+        expect(c.box.x).toBe(1400 - edge(2));
+        expect(p.box.x + p.box.width).toBe(c.box.x + c.box.width + edge(1));
+        expect(p.box.y).toBe(c.title.y - edge(1));
+        expect(gp.box.x + gp.box.width).toBe(p.box.x + p.box.width + edge(0));
+        expect(gp.box.y).toBe(p.title.y - edge(0));
+        expect(gp.box.y).toBeLessThan(c.title.y);
+    });
+    test('a group with no screens takes its box from its children only; one with nothing is absent', () => {
+        const nodes = [{ id: 'gp', metrics: defaultMetrics(0) }, { id: 'p', parentId: 'gp', metrics: defaultMetrics(1) }, { id: 'c', parentId: 'p', metrics: defaultMetrics(2) }, { id: 'empty', metrics: defaultMetrics(0) }];
+        const fits = fitTree(nodes, (id) => (id === 'c' ? [m('c', 0)] : []));
+        expect([...fits.keys()].sort()).toEqual(['c', 'gp', 'p']);
+    });
+});
+
 describe('fitBox', () => {
     test('pads members by PAD+STROKE and sits the title bar flush on the box top, same x and width', () => {
         const m: Rect = { x: 1000, y: 2000, width: W, height: H };
@@ -117,7 +150,7 @@ describe('fitBox', () => {
     test('parent grows over child box and child title', () => {
         const a: Rect = { x: 0, y: 0, width: W, height: H };
         const b: Rect = { x: 700, y: 0, width: W, height: H };
-        const kid = fitBox([b], [], defaultMetrics(true));
+        const kid = fitBox([b], [], defaultMetrics(1));
         const parent = fitBox([a], [{ id: 'k', ...kid }]);
         expect(parent.box.x + parent.box.width).toBeGreaterThanOrEqual(kid.box.x + kid.box.width + EDGE);
         expect(parent.box.y).toBeLessThanOrEqual(kid.title.y - EDGE);
@@ -253,7 +286,7 @@ describe('boundaryExtras', () => {
             { id: 'Other', cells: cellsOf([0, 2]) },
         ];
         const e = extrasFor(groups, []);
-        const childTitle = titleHeightOf(defaultMetrics(true).titleSize);
+        const childTitle = titleHeightOf(defaultMetrics(1).titleSize);
         const childNeeded = 2 * EDGE + 2 * GROUP_CLEAR + childTitle + ROUTE_TOP;
         expect(at(e.rowExtra, 1)).toBe(Math.max(0, childNeeded + LANE - (ROW - H)));
         const parentNeeded = 2 * EDGE + 2 * GROUP_CLEAR + titleHeightOf(TITLE_SIZE) + ROUTE_TOP;
@@ -261,6 +294,35 @@ describe('boundaryExtras', () => {
         const ok = simulate(groups, [], e);
         expect(groupConflicts(ok.groups, ok.contents)).toEqual([]);
         expect(validateNesting(ok.groups)).toEqual([]);
+    });
+    test('three levels: grandchild stacked in a child, in a parent above another group', () => {
+        const groups: SimGroup[] = [
+            { id: 'Top', cells: [] },
+            { id: 'Mid', parentId: 'Top', cells: cellsOf([0, 0]) },
+            { id: 'Leaf', parentId: 'Mid', cells: cellsOf([0, 1], [1, 1]) },
+            { id: 'Leaf2', parentId: 'Mid', cells: cellsOf([0, 2]) },
+            { id: 'Other', cells: cellsOf([0, 3]) },
+        ];
+        const e = extrasFor(groups, []);
+        expect(at(e.rowExtra, 1)).toBeGreaterThan(0);
+        const ok = simulate(groups, [], e);
+        expect(groupConflicts(ok.groups, ok.contents)).toEqual([]);
+        expect(validateNesting(ok.groups)).toEqual([]);
+        const top = ok.groups.find((x) => x.id === 'Top') as ConflictGroup;
+        const leaf = ok.groups.find((x) => x.id === 'Leaf') as ConflictGroup;
+        expect(top.box.y).toBeLessThan(leaf.title.y);
+    });
+    test('a grandchild group deeper than its parent needs a taller entry gap only by its own title size', () => {
+        const groups: SimGroup[] = [
+            { id: 'Top', cells: cellsOf([0, 0]) },
+            { id: 'Mid', parentId: 'Top', cells: cellsOf([0, 1]) },
+            { id: 'Leaf', parentId: 'Mid', cells: cellsOf([0, 2]) },
+        ];
+        const e = extrasFor(groups, []);
+        const need = GROUP_PAD + GROUP_STROKE + GROUP_CLEAR + titleHeightOf(defaultMetrics(2).titleSize) + ROUTE_TOP;
+        expect(at(e.rowExtra, 2)).toBe(Math.max(0, need + LANE - (ROW - H)));
+        const ok = simulate(groups, [], e);
+        expect(groupConflicts(ok.groups, ok.contents)).toEqual([]);
     });
     test('nested band: child entry directly under parent title row', () => {
         const groups: SimGroup[] = [
@@ -315,6 +377,18 @@ describe('groupConflicts', () => {
         const kid = group('K', { x: 100, y: 200, width: 400, height: 400 });
         expect(groupConflicts([A, kid], []).some((i) => i.kind === 'group-overlaps-group')).toBe(true);
     });
+    test('a grandchild fully inside its grandparent through a child is fine, and its screens are not foreign to either', () => {
+        const kid = group('K', { x: 100, y: 200, width: 600, height: 500 }, 'A');
+        const grand = group('G', { x: 150, y: 250, width: 200, height: 200 }, 'K');
+        const s: ConflictContent = { kind: 'screen', id: 's', rect: { x: 200, y: 300, width: 100, height: 100 }, ownerGroupId: 'G' };
+        const issues = groupConflicts([A, kid, grand], [s]);
+        expect(issues.filter((i) => i.kind === 'group-overlaps-group' || i.kind === 'group-encloses-foreign')).toEqual([]);
+    });
+    test('a grandchild sticking out of its grandparent is an overlap', () => {
+        const kid = group('K', { x: 100, y: 200, width: 600, height: 500 }, 'A');
+        const grand = group('G', { x: 900, y: 250, width: 400, height: 200 }, 'K');
+        expect(groupConflicts([A, kid, grand], []).some((i) => i.kind === 'group-overlaps-group' && [i.groupId, i.otherId].includes('G') && [i.groupId, i.otherId].includes('A'))).toBe(true);
+    });
     test('group-encloses-foreign: non-member screen inside the box', () => {
         const foreign: ConflictContent = { kind: 'screen', id: 'x', rect: { x: 300, y: 300, width: 100, height: 100 } };
         expect(groupConflicts([A], [foreign])).toEqual([{ kind: 'group-encloses-foreign', groupId: 'A', screenId: 'x' }]);
@@ -339,9 +413,19 @@ describe('validateNesting', () => {
     test('valid one level', () => {
         expect(validateNesting([g('P', outer), g('C', { x: 50, y: 50, width: 200, height: 200 }, 'P')])).toEqual([]);
     });
-    test('depth > 1', () => {
-        const issues = validateNesting([g('P', outer), g('C', { x: 50, y: 50, width: 400, height: 400 }, 'P'), g('G', { x: 60, y: 60, width: 100, height: 100 }, 'C')]);
-        expect(issues).toContainEqual({ kind: 'nesting-too-deep', groupId: 'G' });
+    test('any depth is valid while each child sits inside its parent', () => {
+        const chain = [g('P', outer), g('C', { x: 50, y: 50, width: 400, height: 400 }, 'P'), g('G', { x: 60, y: 60, width: 100, height: 100 }, 'C'), g('H', { x: 70, y: 70, width: 50, height: 50 }, 'G')];
+        expect(validateNesting(chain)).toEqual([]);
+    });
+    test('a grandchild outside its own parent is flagged', () => {
+        const issues = validateNesting([g('P', outer), g('C', { x: 50, y: 50, width: 400, height: 400 }, 'P'), g('G', { x: 600, y: 60, width: 100, height: 100 }, 'C')]);
+        expect(issues).toEqual([{ kind: 'child-outside-parent', groupId: 'G', parentId: 'C' }]);
+    });
+    test('a parent loop is reported on each group in it', () => {
+        const issues = validateNesting([g('A', outer, 'B'), g('B', outer, 'A'), g('T', outer, 'A')]);
+        expect(issues).toContainEqual({ kind: 'nesting-cycle', groupId: 'A' });
+        expect(issues).toContainEqual({ kind: 'nesting-cycle', groupId: 'B' });
+        expect(issues.filter((i) => i.kind === 'nesting-cycle' && i.groupId === 'T')).toEqual([]);
     });
     test('child outside parent', () => {
         const issues = validateNesting([g('P', outer), g('C', { x: 900, y: 50, width: 400, height: 400 }, 'P')]);

@@ -39,8 +39,8 @@ function describe(i: GroupIssue | NestingIssue | ArrowLayoutIssue): string {
             return `Group ${i.groupId} encloses screen ${i.screenId} that is not a member`;
         case 'title-overlaps':
             return `Title of group ${i.groupId} overlaps ${i.withKind} ${i.withId}`;
-        case 'nesting-too-deep':
-            return `Group ${i.groupId} is nested more than one level`;
+        case 'nesting-cycle':
+            return `Group ${i.groupId} is its own ancestor; give it a parent outside its own subtree`;
         case 'child-outside-parent':
             return `Group ${i.groupId} sticks out of its parent ${i.parentId}`;
         case 'parent-missing':

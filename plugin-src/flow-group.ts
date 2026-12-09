@@ -1,4 +1,5 @@
 import { overlapsAny } from './duplicate-plan';
+import { ancestorsOf, depthOf, descendantsOf, inCycle, orderDeepestFirst } from './group-tree';
 import type { GroupMeta, GroupStyle } from './flowmeta';
 import { unionRect, type Rect } from './rect';
 import { ROUTE_ABOVE } from './screen-group';
@@ -37,8 +38,10 @@ export const TITLE_PAD_X = 64;
 /** Default title bar fill and title text colour. */
 export const TITLE_FILL = '#2C2C2C';
 export const TITLE_COLOR = '#FFFFFF';
-/** A nested child's title is this fraction of `TITLE_SIZE`. */
+/** Each level of nesting shrinks the default title to this fraction of the level above, down to `TITLE_SIZE_FLOOR`. */
 export const CHILD_TITLE_SCALE = 0.66;
+/** The smallest default title size, so a deeply nested title stays readable. */
+export const TITLE_SIZE_FLOOR = 48;
 /** Estimated line height multiplier used for planning before the text is rendered. */
 export const TITLE_LINE_HEIGHT = 1.2;
 /** Space reserved above the route text for Figma's own frame title. */
@@ -54,11 +57,11 @@ export type FittedBox = { box: Rect; title: Rect };
 /** Per-group spacing options (a subset of `GroupStyle`). */
 export type BoxMetrics = { padding: number; strokeWeight: number; titleSize: number };
 
-/** The metrics a group gets when its style says nothing; a nested child's title is smaller. */
-export const defaultMetrics = (nested = false): BoxMetrics => ({
+/** The metrics a group gets when its style says nothing; the title shrinks per nesting `depth` (96, 63, then 48 and no smaller). */
+export const defaultMetrics = (depth = 0): BoxMetrics => ({
     padding: GROUP_PAD,
     strokeWeight: GROUP_STROKE,
-    titleSize: nested ? Math.round(TITLE_SIZE * CHILD_TITLE_SCALE) : TITLE_SIZE,
+    titleSize: depth <= 0 ? TITLE_SIZE : Math.max(TITLE_SIZE_FLOOR, Math.round(TITLE_SIZE * CHILD_TITLE_SCALE ** depth)),
 });
 
 /** Line height of the title text in px: set explicitly on the node so planning and rendering agree. */
@@ -95,6 +98,22 @@ export function fitBox(members: readonly Rect[], children: readonly FittedBox[] 
     return { box, title };
 }
 
+export type FitNode = { id: string; parentId?: string; metrics: BoxMetrics };
+
+/**
+ * Every group's box and title bar, fitted deepest first so each box wraps its own members plus the boxes and title bars of
+ * its children (which already wrap theirs). A group with neither members nor fitted children has no entry.
+ */
+export function fitTree(groups: readonly FitNode[], membersOf: (id: string) => readonly Rect[]): Map<string, FittedBox> {
+    const out = new Map<string, FittedBox>();
+    for (const g of orderDeepestFirst(groups)) {
+        const members = membersOf(g.id);
+        const inner = groups.flatMap((k) => (k.parentId === g.id && out.has(k.id) ? [out.get(k.id) as FittedBox] : []));
+        if (members.length || inner.length) out.set(g.id, fitBox(members, inner, g.metrics));
+    }
+    return out;
+}
+
 /** Four thin rects (top, bottom, left, right) covering the stroke, each inflated by `GROUP_CLEAR`. Content must stay out of these. */
 export function strokeBands(box: Rect, stroke: number = GROUP_STROKE): [Rect, Rect, Rect, Rect] {
     const t = stroke + 2 * GROUP_CLEAR;
@@ -111,9 +130,9 @@ export function strokeBands(box: Rect, stroke: number = GROUP_STROKE): [Rect, Re
 export type BoundaryGroup = {
     id: string;
     parentId?: string;
-    /** Grid cells of the group's own screens. A parent's range also covers its children. */
+    /** Grid cells of the group's own screens. A parent's range also covers all its descendants. */
     cells: readonly Cell[];
-    /** This group's own spacing; absent = defaults (smaller title when nested). */
+    /** This group's own spacing; absent = defaults (a smaller title the deeper it nests). */
     metrics?: BoxMetrics;
 };
 
@@ -176,7 +195,8 @@ function planBoundary(input: BoundaryInput): { extras: BoundaryExtras; need: { c
     const { groups, ungrouped, base, laneBand } = input;
     const ranges = new Map<string, Range>();
     for (const g of groups) {
-        const own = [...g.cells, ...groups.filter((k) => k.parentId === g.id).flatMap((k) => k.cells)];
+        const kin = new Set(descendantsOf(groups, g.id));
+        const own = [...g.cells, ...groups.filter((k) => kin.has(k.id)).flatMap((k) => k.cells)];
         const r = rangeOf(own);
         if (r) ranges.set(g.id, r);
     }
@@ -186,7 +206,7 @@ function planBoundary(input: BoundaryInput): { extras: BoundaryExtras; need: { c
     const chainAt = (col: number, row: number): BoundaryGroup[] =>
         ranged
             .filter((g) => inRange(ranges.get(g.id) as Range, col, row))
-            .sort((a, b) => Number(!!a.parentId) - Number(!!b.parentId));
+            .sort((a, b) => depthOf(groups, a.id) - depthOf(groups, b.id));
     const occupied = (col: number, row: number, chain: BoundaryGroup[]): boolean => chain.length > 0 || ungroupedKeys.has(`${col},${row}`);
 
     const allRanges = [...ranges.values()];
@@ -195,7 +215,7 @@ function planBoundary(input: BoundaryInput): { extras: BoundaryExtras; need: { c
     if (!cols.length) return { extras: { colExtra: [], rowExtra: [] }, need: { col: 0, row: 0 } };
     const [minC, maxC, minR, maxR] = [Math.min(...cols), Math.max(...cols), Math.min(...rows), Math.max(...rows)];
 
-    const metricsOf = (g: BoundaryGroup): BoxMetrics => g.metrics ?? defaultMetrics(!!g.parentId);
+    const metricsOf = (g: BoundaryGroup): BoxMetrics => g.metrics ?? defaultMetrics(depthOf(groups, g.id));
     const titleOf = (g: BoundaryGroup): number => titleHeightOf(metricsOf(g).titleSize);
 
     /** Distance needed between the content on either side of a boundary, before the lane band is added. */
@@ -341,11 +361,11 @@ export type GroupIssue =
  * Everything wrong with a set of fitted groups. Stroke bands (stroke + CLEAR) must miss all content;
  * titles must miss content (labels by TITLE_LABEL_CLEAR, the rest by CLEAR), other titles and other boxes' bands;
  * unrelated boxes must stay CLEAR apart.
- * A child fully inside its declared parent is allowed. Non-member screens may not sit inside a box.
+ * A descendant fully inside its declared ancestor is allowed. Non-member screens may not sit inside a box.
  */
 export function groupConflicts(groups: readonly ConflictGroup[], contents: readonly ConflictContent[]): GroupIssue[] {
     const issues: GroupIssue[] = [];
-    const descendants = (id: string): Set<string> => new Set([id, ...groups.filter((g) => g.parentId === id).map((g) => g.id)]);
+    const descendants = (id: string): Set<string> => new Set([id, ...descendantsOf(groups, id)]);
 
     for (const g of groups) {
         const bands = strokeBands(g.box, g.strokeWeight);
@@ -375,7 +395,7 @@ export function groupConflicts(groups: readonly ConflictGroup[], contents: reado
     for (let i = 0; i < groups.length; i++) {
         for (let j = i + 1; j < groups.length; j++) {
             const [a, b] = [groups[i] as ConflictGroup, groups[j] as ConflictGroup];
-            const child = a.parentId === b.id ? a : b.parentId === a.id ? b : null;
+            const child = ancestorsOf(groups, a.id).includes(b.id) ? a : ancestorsOf(groups, b.id).includes(a.id) ? b : null;
             const parent = child === a ? b : a;
             const bad = child ? overlaps(child.box, parent.box) && !contains(parent.box, child.box) : overlaps(inflate(a.box, GROUP_CLEAR), b.box);
             if (bad) issues.push({ kind: 'group-overlaps-group', groupId: a.id, otherId: b.id });
@@ -385,11 +405,11 @@ export function groupConflicts(groups: readonly ConflictGroup[], contents: reado
 }
 
 export type NestingIssue =
-    | { kind: 'nesting-too-deep'; groupId: string }
+    | { kind: 'nesting-cycle'; groupId: string }
     | { kind: 'child-outside-parent'; groupId: string; parentId: string }
     | { kind: 'parent-missing'; groupId: string; parentId: string };
 
-/** One level of nesting only; a child's box must lie fully inside its parent's. */
+/** Groups nest to any depth; a child's box must lie fully inside its parent's, and parents may not loop. */
 export function validateNesting(groups: readonly ConflictGroup[]): NestingIssue[] {
     const byId = new Map(groups.map((g) => [g.id, g]));
     const issues: NestingIssue[] = [];
@@ -400,7 +420,7 @@ export function validateNesting(groups: readonly ConflictGroup[]): NestingIssue[
             issues.push({ kind: 'parent-missing', groupId: g.id, parentId: g.parentId });
             continue;
         }
-        if (parent.parentId) issues.push({ kind: 'nesting-too-deep', groupId: g.id });
+        if (inCycle(groups, g.id)) issues.push({ kind: 'nesting-cycle', groupId: g.id });
         if (!contains(parent.box, g.box)) issues.push({ kind: 'child-outside-parent', groupId: g.id, parentId: parent.id });
     }
     return issues;
