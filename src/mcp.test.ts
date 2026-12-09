@@ -655,6 +655,21 @@ describe('flow group tools', () => {
         expect(by('describe_board')?.description ?? '').toContain('groupTree');
     });
 
+    test('move_group is listed, takes x/y or dx/dy and is taught by the instructions and the skill', async () => {
+        const mc = await client();
+        const tools = await listTools();
+        const t = tools.find((x) => x.name === 'move_group');
+        expect(t?.inputSchema.required).toEqual(['groupId']);
+        for (const k of ['x', 'y', 'dx', 'dy', 'allowOverlap', 'dryRun', 'file']) expect(t?.inputSchema.properties).toHaveProperty(k);
+        expect(t?.description ?? '').toContain('touched');
+        expect(mc.getInstructions()).toContain('move_group');
+        const content = (await mc.readResource({ uri: 'skill://appflow/flow-layout/SKILL.md' })).contents[0];
+        expect(content && 'text' in content ? content.text : '').toContain('move_group');
+        const c = ctx({ move_group: { ok: true, result: { groupId: '7:1' } } });
+        await call('move_group', { groupId: '7:1', x: 10, y: 20, allowOverlap: true }, c);
+        expect(c.calls[0]?.args).toEqual({ groupId: '7:1', x: 10, y: 20, allowOverlap: true });
+    });
+
     test('instructions and the layout skill teach flow groups', async () => {
         const mc = await client();
         expect(mc.getInstructions()).toContain('create_flow_group');
