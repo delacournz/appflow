@@ -46,13 +46,19 @@ export function scopeFromInput(raw: unknown): ScopeInput {
     return { ok: true, value: { kind: 'deferred', milestone: milestone.value, note: note.value } };
 }
 
-/** A group's own scope, else its parent's. */
-export function effectiveScope(group: { scope?: GroupScope; parentId?: string }, byId: ReadonlyMap<string, { scope?: GroupScope }>): GroupScope | undefined {
+/** A group's own scope, else the nearest ancestor's that has one (a parent loop ends the search). */
+export function effectiveScope(group: { scope?: GroupScope; parentId?: string }, byId: ReadonlyMap<string, { scope?: GroupScope; parentId?: string }>): GroupScope | undefined {
     if (group.scope) return group.scope;
-    return group.parentId ? byId.get(group.parentId)?.scope : undefined;
+    const seen = new Set<string>();
+    for (let up = group.parentId; up && !seen.has(up); up = byId.get(up)?.parentId) {
+        seen.add(up);
+        const scope = byId.get(up)?.scope;
+        if (scope) return scope;
+    }
+    return undefined;
 }
 
-/** Ids of the groups whose effective scope is deferred: their own, or a parent's when they have none. */
+/** Ids of the groups whose effective scope is deferred: their own, or the nearest ancestor's when they have none. */
 export function deferredGroupIds(groups: readonly { id: string; parentId?: string; scope?: GroupScope }[]): Set<string> {
     const byId = new Map(groups.map((g) => [g.id, g]));
     return new Set(groups.filter((g) => effectiveScope(g, byId)?.kind === 'deferred').map((g) => g.id));

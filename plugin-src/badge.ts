@@ -2,7 +2,7 @@ import { emptyTouched, touchedJson } from './touched';
 import type { JsonObject } from '../shared/protocol';
 import { boardsFor, collectBadges, collectScreens, raiseArrows, readMeta, rectOf, sceneById, type Board } from './flow';
 import { orphanBadges } from './badge-link';
-import { FLOW_NAMESPACE, GROUP_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type BuildStatus, type ScreenMeta } from './flowmeta';
+import { FLOW_NAMESPACE, GROUP_KEY, SCREEN_KEY, parseGroupMeta, parseScreenMeta, type BuildStatus, type GroupMeta, type ScreenMeta } from './flowmeta';
 import { badgeNeedsRedraw, badgeSpecFor, effectiveScope } from './scope';
 import { fitRoute } from './anatomy';
 import { badgeFallbackOffset } from './screen-group';
@@ -35,14 +35,19 @@ async function fontFor(label: SceneNode | null): Promise<FontName> {
     }
 }
 
-/** Whether the screen's flow group (or that group's parent) is deferred. */
+/** Whether the screen's flow group, or the nearest ancestor group with a scope, is deferred. */
 export async function isDeferredScreen(meta: ScreenMeta): Promise<boolean> {
     const node = meta.flowGroupId ? await sceneById(meta.flowGroupId) : null;
     const group = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
     if (!group) return false;
-    const parentNode = group.parentId ? await sceneById(group.parentId) : null;
-    const parent = parentNode ? readMeta(parentNode, GROUP_KEY, parseGroupMeta) : null;
-    const byId = new Map(group.parentId && parent ? [[group.parentId, parent]] : []);
+    const byId = new Map<string, GroupMeta>();
+    for (let up = group.parentId; up && !byId.has(up); ) {
+        const upNode = await sceneById(up);
+        const upMeta = upNode ? readMeta(upNode, GROUP_KEY, parseGroupMeta) : null;
+        if (!upMeta) break;
+        byId.set(up, upMeta);
+        up = upMeta.parentId;
+    }
     return effectiveScope(group, byId)?.kind === 'deferred';
 }
 

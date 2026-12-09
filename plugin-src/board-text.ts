@@ -139,10 +139,15 @@ function renderGroups(groups: readonly BoardGroup[], screens: readonly BoardScre
         return `${'  '.repeat(depth)}${g.name} (${g.id})${scope}${members ? `: ${members}` : ''}`;
     };
     const lines: string[] = [];
-    for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId))) {
-        lines.push(line(g, 0));
-        for (const k of groups.filter((x) => x.parentId === g.id)) lines.push(line(k, 1));
-    }
+    const placed = new Set<string>();
+    const walk = (g: BoardGroup, depth: number): void => {
+        if (placed.has(g.id)) return;
+        placed.add(g.id);
+        lines.push(line(g, depth));
+        for (const k of groups.filter((x) => x.parentId === g.id)) walk(k, depth + 1);
+    };
+    for (const g of groups.filter((x) => !x.parentId || !byId.has(x.parentId))) walk(g, 0);
+    for (const g of groups) walk(g, 0);
     return { rows, tree: lines.join('\n'), issues };
 }
 

@@ -138,6 +138,43 @@ describe('flow groups', () => {
         expect(out.issues).toEqual([]);
     });
 
+    test('indents the tree one step per level, children under their parent in any order', () => {
+        const screens = [at('a', 'Welcome', 0, 0, { flowGroupId: 'g1' }), at('b', 'Send', 1, 0, { flowGroupId: 'g3' }), at('c', 'Flow 1', 2, 0, { flowGroupId: 'g4' })];
+        const out = renderBoard(
+            withGroups(
+                [
+                    { id: 'g4', name: 'Flow 1', parentId: 'g2', screenIds: ['c'], box, visible: true },
+                    { id: 'g1', name: 'Payments', screenIds: ['a'], box, visible: true },
+                    { id: 'g3', name: 'P2P payments', parentId: 'g1', screenIds: ['b'], box, visible: true },
+                    { id: 'g2', name: 'Merchant payments', parentId: 'g1', screenIds: [], box, visible: true },
+                ],
+                screens,
+            ),
+            10,
+        );
+        expect(out.groupTree).toBe('Payments (g1): Welcome\n  P2P payments (g3): Send\n  Merchant payments (g2)\n    Flow 1 (g4): Flow 1');
+        expect(out.issues).toEqual([]);
+    });
+
+    test('a grandchild inherits its grandparent scope in the tree and flags its screens', () => {
+        const screens = [at('a', 'Welcome', 0, 0, { flowGroupId: 'g1' }), at('b', 'Deep', 1, 0, { flowGroupId: 'g3' })];
+        const wip = { kind: 'wip' as const, note: null };
+        const out = renderBoard(
+            withGroups(
+                [
+                    { id: 'g1', name: 'Top', screenIds: ['a'], box, visible: true, scope: wip },
+                    { id: 'g2', name: 'Mid', parentId: 'g1', screenIds: [], box, visible: true },
+                    { id: 'g3', name: 'Leaf', parentId: 'g2', screenIds: ['b'], box, visible: true },
+                ],
+                screens,
+            ),
+            10,
+        );
+        expect(out.groups.map((g) => g.scope)).toEqual([wip, wip, wip]);
+        expect(out.groupTree).toBe('Top (g1) [wip]: Welcome\n  Mid (g2) [wip]\n    Leaf (g3) [wip]: Deep');
+        expect(out.screens.filter((s) => s.wip).map((s) => s.name)).toEqual(['Welcome', 'Deep']);
+    });
+
     test('shows scope on groups, the tree and deferred screens, children inheriting', () => {
         const screens = [at('a', 'Welcome', 0, 0, { flowGroupId: 'g1' }), at('b', 'Passkey', 1, 0, { flowGroupId: 'g2' }), at('c', 'Home', 1, 1, { flowGroupId: 'g3' })];
         const deferred = { kind: 'deferred' as const, milestone: 'M3', note: null };

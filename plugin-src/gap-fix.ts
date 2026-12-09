@@ -1,5 +1,6 @@
 import { GROUP_CLEAR, type Cell } from './flow-group';
 import type { Rect } from './rect';
+import { ancestorsOf, type TreeNode } from './group-tree';
 import { cleanExtras, type Band } from './tracks';
 
 /**
@@ -29,10 +30,10 @@ const interleaved = (a: readonly Cell[], b: readonly Cell[]): boolean => {
     return ac[0] <= bc[1] && bc[0] <= ac[1] && ar[0] <= br[1] && br[0] <= ar[1];
 };
 
-/** The wanted gap for a pair, or null when they are not neighbours. */
-const wanted = (a: Block, b: Block): number | null => {
+/** The wanted gap for a pair, or null when they are not neighbours (an ancestor and its descendant never are). */
+const wanted = (a: Block, b: Block, tree: readonly TreeNode[]): number | null => {
     if (!a.grouped && !b.grouped) return null;
-    if (a.parentId === b.id || b.parentId === a.id) return null;
+    if (ancestorsOf(tree, a.id).includes(b.id) || ancestorsOf(tree, b.id).includes(a.id)) return null;
     return a.grouped && b.grouped ? GROUP_GAP : CONTENT_GAP;
 };
 
@@ -44,6 +45,7 @@ const wanted = (a: Block, b: Block): number | null => {
  * The result is what to ADD on top of the extras already in place; bands sharing a track and lines take the largest need.
  */
 export function gapDeficits(blocks: readonly Block[]): Deficits {
+    const tree = blocks.map((b) => ({ id: b.id, ...(b.parentId ? { parentId: b.parentId } : {}) }));
     const need = new Map<string, Band>();
     const uniform = { col: 0, row: 0 };
     const raise = (axis: 'c' | 'r', at: number, from: number, to: number, px: number) => {
@@ -54,7 +56,7 @@ export function gapDeficits(blocks: readonly Block[]): Deficits {
     for (let i = 0; i < blocks.length; i++) {
         for (let j = i + 1; j < blocks.length; j++) {
             const [a, b] = [blocks[i] as Block, blocks[j] as Block];
-            const gap = wanted(a, b);
+            const gap = wanted(a, b, tree);
             if (gap === null || !a.cells.length || !b.cells.length) continue;
             if (interleaved(a.cells, b.cells)) continue;
             const overlapX = Math.min(right(a.rect), right(b.rect)) - Math.max(a.rect.x, b.rect.x);

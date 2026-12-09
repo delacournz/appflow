@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { planAdopt, type Candidate, type ScreenRect } from './flow-group-adopt';
+import { adoptSpecs, planAdopt, type Candidate, type PlannedGroup, type ScreenRect } from './flow-group-adopt';
 
 const scr = (id: string, x: number, y: number): ScreenRect => ({ id, name: id, rect: { x, y, width: 100, height: 200 } });
 const box = (id: string, x: number, y: number, w: number, h: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -65,10 +65,53 @@ describe('planAdopt boxes', () => {
         expect(outer?.parentKey).toBeUndefined();
     });
 
-    test('depth beyond one level is skipped', () => {
-        const r = planAdopt({ screens: [scr('s1', 200, 200)], candidates: [box('a', 0, 0, 1000, 1000), box('b', 100, 100, 600, 600), box('c', 150, 150, 300, 400)] });
-        expect(r.groups).toHaveLength(2);
-        expect(r.skipped.some((s) => s.id === 'c' && /nest/i.test(s.reason))).toBe(true);
+    test('boxes nest to any depth: each takes its smallest enclosing box as parent', () => {
+        const r = planAdopt({
+            screens: [scr('s1', 200, 200), scr('s2', 600, 200), scr('s3', 900, 200)],
+            candidates: [
+                box('a', 0, 0, 1400, 1000),
+                box('b', 100, 100, 1000, 600),
+                box('c', 150, 150, 600, 400),
+                box('d', 180, 180, 250, 300),
+                text('ta', 'Payments', 10, 0),
+                text('tb', 'Merchant', 110, 100),
+                text('tc', 'Flow 1', 160, 150),
+                text('td', 'Step', 190, 180),
+            ],
+        });
+        expect(r.skipped).toEqual([]);
+        expect(r.groups).toHaveLength(4);
+        const by = (n: string) => r.groups.find((g) => g.name === n);
+        expect(by('Merchant')?.parentKey).toBe(by('Payments')?.key);
+        expect(by('Flow 1')?.parentKey).toBe(by('Merchant')?.key);
+        expect(by('Step')?.parentKey).toBe(by('Flow 1')?.key);
+        expect(by('Step')?.memberIds).toEqual(['s1']);
+        expect(by('Flow 1')?.memberIds).toEqual(['s2']);
+        expect(by('Payments')?.allMemberIds.sort()).toEqual(['s1', 's2', 's3']);
+    });
+});
+
+describe('adoptSpecs', () => {
+    const pg = (key: string, memberIds: string[], allMemberIds: string[], parentKey?: string): PlannedGroup => ({
+        key,
+        name: key,
+        memberIds,
+        allMemberIds,
+        ...(parentKey ? { parentKey } : {}),
+        sourceNodeIds: [],
+        source: 'box',
+        confidence: 'high',
+        notes: [],
+    });
+    test('orders parents before children at any depth, whatever the input order', () => {
+        const specs = adoptSpecs([pg('leaf', ['c'], ['c'], 'mid'), pg('mid', ['b'], ['b', 'c'], 'top'), pg('top', ['a'], ['a', 'b', 'c'])]);
+        expect(specs.map((x) => x.key)).toEqual(['top', 'mid', 'leaf']);
+        expect(specs[0]?.screenIds).toEqual(['a', 'b', 'c']);
+    });
+    test('a middle box with no screens of its own claims its descendants screens so it can be created', () => {
+        const specs = adoptSpecs([pg('top', ['a'], ['a', 'c']), pg('mid', [], ['c'], 'top'), pg('leaf', ['c'], ['c'], 'mid')]);
+        expect(specs.find((x) => x.key === 'mid')?.screenIds).toEqual(['c']);
+        expect(specs.find((x) => x.key === 'leaf')?.screenIds).toEqual(['c']);
     });
 });
 

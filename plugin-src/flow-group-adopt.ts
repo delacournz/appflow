@@ -2,6 +2,7 @@
  * Pure detection for adopt_flow_groups: finds hand-drawn group boxes (stroked, unfilled rectangles/frames around screens)
  * and `Section Heading` instances in plain node data, and plans flow groups from them. No `figma` global.
  */
+import { orderParentsFirst } from './group-tree';
 import type { Rect } from './rect';
 
 export type CandidateType = 'RECTANGLE' | 'FRAME' | 'TEXT' | 'INSTANCE';
@@ -63,10 +64,6 @@ export function planAdopt(input: AdoptInput): AdoptPlan {
     for (const c of rawBoxes) {
         const parent = [...kept].reverse().find((k) => contains(k.c.rect, c.rect) && k.c.id !== c.id);
         const depth = parent ? parent.depth + 1 : 0;
-        if (depth > 1) {
-            skipped.push({ id: c.id, name: c.name, reason: `nesting deeper than one level (inside "${parent?.c.name}"); its screens stay with the enclosing group` });
-            continue;
-        }
         kept.push({ c, ...(parent ? { parent } : {}), depth });
     }
 
@@ -155,4 +152,23 @@ export function planAdopt(input: AdoptInput): AdoptPlan {
         });
     }
     return { groups, skipped };
+}
+
+
+/** A group to create from a plan: parents come before their children, so each child can take its screens from an ancestor that holds them. */
+export type AdoptSpec = { key: string; name: string; screenIds: string[]; parentKey?: string };
+
+/**
+ * The create specs for a plan, shallowest groups first at any depth. A top group takes every screen inside its box; a nested
+ * group takes its own screens, or, when all its screens sit in deeper boxes, those too (a group needs one screen to be created;
+ * its children then take them from it).
+ */
+export function adoptSpecs(groups: readonly PlannedGroup[]): AdoptSpec[] {
+    const ordered = orderParentsFirst(groups.map((g) => ({ id: g.key, ...(g.parentKey ? { parentId: g.parentKey } : {}), g }))).map((x) => x.g);
+    return ordered.map((g) => ({
+        key: g.key,
+        name: g.name,
+        screenIds: g.parentKey ? (g.memberIds.length ? g.memberIds : g.allMemberIds) : g.allMemberIds,
+        ...(g.parentKey ? { parentKey: g.parentKey } : {}),
+    }));
 }

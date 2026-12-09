@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { GroupScope } from './flowmeta';
 import { DEFERRED_TAG, SCOPE_COLORS, WIP_TAG, badgeNeedsRedraw, badgeSpecFor, deferredGroupIds, effectiveScope, parseScope, scopeFromInput, scopeLook } from './scope';
 import { BADGE_SPECS } from './screen-status';
 
@@ -60,6 +61,21 @@ describe('effectiveScope', () => {
     test('a child without one inherits its parent', () => {
         expect(effectiveScope({ parentId: 'p' }, groups)).toEqual({ kind: 'deferred', milestone: 'M3', note: null });
     });
+    test('a grandchild inherits from its grandparent, through a parent with none', () => {
+        const tree = new Map<string, { scope?: GroupScope; parentId?: string }>([
+            ['top', { scope: { kind: 'wip', note: null } }],
+            ['mid', { parentId: 'top' }],
+            ['own', { parentId: 'mid', scope: { kind: 'confirmed' } }],
+            ['leaf', { parentId: 'own' }],
+        ]);
+        expect(effectiveScope({ parentId: 'mid' }, tree)).toEqual({ kind: 'wip', note: null });
+        expect(effectiveScope({ parentId: 'own' }, tree)).toEqual({ kind: 'confirmed' });
+        expect(effectiveScope({ parentId: 'leaf' }, tree)).toEqual({ kind: 'confirmed' });
+    });
+    test('a parent loop does not hang', () => {
+        const loop = new Map<string, { scope?: GroupScope; parentId?: string }>([['p', { parentId: 'q' }], ['q', { parentId: 'p' }]]);
+        expect(effectiveScope({ parentId: 'p' }, loop)).toBeUndefined();
+    });
     test('none anywhere is undefined', () => {
         expect(effectiveScope({ parentId: 'q' }, groups)).toBeUndefined();
         expect(effectiveScope({}, groups)).toBeUndefined();
@@ -76,6 +92,17 @@ describe('deferredGroupIds', () => {
             { id: 'e' },
         ]);
         expect([...ids].sort()).toEqual(['a', 'b']);
+    });
+    test('deferral reaches every depth until a group sets its own scope', () => {
+        const d = { kind: 'deferred' as const, milestone: null, note: null };
+        const ids = deferredGroupIds([
+            { id: 'a', scope: d },
+            { id: 'b', parentId: 'a' },
+            { id: 'c', parentId: 'b' },
+            { id: 'd', parentId: 'c', scope: { kind: 'confirmed' } },
+            { id: 'e', parentId: 'd' },
+        ]);
+        expect([...ids].sort()).toEqual(['a', 'b', 'c']);
     });
 });
 

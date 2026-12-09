@@ -73,6 +73,17 @@ describe('gapDeficits', () => {
         expect(hasDeficits(gapDeficits([a, d]))).toBe(false);
     });
 
+    test('an ancestor and any descendant are not neighbours, at any depth', () => {
+        const p = block('p', r(0, 0, 2000, 3000), cells(0, 3, 0, 3));
+        const k = block('k', r(100, 100, 1500, 2600), cells(0, 2, 0, 2), { parentId: 'p' });
+        const g = block('g', r(150, 1500, 600, 600), cells(0, 0, 2, 2), { parentId: 'k' });
+        expect(hasDeficits(gapDeficits([p, k, g]))).toBe(false);
+        const g2 = block('g2', r(150, 2200, 600, 400), cells(0, 0, 3, 3), { parentId: 'g' });
+        expect(hasDeficits(gapDeficits([p, k, g, g2]))).toBe(false);
+        const stranger = block('x', r(150, 1350, 600, 100), cells(0, 0, 1, 1));
+        expect(hasDeficits(gapDeficits([stranger, g]))).toBe(true);
+    });
+
     test('several pairs on the same boundary take the largest need, not the sum', () => {
         const lower = block('l', r(0, 1100, 3000, 1000), cells(0, 2, 2, 3));
         const a = block('a', r(0, 0, 1000, 1000), cells(0, 0, 0, 1));

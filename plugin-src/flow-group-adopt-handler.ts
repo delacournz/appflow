@@ -6,8 +6,8 @@
 import type { JsonObject, JsonValue } from '../shared/protocol';
 import { loadScreens } from './board-ops';
 import { boardsFor, rectOf, sceneById, type Board } from './flow';
-import { createGroupsBatch, type GroupSpec } from './flow-groups';
-import { planAdopt, type AdoptPlan, type Candidate, type PlannedGroup } from './flow-group-adopt';
+import { createGroupsBatch } from './flow-groups';
+import { adoptSpecs, planAdopt, type AdoptPlan, type Candidate } from './flow-group-adopt';
 import type { Rect } from './rect';
 import { emptyTouched, touchedJson } from './touched';
 import { fail, ok, bool, type Handler } from './types';
@@ -75,18 +75,6 @@ function collect(skip: ReadonlySet<string>, area: Rect): Candidate[] {
 
 const json = (v: unknown): JsonValue => v as JsonValue;
 
-/** Parents first, so a child can take its screens from the parent that already holds them. */
-function specsOf(groups: readonly PlannedGroup[]): GroupSpec[] {
-    const parents = groups.filter((g) => !g.parentKey);
-    const children = groups.filter((g) => g.parentKey);
-    return [...parents, ...children].map((g) => ({
-        key: g.key,
-        name: g.name,
-        screenIds: g.parentKey ? g.memberIds : g.allMemberIds,
-        ...(g.parentKey ? { parentKey: g.parentKey } : {}),
-    }));
-}
-
 async function adoptBoard(board: Board, dryRun: boolean, removeOld: boolean): Promise<JsonObject> {
     const { screens } = await loadScreens(board);
     const screenIds = new Set(screens.map((s) => s.node.id));
@@ -101,7 +89,7 @@ async function adoptBoard(board: Board, dryRun: boolean, removeOld: boolean): Pr
         const wouldRemove = plan.groups.flatMap((g) => g.sourceNodeIds);
         return { dryRun: true, ...base, wouldRemove: removeOld ? wouldRemove : [], note: 'Nothing changed. Re-run with dryRun false to create the groups; removeOld true also deletes the old nodes (only with the user\'s say-so).' };
     }
-    const batch = await createGroupsBatch(board, screens, specsOf(plan.groups));
+    const batch = await createGroupsBatch(board, screens, adoptSpecs(plan.groups));
     const made = new Set(batch.created.map((c) => c.key));
     const removed: string[] = [];
     if (removeOld) {
