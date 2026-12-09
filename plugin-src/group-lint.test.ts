@@ -25,6 +25,16 @@ describe('lintGroups', () => {
         expect(r.issues.every((i) => typeof i.message === 'string' && i.message.length > 0)).toBe(true);
     });
 
+    test('deep nesting is clean, and a parent loop is reported with a message', () => {
+        const kid = (id: string, parentId: string, x: number) => ({ id, parentId, box: { x, y: 100, width: 800 - x, height: 600 }, title: { x, y: 20, width: 100, height: 60 } });
+        const deep = lintGroups([{ id: 'p', box, title }, kid('c', 'p', 100), kid('g', 'c', 200)], []);
+        expect(deep.issues.filter((i) => i.kind === 'child-outside-parent')).toEqual([]);
+        expect(deep.counts['nesting-cycle']).toBeUndefined();
+        const loop = lintGroups([{ ...kid('a', 'b', 100) }, { ...kid('b', 'a', 100) }], []);
+        expect(loop.counts['nesting-cycle']).toBe(2);
+        expect(loop.issues.find((i) => i.kind === 'nesting-cycle')?.message).toContain('its own ancestor');
+    });
+
     test('foreign screen inside a box is reported', () => {
         const r = lintGroups([{ id: 'g', box, title }], [{ kind: 'screen', id: 's', rect: { x: 200, y: 200, width: 100, height: 100 } }]);
         expect(r.counts['group-encloses-foreign']).toBe(1);
