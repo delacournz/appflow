@@ -80,7 +80,7 @@ The `verify-built` skill compares each screen's route code and the running app w
 | `duplicate_screen` | Copies a screen into a free cell for another state, optionally changing its banner. The copy starts Not built. |
 | `connect` | Draws an arrow from the triggering control and points its prototype at the target. |
 | `reroute_flow` | Incremental by default: redraws only arrows whose route changed, keeping drawn lanes; `arrowIds` targets some. Use after edits outside the board tools. `full: true` redraws and repairs everything (on request, or after `repair_board`). Reports backwards and dangling arrows. |
-| `create_flow_group` / `update_flow_group` / `delete_flow_group` | Labelled box (stroked rectangle plus bold title) around a set of screens, one level of nesting. Boundaries widen and a box refits when its screens change; other boxes stay put. `dryRun` supported on create. |
+| `create_flow_group` / `update_flow_group` / `delete_flow_group` | Labelled box (stroked rectangle plus bold title) around a set of screens, nested to any depth. Boundaries widen and a box refits when its screens change; other boxes stay put. `dryRun` supported on create. |
 | `repair_board` | Rebuilds a deleted board background and relinks its screens, arrows and groups. |
 | `adopt_flow_groups` | Converts hand-drawn boxes and Section Heading instances into flow groups. Dry run by default. |
 | `lint_flow_layout` | Reports arrows whose head points left or whose path runs left, and flow group boxes that cross screens, labels or each other. `ids` limits it to those screens and arrows and adds `globalErrorCount` for the rest. Read-only. |

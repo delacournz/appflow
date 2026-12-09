@@ -4,7 +4,7 @@
  * Groups stay where they are. When a group's box has grown into a neighbour, the neighbour moves right or down by the least
  * amount that restores the clearance, and what it pushes moves in turn. Nothing ever moves up or left. Only boxes with the
  * same parent are compared: a nested child inside its parent is not a conflict, and a child moves with its parent. The
- * caller fits parent boxes around their children first (a sibling push can grow a parent), then calls again for the next level.
+ * caller fits parent boxes around their children first, deepest group first (a sibling push can grow a parent at any level), then calls again for the next level.
  */
 
 import type { Rect } from './rect';

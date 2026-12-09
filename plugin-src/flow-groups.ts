@@ -6,7 +6,7 @@
  * frame placed just above the board background and below every screen; the arrows frame stays on top of all of it.
  *
  * `refitGroups` is the one place geometry is decided: it widens the board's column/row boundaries so boxes and titles fit
- * (shifting the screens after each boundary), then fits every box to its members' footprints, children first. It never calls
+ * (shifting the screens after each boundary), then fits every box to its members' footprints, deepest nested group first. It never calls
  * `finish` or `rerouteBoards`, so hooks can call it freely; callers reroute afterwards when `extrasChanged`.
  */
 import type { JsonObject, JsonValue } from '../shared/protocol';

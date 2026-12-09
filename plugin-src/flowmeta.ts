@@ -83,7 +83,7 @@ export type GroupMeta = {
     screenIds: string[];
     rectId: string;
     titleId: string;
-    /** Set on a nested child. One level only. */
+    /** Set on a nested child. Groups nest to any depth; a parent never loops back to itself. */
     parentId?: string;
     style: GroupStyle;
     /** Delivery scope: confirmed (design locked), wip (to be reviewed or adjusted) or deferred to a later milestone. Absent: not marked. A child inherits its parent's. */
