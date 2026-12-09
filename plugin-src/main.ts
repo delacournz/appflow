@@ -4,6 +4,7 @@ import { componentRefs, getContextForCodeConnect, resolveComponent } from './cod
 import { generateDiagram, htmlBuild, useFigma } from './create';
 import { badgeScreens, setScreenStatus } from './badge';
 import { adoptBoard, setGroupObstacleLoader } from './flow';
+import { moveGroup } from './move-group';
 import { adoptFlowGroups } from './flow-group-adopt-handler';
 import { repairBoard } from './board-repair-handler';
 import { connectWithGroups, createFlowGroup, deleteFlowGroup, groupObstacles, rerouteFlowWithGroups, updateFlowGroup } from './flow-groups';
@@ -44,6 +45,7 @@ const handlers: Record<string, Handler> = {
     create_flow_group: createFlowGroup,
     update_flow_group: updateFlowGroup,
     delete_flow_group: deleteFlowGroup,
+    move_group: moveGroup,
     adopt_flow_groups: adoptFlowGroups,
     repair_board: repairBoard,
     adopt_board: adoptBoard,

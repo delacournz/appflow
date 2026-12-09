@@ -623,6 +623,20 @@ const RAW_TOOLS: ToolDef[] = [
         120_000,
     ),
     passthrough(
+        'move_group',
+        'Relocate a whole flow group on a grouped board, with every descendant group (any depth) and every member screen, by one distance. Give the target top-left of the group BOX as x and/or y (an axis left out stays), or a distance as dx and/or dy; not both forms. Moves each member frame with its route text, label and badge, every subtree box and title, and adds the same delta to every subtree group\'s grid origin, so screen col / row / layoutId stay valid. Runs no refit, settle or push: no group outside the subtree is moved, resized or pushed. Only arrows with an end on a moved screen are rerouted (incremental, never full); the board background grows if the box leaves it (it never shrinks). If the moved box and title would land on another group (or a nested group would leave its parent box) the call is refused with the groups listed; pass allowOverlap: true only with the user\'s OK. Ungrouped screens and arrows between other screens are not checked or rerouted: run lint_flow_layout afterwards. Top-level groups are the intended use. dryRun: true writes nothing and returns the same plan. Returns { groupId, boardId, delta: { dx, dy }, moved: { groups: [{id, name}], screens: [{id, name}] }, overlaps: [{ id, name, kind: "overlaps" | "outside-parent" }], reroute: { rerouted, errors, warnings }, touched } (dryRun: { dryRun: true, ..., needsAllowOverlap?, reroute: { arrowIds }, touched } where touched.arrows lists the arrows that would be rerouted).',
+        obj({
+            groupId: str('The flow group ID to move (with its whole subtree).'),
+            x: num('Target left edge of the group box, in page coordinates. Leave out to keep the current x.').optional(),
+            y: num('Target top edge of the group box, in page coordinates. Leave out to keep the current y.').optional(),
+            dx: num('Move this many px right (negative = left). Use instead of x / y.').optional(),
+            dy: num('Move this many px down (negative = up). Use instead of x / y.').optional(),
+            allowOverlap: bool('Allow the moved box to land on another group (or a nested group to leave its parent box). Default false: refused with the groups listed. Only with the user\'s OK.').optional(),
+            dryRun: DRY_RUN,
+        }),
+        120_000,
+    ),
+    passthrough(
         'adopt_flow_groups',
         'Turn hand-drawn group boxes into real flow groups (see create_flow_group). Detects stroked rectangles/frames with no fill (or fill alpha <= 0.3) that fully contain at least one screen, titled by the nearest text or "Section Heading" instance just above or at the top of the box; a box inside another becomes a child group, to any depth (a box takes the smallest box that encloses it as its parent). Also groups the screens below a "Section Heading" instance that has no box, within its width, down to the next heading. Names fall back to "Group N". ALWAYS run with dryRun true first (the default) and review the plan: groups [{ key, name, memberIds, allMemberIds, parentKey, sourceNodeIds, source, confidence, notes }] and skipped. With dryRun false it creates the groups (parents first) with one refit and reroute. The old boxes, titles and heading instances are deleted ONLY with removeOld true: set it only with the user\'s explicit consent (instances are removed, their main components are never touched). Returns { dryRun, boards: [{ boardId, groups, skipped, created, errors, removed, issues, touched }] }.',
         obj({

@@ -164,7 +164,7 @@ async function syncScopeBadges(screens: readonly Screen[], groups: readonly Load
 /** Room the tag pill takes in the title bar beyond its text, in title characters (padding plus the gap before it). */
 const TAG_EXTRA_CHARS = 3;
 
-const writeGroup = (g: LoadedGroup): void => void setPluginDataIfChanged(g.rect, GROUP_KEY, JSON.stringify(g.meta));
+export const writeGroup = (g: LoadedGroup): void => void setPluginDataIfChanged(g.rect, GROUP_KEY, JSON.stringify(g.meta));
 
 /** Stores where a group's own grid starts (its cell 0,0). */
 export function setGroupLayout(g: LoadedGroup, layout: { originX: number; originY: number }): void {
@@ -1113,14 +1113,15 @@ export const createFlowGroup: Handler = async (args) => {
     });
 };
 
-async function groupContext(groupId: string): Promise<{ board: Board; screens: Screen[]; groups: LoadedGroup[]; group: LoadedGroup } | { error: string }> {
+/** The board, screens and groups around one group. `write: false` (dry runs) reconciles stored membership in memory only. */
+export async function groupContext(groupId: string, write = true): Promise<{ board: Board; screens: Screen[]; groups: LoadedGroup[]; group: LoadedGroup } | { error: string }> {
     const node = await sceneById(groupId);
     const meta = node ? readMeta(node, GROUP_KEY, parseGroupMeta) : null;
     if (!node || !meta) return { error: `${groupId} is not a flow group. Use the groupId from create_flow_group or describe_board.` };
     const board = await loadBoard(meta.boardId);
     const { screens } = await loadScreens(board);
     const groups = await loadGroups(board);
-    reconcile(groups, screens, true);
+    reconcile(groups, screens, write);
     const group = groups.find((g) => g.id === node.id);
     return group ? { board, screens, groups, group } : { error: `${groupId} is not in the flow groups of its board.` };
 }
