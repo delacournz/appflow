@@ -3,7 +3,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import type { JsonObject } from '../shared/protocol';
 import { runCommand } from './perf';
 import { FLOW_NAMESPACE, PLAN_KEY, SCREEN_KEY, type ScreenMeta } from './flowmeta';
-import { growBoardToHold, loadBoard, rerouteBoards } from './flow';
+import { growBoardToHold, listArrows, loadBoard, rerouteBoards } from './flow';
+import { buildBig } from './test-utils/big-board';
 import { buildFixture, SCREEN_H, SCREEN_W, type Fixture } from './test-utils/board-fixture';
 
 let open: Fixture[] = [];
@@ -98,5 +99,31 @@ describe('the board background holds every drawn line', () => {
         const before = { x: bg.x, y: bg.y, width: bg.width, height: bg.height };
         await reroute(f);
         expect({ x: bg.x, y: bg.y, width: bg.width, height: bg.height }).toEqual(before);
+    });
+});
+
+describe('a big board with six targets walled in', () => {
+    test('redraws without error, stamps what it cannot clear, and the next incremental pass plans none of them', async () => {
+        const big = buildBig();
+        try {
+            const board = await loadBoard(big.boardId);
+            const targets = listArrows(board).filter((e) => e.group.name.includes('Cross')).slice(0, 6).map((e) => big.world.node(e.meta.to));
+            let n = 0;
+            for (const t of targets) {
+                for (const [dx, dy] of [[-SCREEN_W, 0], [SCREEN_W, 0], [0, -SCREEN_H], [0, SCREEN_H]] as const) {
+                    const frame = big.world.create('FRAME', { name: `Wall ${n++}`, x: t.x + dx, y: t.y + dy, width: SCREEN_W, height: SCREEN_H, props: { fills: [], clipsContent: true } });
+                    const meta: ScreenMeta = { v: 1, kind: 'screen', boardId: big.boardId, col: 9, row: n, labelId: null, routeId: null, groupId: null, badgeId: null, build: { status: 'not-built' } } as ScreenMeta;
+                    frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+                }
+            }
+            await runCommand('draw', async () => rerouteBoards([await loadBoard(big.boardId)], null, { force: true }));
+            for (let i = 0; i < 2; i++) await runCommand('settle', async () => rerouteBoards([await loadBoard(big.boardId)], null, {}));
+            const at = big.world.log.length;
+            const run = await runCommand('noop', async () => rerouteBoards([await loadBoard(big.boardId)], null, {}));
+            expect(big.world.log.slice(at).filter((w) => w.changed)).toHaveLength(0);
+            expect(run.stats.counts.settledArrows ?? 0).toBeGreaterThan(0);
+        } finally {
+            big.dispose();
+        }
     });
 });

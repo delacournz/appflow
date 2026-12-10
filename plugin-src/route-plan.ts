@@ -186,7 +186,7 @@ function* repairCrossings(routes: Routed[], items: { id: string; ends: Endpoints
         if (!r.ok) continue;
         const { source, target } = (items[i] as (typeof items)[number]).ends;
         const points = yield* routeClearTask({ points: r.points, source, target, screens, groups: grp.groups, own: grp.owns[i] ?? new Set<number>() });
-        if (points) routes[i] = { ...r, points };
+        if (points) routes[i] = withPoints(r, points);
         yield;
     }
 }
@@ -962,6 +962,17 @@ function* joinTargets(
     }
 }
 
+/**
+ * `route` redrawn along other `points`. The indexes (`lead`, `trunkFrom`) and the label anchor described the old line, so they
+ * go; the label then starts on the first segment, like any route without them.
+ */
+function withPoints(route: Route, points: Pt[]): Route {
+    const { lead: _lead, trunkFrom: _trunk, ...rest } = route;
+    const a = points[0] as Pt;
+    const b = points[1] ?? a;
+    return { ...rest, points, labelAnchor: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+}
+
 /** A planned line's warning with the parts that no longer hold removed: a crossing warning stays only while the final line still crosses that kind of thing. */
 function staleWarningsDropped(warning: string, points: readonly Pt[], ends: Endpoints, screens: readonly Rect[], groups: readonly GroupRect[], own: ReadonlySet<number>): string | undefined {
     const keep = warning.split('; ').filter((part) => {
@@ -1089,8 +1100,9 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         const r = chosen[i];
         if (!r) continue;
         const { source, target } = at(items, i).ends;
+        if (r === at(fresh, i).route) continue;
         const points = yield* routeClearTask({ points: r.points, source, target, screens, groups: groupList, own: grp.owns[i] ?? new Set<number>() });
-        if (points) chosen[i] = { ...r, points };
+        if (points) chosen[i] = withPoints(r, points);
     }
     const plans = fresh.map((p, i): Plan => {
         const r = chosen[i];

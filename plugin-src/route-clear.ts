@@ -257,6 +257,8 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
 
     const startNode = nearest(ys, from.y) * nx + nearest(xs, from.x);
     const goalNode = nearest(ys, to.y) * nx + nearest(xs, to.x);
+    if (!reachable(grid, nx, ny, startNode, goalNode)) return null;
+    yield;
     const g = new Float64Array(nx * ny * 4);
     const prev = new Int32Array(nx * ny * 4);
     const goalX = xs[goalNode % nx] as number;
@@ -340,12 +342,39 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
 
     for (const mode of MODES) {
         const out = yield* search(mode);
-        if (!out) continue;
+        if (!out || out.length < 2) continue;
         const after = routeViolations(out, input);
         const better = before.screens > 0 ? badness(after) < badness(before) : after.screens === 0 && after.groups < before.groups;
         if (better) return out;
     }
     return null;
+}
+
+/** Whether the goal can be reached from the start at all, ignoring directions and costs: only screens block. A walled-in target fails here in a flat sweep instead of three exhausted searches. */
+function reachable(grid: Grid, nx: number, ny: number, start: number, goal: number): boolean {
+    if (start === goal) return true;
+    const seen = new Uint8Array(nx * ny);
+    const queue = new Int32Array(nx * ny);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    seen[start] = 1;
+    while (head < tail) {
+        const node = queue[head++] as number;
+        const cx = node % nx;
+        const cy = (node - cx) / nx;
+        const visit = (to: number, blocked: number): boolean => {
+            if (blocked || seen[to]) return false;
+            seen[to] = 1;
+            queue[tail++] = to;
+            return to === goal;
+        };
+        if (cx + 1 < nx && visit(node + 1, grid.hBlocked[cy * (nx - 1) + cx] as number)) return true;
+        if (cx > 0 && visit(node - 1, grid.hBlocked[cy * (nx - 1) + cx - 1] as number)) return true;
+        if (cy + 1 < ny && visit(node + nx, grid.vBlocked[cy * nx + cx] as number)) return true;
+        if (cy > 0 && visit(node - nx, grid.vBlocked[(cy - 1) * nx + cx] as number)) return true;
+    }
+    return false;
 }
 
 function nearest(sorted: readonly number[], v: number): number {
