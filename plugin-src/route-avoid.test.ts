@@ -657,13 +657,13 @@ describe('same-column arrows past a screen in between', () => {
         expect(screensCrossed(pts, board, [s, t])).toBe(0);
     });
 
-    test('a screen no line can get around is crossed and a warning is returned', () => {
+    test('a wall wider than the board is gone around by the outer ring, never crossed', () => {
         const s = cellAt(1, 0);
         const t = cellAt(1, 2);
         const wall: Rect = { x: -100_000, y: s.y + H + 40, width: 200_000, height: t.y - s.y - H - 80 };
         const out = only(plan([['down', s, t]], [s, t, wall]));
-        expect(screensCrossed((out.route as Route).points, [wall], [s, t])).toBeGreaterThan(0);
-        expect(out.warning).toContain('crosses a screen');
+        expect(screensCrossed((out.route as Route).points, [wall], [s, t])).toBe(0);
+        expect(out.warning).toBeUndefined();
     });
 });
 

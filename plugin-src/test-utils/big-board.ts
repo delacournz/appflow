@@ -34,7 +34,7 @@ export type Big = {
 
 type G = { idx: number; name: string; cells: { col: number; row: number }[]; origin: { x: number; y: number }; parent: number | null };
 
-export function buildBig(opts: { plainGroups?: number; plainScreens?: number; pitchX?: number; pitchY?: number } = {}): Big {
+export function buildBig(opts: { plainGroups?: number; plainScreens?: number; pitchX?: number; pitchY?: number; backLinks?: boolean } = {}): Big {
     const world = createWorld();
     setGroupObstacleLoader(groupObstacles);
     const restore = installFigma(world);
@@ -154,6 +154,11 @@ export function buildBig(opts: { plainGroups?: number; plainScreens?: number; pi
         if (far < gs.length && s < GRID_COLS - 1 && gs[far]!.parent === null) crossTargets.push([gi, far]);
     }
     for (const [a, b] of crossTargets) mkArrow(groupScreens[a]![groupScreens[a]!.length - 1]!, groupScreens[b]![0]!, `Cross ${a}>${b}`);
+
+    if (opts.backLinks) {
+        const links: [number, number][] = [[GRID_COLS + 2, 1], [GRID_COLS * 2 + 3, GRID_COLS + 1], [GRID_COLS * 3 + 1, 0]];
+        for (const [a, b] of links) if (gs[a] && gs[b] && gs[a]!.parent === null && gs[b]!.parent === null) mkArrow(groupScreens[a]![groupScreens[a]!.length - 1]!, groupScreens[b]![0]!, `Back ${a}>${b}`);
+    }
 
     return { world, boardId: bg.id, arrowsId: arrowsFrame.id, screenIds, arrowIds, groupRectIds, groupScreens, dispose: restore };
 }

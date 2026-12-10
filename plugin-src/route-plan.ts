@@ -1,4 +1,5 @@
 /** Pure arrow planning: lanes, fans, label placement and group-stroke avoidance. No `figma` global, so it runs under bun test. */
+import { routeClearOfScreens } from './route-clear';
 import { boxEdges, crowdedRunLength, groupRectOf, groupsCrossed, laneConflicts, ownGroups, screensCrossed, sharedRunLength, titleHitCount, type Edge, type GroupRect, type StrokedBox } from './route-avoid';
 import { SAME_TOLERANCE, type DrawnRoute } from './route-diff';
 import { BACKWARDS_DROP, bandsFor, corridorCandidates, EDGE_MARGIN, FAN_EDGE, FORK_ROW, FORK_STEP, FORK_X0, LANE_STEP, assignLanes, clearOfLanes, fanIndex, gutterKey, routeArrow, relation, routeJoin, routeJoinViaCorridor, routeViaBand, routeViaCorridor, routeViaGap, TRUNK_GAP, triggerDot, type CorridorOptions, type Exit, type Pt, type Rect, type Route } from './route';
@@ -150,12 +151,27 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
     const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map<number, string>();
     separateLines(final, builders, titles, edges, grp);
     forkStarts(final, items, grp);
+    repairCrossings(final, items, cfg.screens ?? [], grp);
     const screenWarnings = crossingWarnings(final, items, cfg.screens ?? [], groupWarnings);
     return items.map((it, i) => {
         const r = final[i] as Routed;
         if (!r.ok) return { id: it.id, route: null, error: r.error };
         const warning = [warnings.get(i), groupWarnings.get(i), screenWarnings.get(i)].filter((w): w is string => !!w).join('; ');
         return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...(warning ? { warning } : {}) };
+    });
+}
+
+/**
+ * A screen is a hard obstacle: a line still running through one after every detour is re-routed by `routeClearOfScreens`
+ * (the gaps between columns, rows and groups, the outer ring when it must). Mutates `routes`; a line with no clear path stays and is warned about.
+ */
+function repairCrossings(routes: Routed[], items: { id: string; ends: Endpoints }[], screens: readonly Rect[], grp: GroupCtx): void {
+    if (!screens.length) return;
+    routes.forEach((r, i) => {
+        if (!r.ok) return;
+        const { source, target } = (items[i] as (typeof items)[number]).ends;
+        const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: grp.groups, own: grp.owns[i] ?? new Set<number>() });
+        if (points) routes[i] = { ...r, points };
     });
 }
 
@@ -999,6 +1015,13 @@ export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: End
         const first = scored[0] as { o: Route; c: number };
         const pick = first.c < 1000 ? first : scored.reduce((best, s) => (s.c < best.c ? s : best), first);
         chosen[i] = pick.o;
+    }
+    for (const i of loose) {
+        const r = chosen[i];
+        if (!r) continue;
+        const { source, target } = at(items, i).ends;
+        const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: groupList, own: grp.owns[i] ?? new Set<number>() });
+        if (points) chosen[i] = { ...r, points };
     }
     const plans = fresh.map((p, i) => {
         const r = chosen[i];
