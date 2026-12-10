@@ -1,9 +1,13 @@
 /**
- * Last-resort router for a line that still runs through a screen. Screens are hard obstacles; the search finds the cheapest
- * orthogonal path on a grid made of the lines just outside every screen and group box (the gaps between columns, rows and
- * groups) plus an outer ring around everything. Foreign group boxes cost extra to cross, a line may run left only outside
- * every group box, and the arrowhead keeps the direction of the route it replaces. Pure, no `figma` global.
+ * Last-resort router for a line that still runs through a screen or a foreign group box. Screens are hard obstacles; the
+ * search finds the cheapest orthogonal path on a grid made of the lines just outside every screen and group box (the gaps
+ * between columns, rows and groups) plus an outer ring around everything. Foreign group boxes cost a lot to cross, a line
+ * may run left only outside every group box, and the arrowhead keeps the direction of the route it replaces. When that
+ * leaves no path, the constraints are relaxed in steps (leftward runs inside a box, then the arrival direction) rather than
+ * leave a line through a screen. The grid edges are tabulated once, so a failed search stays cheap, and the search is a
+ * cooperative task that yields every few thousand states. Pure, no `figma` global.
  */
+import { drain, type Task } from './chunked';
 import { groupRectOf, groupsCrossed, screensCrossed, type GroupRect } from './route-avoid';
 import type { Pt, Rect } from './route';
 
@@ -12,8 +16,13 @@ export const CLEAR = 24;
 /** How far outside everything the outer ring runs. */
 export const RING = 120;
 const BEND = 60;
-const FOREIGN_GROUP = 12;
+/** Per-px cost of running inside a foreign group box: crossing one is worth a long detour. */
+const FOREIGN_GROUP = 40;
 const LEFT = 1.5;
+/** Per-px cost of a leftward run inside a group box, once the search may use one. */
+const LEFT_IN_BOX = 6;
+/** States between yields of the search. */
+const CHUNK = 2048;
 /** Most grid states the search may open before giving up. */
 const MAX_STATES = 1_500_000;
 
@@ -26,11 +35,14 @@ const inside = (r: Rect, x: number, y: number): boolean => x > r.x + 1 && x < r.
 
 /** Sorted values, dropping any within 4 px of another; the `required` ones always stay. */
 function uniqueSorted(values: number[], required: number[]): number[] {
-    const out = [...required];
-    for (const v of [...values].sort((a, b) => a - b)) {
-        if (!out.some((o) => Math.abs(o - v) < 4)) out.push(v);
+    const out = new Set(required);
+    let last = -Infinity;
+    for (const v of [...values].sort((x, y) => x - y)) {
+        if (v - last < 4 || required.some((o) => Math.abs(o - v) < 4)) continue;
+        out.add(v);
+        last = v;
     }
-    return [...new Set(out)].sort((a, b) => a - b);
+    return [...out].sort((x, y) => x - y);
 }
 
 class Heap {
@@ -118,16 +130,107 @@ export function routeViolations(points: readonly Pt[], input: Pick<ClearInput, '
     };
 }
 
+/** One number for how bad a line is: screens first, then foreign boxes, then leftward runs inside boxes. */
+const badness = (v: { screens: number; groups: number; left: number }): number => v.screens * 1_000_000 + v.groups * 1_000 + v.left;
+
+/** What a search step may do beyond the strict rules. */
+type Mode = { leftInBoxes: boolean; anyArrival: boolean };
+/** Strict first; then leftward runs inside boxes; last, any arrival direction. A line never keeps running through a screen while one of these finds a way. */
+const MODES: readonly Mode[] = [
+    { leftInBoxes: false, anyArrival: false },
+    { leftInBoxes: true, anyArrival: false },
+    { leftInBoxes: true, anyArrival: true },
+];
+
+/** First index with `sorted[i] > v` (`strict`) or `>= v`. */
+function firstFrom(sorted: readonly number[], v: number, strict: boolean): number {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const x = sorted[mid] as number;
+        if (strict ? x > v : x >= v) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+/** The grid's edges, tabulated once: which are blocked by a screen, which run inside a box, and what a foreign box makes them cost. */
+type Grid = {
+    xs: number[];
+    ys: number[];
+    /** Edge (cx,cy)-(cx+1,cy) is at `cy * (nx - 1) + cx`; edge (cx,cy)-(cx,cy+1) at `cy * nx + cx`. */
+    hBlocked: Uint8Array;
+    vBlocked: Uint8Array;
+    hBox: Uint8Array;
+    hCost: Float32Array;
+    vCost: Float32Array;
+};
+
+function tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupRects: readonly Rect[], own: ReadonlySet<number>): Grid {
+    const nx = xs.length;
+    const ny = ys.length;
+    const hBlocked = new Uint8Array((nx - 1) * ny);
+    const vBlocked = new Uint8Array(nx * (ny - 1));
+    const hBox = new Uint8Array((nx - 1) * ny);
+    const hCost = new Float32Array((nx - 1) * ny).fill(1);
+    const vCost = new Float32Array(nx * (ny - 1)).fill(1);
+    for (const r of obstacles) {
+        const cy0 = firstFrom(ys, r.y + 1, true);
+        const cy1 = firstFrom(ys, r.y + r.height - 1, false);
+        const cx0 = Math.max(0, firstFrom(xs, r.x + 1, true) - 1);
+        const cx1 = Math.min(nx - 2, firstFrom(xs, r.x + r.width - 1, false) - 1);
+        for (let cy = cy0; cy < cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) hBlocked[cy * (nx - 1) + cx] = 1;
+        const vx0 = firstFrom(xs, r.x + 1, true);
+        const vx1 = firstFrom(xs, r.x + r.width - 1, false);
+        const vy0 = Math.max(0, firstFrom(ys, r.y + 1, true) - 1);
+        const vy1 = Math.min(ny - 2, firstFrom(ys, r.y + r.height - 1, false) - 1);
+        for (let cy = vy0; cy <= vy1; cy++) for (let cx = vx0; cx < vx1; cx++) vBlocked[cy * nx + cx] = 1;
+    }
+    groupRects.forEach((g, k) => {
+        const foreign = !own.has(k);
+        const cy0 = firstFrom(ys, g.y + 1, true);
+        const cy1 = firstFrom(ys, g.y + g.height - 1, false);
+        const cx0 = Math.max(0, firstFrom(xs, g.x + 1, true) - 1);
+        const cx1 = Math.min(nx - 2, firstFrom(xs, g.x + g.width - 1, false));
+        for (let cy = cy0; cy < cy1; cy++) {
+            for (let cx = cx0; cx <= cx1; cx++) {
+                const mid = ((xs[cx] as number) + (xs[cx + 1] as number)) / 2;
+                if (!(mid > g.x + 1 && mid < g.x + g.width - 1)) continue;
+                const at = cy * (nx - 1) + cx;
+                hBox[at] = 1;
+                if (foreign) hCost[at] = FOREIGN_GROUP;
+            }
+        }
+        const vx0 = firstFrom(xs, g.x + 1, true);
+        const vx1 = firstFrom(xs, g.x + g.width - 1, false);
+        const vy0 = Math.max(0, firstFrom(ys, g.y + 1, true) - 1);
+        const vy1 = Math.min(ny - 2, firstFrom(ys, g.y + g.height - 1, false));
+        if (!foreign) return;
+        for (let cy = vy0; cy <= vy1; cy++) {
+            const mid = ((ys[cy] as number) + (ys[cy + 1] as number)) / 2;
+            if (!(mid > g.y + 1 && mid < g.y + g.height - 1)) continue;
+            for (let cx = vx0; cx < vx1; cx++) vCost[cy * nx + cx] = FOREIGN_GROUP;
+        }
+    });
+    return { xs, ys, hBlocked, vBlocked, hBox, hCost, vCost };
+}
+
 /**
  * Re-routes `points` around every screen but the route's own two. Keeps the part inside the source and the last segment into
- * the target, and replaces what lies between. Null when the route crosses no screen (group boxes and leftward runs are only weighed while repairing one), or when the search finds nothing better within its budget.
+ * the target, and replaces what lies between. Null when the route crosses no screen and no foreign group box, or when no search finds
+ * a line that is better than the one it replaces (a line that crosses only group boxes is replaced only by one that crosses fewer).
  */
 export function routeClearOfScreens(input: ClearInput): Pt[] | null {
+    return drain(routeClearTask(input));
+}
+
+/** `routeClearOfScreens` as a cooperative task: it yields every `CHUNK` grid states. */
+export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const { points, source, target, screens, groups, own } = input;
     if (points.length < 2) return null;
-    const except = [source, target];
     const before = routeViolations(points, input);
-    if (before.screens === 0) return null;
+    if (before.screens === 0 && before.groups === 0) return null;
     const obstacles = screens.filter((s) => !same(s, source) && !same(s, target));
     const groupRects = groups.map(groupRectOf);
 
@@ -147,100 +250,102 @@ export function routeClearOfScreens(input: ClearInput): Pt[] | null {
     const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y]);
     const nx = xs.length;
     const ny = ys.length;
-    const xi = (x: number): number => nearest(xs, x);
-    const yi = (y: number): number => nearest(ys, y);
     if (nx * ny > MAX_STATES) return null;
+    yield;
+    const grid = tabulate(xs, ys, obstacles, groupRects, own);
+    yield;
 
-    const rowScreens: Rect[][] = ys.map((y) => obstacles.filter((s) => y > s.y + 1 && y < s.y + s.height - 1));
-    const colScreens: Rect[][] = xs.map((x) => obstacles.filter((s) => x > s.x + 1 && x < s.x + s.width - 1));
-    const startNode = yi(from.y) * nx + xi(from.x);
-    const goalNode = yi(to.y) * nx + xi(to.x);
-    const state = (node: number, d: Dir): number => node * 4 + d;
-    const g = new Float64Array(nx * ny * 4).fill(Infinity);
-    const prev = new Int32Array(nx * ny * 4).fill(-1);
-    const heap = new Heap();
+    const startNode = nearest(ys, from.y) * nx + nearest(xs, from.x);
+    const goalNode = nearest(ys, to.y) * nx + nearest(xs, to.x);
+    const g = new Float64Array(nx * ny * 4);
+    const prev = new Int32Array(nx * ny * 4);
     const goalX = xs[goalNode % nx] as number;
     const goalY = ys[Math.floor(goalNode / nx)] as number;
     const h = (node: number): number => Math.abs((xs[node % nx] as number) - goalX) + Math.abs((ys[Math.floor(node / nx)] as number) - goalY);
-    const s0 = state(startNode, lead);
-    g[s0] = 0;
-    heap.push(h(startNode), s0);
-    let opened = 0;
-    let found = -1;
-    while (heap.size) {
-        const s = heap.pop();
-        const node = s >> 2;
-        const d = (s & 3) as Dir;
-        const cost = g[s] as number;
-        if (node === goalNode && d === tail) {
-            found = s;
-            break;
+
+    function* search(mode: Mode): Task<Pt[] | null> {
+        g.fill(Infinity);
+        prev.fill(-1);
+        const heap = new Heap();
+        const s0 = startNode * 4 + lead;
+        g[s0] = 0;
+        heap.push(h(startNode), s0);
+        let opened = 0;
+        let found = -1;
+        while (heap.size) {
+            const s = heap.pop();
+            const node = s >> 2;
+            const d = (s & 3) as Dir;
+            const cost = g[s] as number;
+            if (node === goalNode && (mode.anyArrival || d === tail)) {
+                found = s;
+                break;
+            }
+            if (++opened > MAX_STATES) return null;
+            if (opened % CHUNK === 0) yield;
+            const cx = node % nx;
+            const cy = (node - cx) / nx;
+            for (let nd: Dir = 0; nd < 4; nd = (nd + 1) as Dir) {
+                if (nd === (d + 2) % 4) continue;
+                const ax = cx + DX[nd];
+                const ay = cy + DY[nd];
+                if (ax < 0 || ay < 0 || ax >= nx || ay >= ny) continue;
+                let edge: number;
+                let weight: number;
+                if (nd === 0 || nd === 2) {
+                    edge = cy * (nx - 1) + (nd === 0 ? cx : cx - 1);
+                    if (grid.hBlocked[edge]) continue;
+                    weight = grid.hCost[edge] as number;
+                    if (nd === 2) {
+                        if (grid.hBox[edge]) {
+                            if (!mode.leftInBoxes) continue;
+                            weight = Math.max(weight, LEFT_IN_BOX);
+                        } else weight = Math.max(weight, LEFT);
+                    }
+                } else {
+                    edge = (nd === 1 ? cy : cy - 1) * nx + cx;
+                    if (grid.vBlocked[edge]) continue;
+                    weight = grid.vCost[edge] as number;
+                }
+                const len = Math.abs((xs[ax] as number) - (xs[cx] as number)) + Math.abs((ys[ay] as number) - (ys[cy] as number));
+                const next = cost + len * weight + (nd === d ? 0 : BEND);
+                const an = ay * nx + ax;
+                const ns = an * 4 + nd;
+                if (next < (g[ns] as number)) {
+                    g[ns] = next;
+                    prev[ns] = s;
+                    heap.push(next + h(an), ns);
+                }
+            }
         }
-        if (++opened > MAX_STATES) return null;
-        const cx = node % nx;
-        const cy = Math.floor(node / nx);
-        for (const nd of [0, 1, 2, 3] as const) {
-            if (nd === ((d + 2) % 4)) continue;
-            const ax = cx + DX[nd];
-            const ay = cy + DY[nd];
-            if (ax < 0 || ay < 0 || ax >= nx || ay >= ny) continue;
-            const x0 = xs[cx] as number;
-            const y0 = ys[cy] as number;
-            const x1 = xs[ax] as number;
-            const y1 = ys[ay] as number;
-            const len = Math.abs(x1 - x0) + Math.abs(y1 - y0);
-            if (nd === 0 || nd === 2) {
-                const lo = Math.min(x0, x1);
-                const hi = Math.max(x0, x1);
-                if ((rowScreens[cy] as Rect[]).some((r) => hi > r.x + 1 && lo < r.x + r.width - 1)) continue;
-            } else {
-                const lo = Math.min(y0, y1);
-                const hi = Math.max(y0, y1);
-                if ((colScreens[cx] as Rect[]).some((r) => hi > r.y + 1 && lo < r.y + r.height - 1)) continue;
-            }
-            const midX = (x0 + x1) / 2;
-            const midY = (y0 + y1) / 2;
-            let weight = 1;
-            let inAny = false;
-            for (let k = 0; k < groupRects.length; k++) {
-                if (!inside(groupRects[k] as Rect, midX, midY)) continue;
-                inAny = true;
-                if (!own.has(k)) weight = Math.max(weight, FOREIGN_GROUP);
-            }
-            if (nd === 2) {
-                if (inAny) continue;
-                weight = Math.max(weight, LEFT);
-            }
-            const next = cost + len * weight + (nd === d ? 0 : BEND);
-            const ns = state(ay * nx + ax, nd);
-            if (next < (g[ns] as number)) {
-                g[ns] = next;
-                prev[ns] = s;
-                heap.push(next + h(ay * nx + ax), ns);
-            }
+        if (found < 0) return null;
+        const path: Pt[] = [];
+        for (let s = found; s >= 0; s = prev[s] as number) {
+            const node = s >> 2;
+            path.push({ x: xs[node % nx] as number, y: ys[Math.floor(node / nx)] as number });
         }
+        path.reverse();
+        const merged: Pt[] = [];
+        for (const p of [...points.slice(0, startAt), ...path]) {
+            const last = merged[merged.length - 1];
+            if (last && last.x === p.x && last.y === p.y) continue;
+            merged.push(p);
+        }
+        return merged.filter((p, i) => {
+            const a = merged[i - 1];
+            const b = merged[i + 1];
+            return !(a && b && ((a.x === p.x && p.x === b.x) || (a.y === p.y && p.y === b.y)));
+        });
     }
-    if (found < 0) return null;
-    const path: Pt[] = [];
-    for (let s = found; s >= 0; s = prev[s] as number) {
-        const node = s >> 2;
-        path.push({ x: xs[node % nx] as number, y: ys[Math.floor(node / nx)] as number });
+
+    for (const mode of MODES) {
+        const out = yield* search(mode);
+        if (!out) continue;
+        const after = routeViolations(out, input);
+        const better = before.screens > 0 ? badness(after) < badness(before) : after.screens === 0 && after.groups < before.groups;
+        if (better) return out;
     }
-    path.reverse();
-    const merged: Pt[] = [];
-    for (const p of [...points.slice(0, startAt), ...path]) {
-        const last = merged[merged.length - 1];
-        if (last && last.x === p.x && last.y === p.y) continue;
-        merged.push(p);
-    }
-    const out = merged.filter((p, i) => {
-        const a = merged[i - 1];
-        const b = merged[i + 1];
-        return !(a && b && ((a.x === p.x && p.x === b.x) || (a.y === p.y && p.y === b.y)));
-    });
-    const after = routeViolations(out, input);
-    const worse = after.screens > before.screens || (after.screens === before.screens && after.groups + after.left >= before.groups + before.left);
-    return worse ? null : out;
+    return null;
 }
 
 function nearest(sorted: readonly number[], v: number): number {

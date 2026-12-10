@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { Pt, Rect } from './route';
-import { routeClearOfScreens } from './route-clear';
-import { screensCrossed, type GroupRect } from './route-avoid';
+import { routeClearOfScreens, routeClearTask } from './route-clear';
+import { drain } from './chunked';
+import { groupsCrossed, screensCrossed, type GroupRect } from './route-avoid';
 
 const r = (x: number, y: number, width = 393, height = 852): Rect => ({ x, y, width, height });
 const pts = (...xy: number[]): Pt[] => xy.flatMap((v, i) => (i % 2 ? [] : [{ x: v, y: xy[i + 1] as number }]));
@@ -57,5 +58,103 @@ describe('routeClearOfScreens', () => {
         const inner = r(0, 0, 400, 400);
         const out = routeClearOfScreens({ points: pts(-250, 200, 5000, 200), source: r(-350, 100, 100, 200), target: r(5000, 100, 100, 200), screens: [...wall, inner], groups: [], own: new Set() });
         expect(out === null || screensCrossed(out, [...wall, inner], [r(-350, 100, 100, 200), r(5000, 100, 100, 200)]) === 0).toBe(true);
+    });
+});
+
+describe('a line that cannot arrive the strict way', () => {
+    const groupBox: GroupRect = { box: r(-100, -100, 1600, 1050), title: r(-100, -150, 1600, 50) };
+    const src = r(3000, 0);
+    const dst = r(0, 0);
+    const wall = [r(700, 0), r(1400, 0), r(2100, 0), r(2500, 0)];
+    const all = [src, dst, ...wall];
+    const enterFromRight = pts(3393, 426, 450, 426, 393, 426);
+
+    test('its head enters the right edge moving left inside the target group: still takes a clear route', () => {
+        const out = routeClearOfScreens({ points: enterFromRight, source: src, target: dst, screens: all, groups: [groupBox], own: new Set([0]) });
+        expect(out).not.toBeNull();
+        const route = out as Pt[];
+        expect(screensCrossed(route, all, [src, dst])).toBe(0);
+        expect(orthogonal(route)).toBe(true);
+        expect(route[route.length - 1]).toEqual({ x: 393, y: 426 });
+    });
+
+    test('a target with no way in at all keeps screens out of the way or gives up', () => {
+        const walled = [r(-300, -300, 1000, 200), r(-300, 1000, 1000, 200), r(-300, -100, 200, 1100), r(500, -100, 200, 1100)];
+        const inner = r(0, 0, 400, 400);
+        const out = routeClearOfScreens({ points: pts(-250, 200, 5000, 200), source: r(-350, 100, 100, 200), target: r(5000, 100, 100, 200), screens: [...walled, inner], groups: [], own: new Set() });
+        expect(out === null || screensCrossed(out, [...walled, inner], [r(-350, 100, 100, 200), r(5000, 100, 100, 200)]) === 0).toBe(true);
+    });
+});
+
+describe('a line that crosses only group boxes', () => {
+    const boxA: GroupRect = { box: r(-100, -100, 600, 1050), title: r(-100, -150, 600, 50) };
+    const boxB: GroupRect = { box: r(1200, -100, 600, 1050), title: r(1200, -150, 600, 50) };
+    const boxC: GroupRect = { box: r(2600, -100, 600, 1050), title: r(2600, -150, 600, 50) };
+    const src = r(0, 0);
+    const dst = r(2700, 0);
+    const mid = r(1300, 0);
+    const all = [src, dst, mid];
+    const through = pts(403, 426, 2690, 426);
+
+    test('is redrawn through the gutters around the foreign box, clear of every screen', () => {
+        const groups = [boxA, boxB, boxC];
+        const own = new Set([0, 2]);
+        expect(screensCrossed(through, all, [src, dst])).toBe(1);
+        const lineOnly = [r(1300, 4000)];
+        expect(groupsCrossed(through, groups, own)).toBe(1);
+        const out = routeClearOfScreens({ points: through, source: src, target: dst, screens: [src, dst, ...lineOnly], groups, own });
+        expect(out).not.toBeNull();
+        expect(groupsCrossed(out as Pt[], groups, own)).toBe(0);
+    });
+
+    test('is left alone when no route crosses fewer boxes', () => {
+        const groups = [boxA, { box: r(-5000, -5000, 20000, 20000), title: r(-5000, -5050, 20000, 50) }];
+        const out = routeClearOfScreens({ points: through, source: src, target: dst, screens: [src, dst], groups, own: new Set([0]) });
+        expect(out).toBeNull();
+    });
+});
+
+describe('routeClearTask', () => {
+    function irregularBoard(): { screens: Rect[]; src: Rect; dst: Rect } {
+        let seed = 7;
+        const rnd = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
+        const screens: Rect[] = [];
+        for (let i = 0; i < 211; i++) {
+            const x = Math.round(rnd() * 22000);
+            const y = Math.round(rnd() * 12000);
+            if (x > 20500 && y > 10500) continue;
+            screens.push(r(x, y));
+        }
+        for (let k = 0; k < 36; k++) screens.push(r(3000 + k * 500 + Math.round(rnd() * 50), 11700 + Math.round(rnd() * 80)));
+        const src = r(22000, 11800);
+        const dst = r(952, 12000);
+        screens.push(src, dst);
+        return { screens, src, dst };
+    }
+
+    test('yields between chunks and ends with the same line a synchronous run gives', () => {
+        const { screens, src, dst } = irregularBoard();
+        const pointsIn = pts(22393, 12200, 892, 12200, 892, 12400, 952, 12400);
+        const input = { points: pointsIn, source: src, target: dst, screens, groups: [], own: new Set<number>() };
+        const task = routeClearTask(input);
+        let yields = 0;
+        let step = task.next();
+        while (!step.done) {
+            yields++;
+            step = task.next();
+        }
+        expect(yields).toBeGreaterThan(10);
+        expect(step.value).toEqual(drain(routeClearTask(input)));
+    });
+
+    test('a failed strict search on a 211-screen board stays cheap and still ends clear', () => {
+        const { screens, src, dst } = irregularBoard();
+        const box: GroupRect = { box: r(700, 11800, 1500, 1300), title: r(700, 11760, 300, 40) };
+        const pointsIn = pts(22393, 12200, 1400, 12200, 1400, 12400, 1345, 12400);
+        const start = performance.now();
+        const out = routeClearOfScreens({ points: pointsIn, source: src, target: dst, screens, groups: [box], own: new Set([0]) });
+        expect(performance.now() - start).toBeLessThan(2000);
+        expect(out).not.toBeNull();
+        expect(screensCrossed(out as Pt[], screens, [src, dst])).toBe(0);
     });
 });
