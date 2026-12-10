@@ -19,6 +19,7 @@ import { exportDesignSystem } from './design-export';
 import { groupScreens, ungroupScreens } from './group-screens';
 import { errorText } from './nodes';
 import { compactBoard, createBoard, insertColumns, insertRows, moveScreen } from './gridtools';
+import { createQueue } from './command-queue';
 import { fail, type Handler, type MainReply } from './types';
 
 const handlers: Record<string, Handler> = {
@@ -102,6 +103,9 @@ function activity() {
 figma.on('selectionchange', activity);
 figma.on('currentpagechange', activity);
 
+/** Commands run one at a time: a retry after a timeout waits for the first run instead of interleaving with it on the same board. */
+const queue = createQueue();
+
 figma.ui.onmessage = async (msg: UiMessage) => {
     if (msg.type === 'hello') {
         figma.ui.postMessage({ type: 'hello', fileName: figma.root.name, editorType: figma.editorType, build: __BUILD__, fileKey: figma.fileKey ?? null, docId: DOC_ID });
@@ -111,7 +115,7 @@ figma.ui.onmessage = async (msg: UiMessage) => {
     const handler = handlers[msg.cmd.tool];
     let reply: MainReply;
     try {
-        reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${__BUILD__}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+        reply = handler ? await queue(() => handler(msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${__BUILD__}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
         reply = fail(errorText(error));
     }

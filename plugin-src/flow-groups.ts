@@ -10,6 +10,7 @@
  * `finish` or `rerouteBoards`, so hooks can call it freely; callers reroute afterwards when `extrasChanged`.
  */
 import type { JsonObject, JsonValue } from '../shared/protocol';
+import { yielder } from './command-queue';
 import { applyBanded, applyExtras, applyMoves, applyPitch, arrowScope, gridLookup, isGrouped, layoutOfScreen, newDirty, setPluginDataIfChanged, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeBoardMeta, writeScreen, type Dirty, type GridLookup, type Screen } from './board-ops';
 import { boundsOfRects, planRegrid } from './grid-plan';
 import { planGroupPush, type GroupPushPlan, type PushArrow, type PushGroup } from './group-push';
@@ -605,7 +606,11 @@ type Measured = { prints: Map<string, Footprint>; fitted: Map<string, FittedBox>
 /** Every screen's footprint, and every group's box fitted around its members, its internal arrows and its children. */
 async function measureBoxes(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<Measured> {
     const prints = new Map<string, Footprint>();
-    for (const s of screens) prints.set(s.node.id, await footprintOf(s));
+    const breathe = yielder(40);
+    for (const s of screens) {
+        prints.set(s.node.id, await footprintOf(s));
+        await breathe();
+    }
     const arrowRects = await internalArrowsOf(board);
     const inside = internalArrowRects(groups.map(recOf), arrowRects);
     const membersOf = (g: LoadedGroup): Rect[] => [

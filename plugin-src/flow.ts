@@ -35,6 +35,7 @@ import { leadRoute, startLabelAnchor, type Exit, type Pt, type Rect, type Route 
 import { clearLabel, labelObstacles, LABEL_PAD, separateLabels, titleTextRect, type GroupObstacle } from './route-avoid';
 import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
+import { yielder } from './command-queue';
 import { sameNetwork, sameRoute, type DrawnRoute } from './route-diff';
 import { planRoutesSticky, type Endpoints, type Plan, type StickyPlan } from './route-plan';
 
@@ -424,9 +425,16 @@ async function separateBoardLabels(placed: { id: string; route: Route; label: Fr
 }
 
 /** Redraws each line once the labels have settled, so its chevrons skip every label on the board. */
+/** Arrows or screens handled between hands-back to the editor, so a long command keeps Figma responsive. */
+const YIELD_EVERY = 20;
+
 async function drawChevrons(lines: readonly { vector: VectorNode; route: Route }[], labels: readonly FrameNode[], style: Style): Promise<void> {
     const avoid = labels.map(rectOf);
-    for (const l of lines) await writeVector(l.vector, l.route.points, style, avoid);
+    const breathe = yielder(YIELD_EVERY);
+    for (const l of lines) {
+        await writeVector(l.vector, l.route.points, style, avoid);
+        await breathe();
+    }
 }
 
 export type ScreenNode = { frame: FrameNode; group: GroupNode | null };
@@ -484,8 +492,10 @@ export function raiseArrows(board: Board): void {
     const parent = board.arrows.parent;
     if (!parent || !('children' in parent)) return;
     const labels = board.labels && !board.labels.removed && board.labels.parent === parent ? board.labels : null;
-    const need = stackingNeeds(parent.children.map((k) => k.id), (id) => {
-        const k = parent.children.find((c) => c.id === id);
+    const kids = parent.children;
+    const byId = new Map(kids.map((k) => [k.id, k]));
+    const need = stackingNeeds(kids.map((k) => k.id), (id) => {
+        const k = byId.get(id);
         return !!k && k.id !== labels?.id && holdsScreen(k, board.node.id);
     }, board.arrows.id, labels?.id ?? null);
     if (need.raiseArrows) parent.insertChild(parent.children.length - 1, board.arrows as SceneNode);
@@ -661,7 +671,9 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         rippled.push(...rippledHere);
         const drawn: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [];
         const kept: FrameNode[] = [];
+        const breathe = yielder(YIELD_EVERY);
         for (const [i, l] of live.entries()) {
+            await breathe();
             const plan = plans[i] as Plan;
             if (only && !only.has(l.entry.group.id)) {
                 const keptParts = await partsOf(l.entry.meta);
