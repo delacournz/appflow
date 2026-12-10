@@ -1,5 +1,5 @@
 /** Pure arrow planning: lanes, fans, label placement and group-stroke avoidance. No `figma` global, so it runs under bun test. */
-import { drain, type Task } from './chunked';
+import { drain, stage, type Task } from './chunked';
 import { routeClearTask } from './route-clear';
 import { boxEdges, crowdedRunLength, groupRectOf, groupsCrossed, laneConflicts, ownGroups, screensCrossed, sharedRunLength, titleHitCount, type Edge, type GroupRect, type StrokedBox } from './route-avoid';
 import { SAME_TOLERANCE, type DrawnRoute } from './route-diff';
@@ -43,6 +43,7 @@ export function planRoutes(cfg: PlanConfig, items: { id: string; ends: Endpoints
 
 /** `planRoutes` as a cooperative task: it yields between stages and inside the stages whose cost grows with the board (`chunked.ts`). */
 export function* planRoutesTask(cfg: PlanConfig, items: { id: string; ends: Endpoints }[]): Task<Plan[]> {
+    stage('setup');
     const { gutter, limits } = cfg;
     const edges: Edge[] = (cfg.boxes ?? []).flatMap(boxEdges);
     const groupList = cfg.groups ?? [];
@@ -89,6 +90,7 @@ export function* planRoutesTask(cfg: PlanConfig, items: { id: string; ends: Endp
         });
         for (const [g, idx] of byGroup) {
             for (let k = 0; k <= MAX_NUDGE; k++) {
+                yield;
                 const clean = idx.every((i) => {
                     const r = routeArrow(withLimit(i, { ...(items[i] as (typeof items)[number]).ends, gutter, lane: 0, fan: fans.get((items[i] as (typeof items)[number]).id), fanShift: k * LANE_STEP }));
                     return r.ok && !laneConflicts(r.points, edges);
@@ -109,28 +111,45 @@ export function* planRoutesTask(cfg: PlanConfig, items: { id: string; ends: Endp
     if (edges.length) {
         const keys = items.map((it, i) => ((first[i] as Routed).ok && (first[i] as Extract<Routed, { ok: true }>).kind !== 'straight' && (first[i] as Extract<Routed, { ok: true }>).kind !== 'elbow' && !fans.has(it.id) ? gutterKey(it.ends.source, it.ends.target) : `solo:${it.id}`));
         const finalLane = [...lanes];
-        const yRange = (r: Routed): [number, number] => (r.ok ? [Math.min(...r.points.map((p) => p.y)), Math.max(...r.points.map((p) => p.y))] : [0, 0]);
-        items.forEach((it, i) => {
+        const ranges = new WeakMap<Routed, [number, number]>();
+        const yRange = (r: Routed): [number, number] => {
+            if (!r.ok) return [0, 0];
+            const hit = ranges.get(r);
+            if (hit) return hit;
+            let lo = Infinity;
+            let hi = -Infinity;
+            for (const p of r.points) {
+                if (p.y < lo) lo = p.y;
+                if (p.y > hi) hi = p.y;
+            }
+            const out: [number, number] = [lo, hi];
+            ranges.set(r, out);
+            return out;
+        };
+        for (const [i, it] of items.entries()) {
+            yield;
             const r = routes[i] as Routed;
-            if (!r.ok || fans.has(it.id) || !laneConflicts(r.points, edges)) return;
+            if (!r.ok || fans.has(it.id) || !laneConflicts(r.points, edges)) continue;
             for (let k = 1; k <= MAX_NUDGE; k++) {
                 const lane = (lanes[i] as number) + k;
                 const cand = routeArrow(withLimit(i, { ...it.ends, gutter, lane }));
                 if (!cand.ok || laneConflicts(cand.points, edges)) continue;
                 const [lo, hi] = yRange(cand);
-                const taken = items.some((_, j) => {
-                    if (j === i || keys[j] !== keys[i] || keys[i]?.startsWith('solo:')) return false;
+                const shared = !(keys[i]?.startsWith('solo:') ?? false);
+                const taken = shared && items.some((_, j) => {
+                    if (j === i || keys[j] !== keys[i]) return false;
                     const [a, b] = yRange(routes[j] as Routed);
                     return finalLane[j] === lane && a <= hi && lo <= b;
                 });
                 if (taken) continue;
                 routes[i] = cand;
                 finalLane[i] = lane;
-                return;
+                break;
             }
-        });
+        }
     }
-    separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], grp, (i, extra) => routeArrow(withLimit(i, { ...(items[i] as (typeof items)[number]).ends, gutter, lane: 0, fan: fans.get((items[i] as (typeof items)[number]).id), fanShift: extra })));
+    stage('separateFans');
+    yield* separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], grp, (i, extra) => routeArrow(withLimit(i, { ...(items[i] as (typeof items)[number]).ends, gutter, lane: 0, fan: fans.get((items[i] as (typeof items)[number]).id), fanShift: extra })));
     const edgeOf = (e: Endpoints) => `${e.source.x}:${e.source.y}:${gutterKey(e.source, e.target)}`;
     const fanLanes = new Map<string, number[]>();
     items.forEach((it, i) => {
@@ -151,17 +170,25 @@ export function* planRoutesTask(cfg: PlanConfig, items: { id: string; ends: Endp
         };
     });
     yield;
+    stage('joinTargets');
     yield* joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter, grp);
+    stage('detourScreens');
     yield* detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    stage('detourGroups');
     const groupWarnings = yield* detourAroundGroups(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    stage('gapRuns');
     yield* clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter, grp);
     yield;
+    stage('shiftTitles');
     const warnings = titles.length ? yield* shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map<number, string>();
     yield;
+    stage('separateLines');
     yield* separateLines(final, builders, titles, edges, grp);
     yield;
-    forkStarts(final, items, grp);
+    stage('forkStarts');
+    yield* forkStarts(final, items, grp);
     yield;
+    stage('repair');
     yield* repairCrossings(final, items, cfg.screens ?? [], grp);
     for (const [i, text] of groupWarnings) {
         const r = final[i] as Routed;
@@ -210,7 +237,7 @@ function crossingWarnings(routes: readonly Routed[], items: { id: string; ends: 
  * lane. Within a side the arrow whose lane is furthest out takes the outermost row and turns first, so no branch crosses
  * another. A straight arrow keeps the centre row. Labels go on the branch row (`lead`). Mutates `routes`.
  */
-function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], grp: GroupCtx): void {
+function* forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], grp: GroupCtx): Task<void> {
     const groups = new Map<string, number[]>();
     routes.forEach((r, i) => {
         if (!r.ok) return;
@@ -219,6 +246,7 @@ function forkStarts(routes: Routed[], items: { id: string; ends: Endpoints }[], 
         groups.set(key, [...(groups.get(key) ?? []), i]);
     });
     for (const idx of groups.values()) {
+        yield;
         const members = idx.filter((i) => {
             const r = routes[i] as Routed;
             const t = (items[i] as (typeof items)[number]).ends.target;
@@ -396,7 +424,7 @@ function* separateLines(routes: Routed[], builders: (((lane: number) => Routed) 
  * fan keeps its order) until no line of it shares a collinear stretch with another arrow, runs through a title or
  * along a group stroke. Mutates `routes`.
  */
-function separateFans(
+function* separateFans(
     routes: Routed[],
     items: { id: string; ends: Endpoints }[],
     fans: ReadonlyMap<string, unknown>,
@@ -406,7 +434,7 @@ function separateFans(
     titles: readonly Rect[],
     grp: GroupCtx,
     reroute: (i: number, fanShift: number) => Routed,
-): void {
+): Task<void> {
     const groups = new Map<string, number[]>();
     items.forEach((it, i) => {
         const g = fanGroupOf.get(it.id);
@@ -424,6 +452,7 @@ function separateFans(
         const base = shifts.get(g) ?? 0;
         let best: { rs: Routed[]; c: number } | null = null;
         for (let k = 0; k <= MAX_NUDGE; k++) {
+            yield;
             const rs = idx.map((i) => reroute(i, base + k * LANE_STEP));
             const c = costOf(rs);
             if (!best || c < best.c) best = { rs, c };
@@ -528,6 +557,7 @@ function* detourAroundScreens(
         let best: { route: Routed; c: number; y: number; lane: number } | null = null;
         for (let lane = 0; lane <= 4 && (!best || best.c >= 1); lane++) {
             for (const y of bands) {
+                yield;
                 const cand = routeViaBand(source, target, trigger, y, lane);
                 const c = cost(cand.points);
                 if (!best || c < best.c) best = { route: cand, c, y, lane };
@@ -645,11 +675,14 @@ function* searchCorridors(q: CorridorSearch): Task<CorridorPick | null> {
             for (const entryBands of entries) {
                 if ((found.best && found.best.c < 1) || found.scored >= CORRIDOR_BUDGET) break;
                 const rows: { opts: CorridorOptions; d: number }[] = [];
+                let built = 0;
                 for (const bandY of cand.bands) {
+                    yield;
                     if (groupsCrossed([start, { x: x1, y: start.y }, { x: x1, y: bandY }], groups, own) > 0) continue;
                     const limit = reach(bandY, x1);
                     for (const dropX of cand.drops) {
                         if (dropX <= x1 || dropX >= maxDrop || dropX > limit) continue;
+                        if (++built % 64 === 0) yield;
                         for (const entryBandY of entryBands) {
                             if (entryBandY !== undefined && (dropX >= entryX || dropX < clearFrom(entryBandY))) continue;
                             const ys = entryBandY === undefined ? [start.y, bandY, ey] : [start.y, bandY, entryBandY, ey];
@@ -670,6 +703,7 @@ function* searchCorridors(q: CorridorSearch): Task<CorridorPick | null> {
     const x1 = source.x + source.width + FAN_EDGE;
     const counted: { opts: CorridorOptions; d: number; n: number }[] = [];
     for (const bandY of nearest(cand.bands, midY, 8)) {
+        yield;
         for (const dropX of nearest(cand.drops.filter((x) => x > x1 && x < maxDrop), midX, 8)) {
             const opts: CorridorOptions = { bandY, dropX, lane: 0 };
             counted.push({ opts, d: Math.abs(bandY - midY) + Math.abs(dropX - midX), n: groupsCrossed(cornersOf(start, x1, ey, target.x, opts), groups, own) });
@@ -798,6 +832,7 @@ function* clearGapRuns(
         let best: { route: Routed; c: number; gapY: number } | null = null;
         const base = source.y + source.height + BACKWARDS_DROP;
         for (let k = 0; k <= GAP_RUN_STEPS && (!best || best.c >= 1); k++) {
+            yield;
             const gapY = base + k * LANE_STEP;
             const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind, backwards: r.backwards });
             const c = cost(cand.points);
@@ -1044,11 +1079,13 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         const h = hints.get(it.id);
         return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
     });
-    const plain = items.map((it, i) => {
+    const plain: Routed[] = [];
+    for (const [i, it] of items.entries()) {
         const limit = cfg.limits[i];
-        return routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...(limit === undefined ? {} : { labelLimitX: limit }) });
-    });
-    const fixed = items.map((it, i): boolean => {
+        plain.push(routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...(limit === undefined ? {} : { labelLimitX: limit }) }));
+        if (i % 16 === 15) yield;
+    }
+    const isFixed = (it: { id: string; ends: Endpoints }, i: number): boolean => {
         const h = drawn[i];
         const p = plain[i];
         if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2) return false;
@@ -1058,8 +1095,14 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         if (runsLeft(h.points) && !runsLeft(p.points)) return false;
         if (screensCrossed(h.points, screens, [it.ends.source, it.ends.target]) > 0 || titleHitCount(h.points, titles) > 0) return false;
         return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set<number>()) === 0;
-    });
+    };
+    const fixed: boolean[] = [];
+    for (const [i, it] of items.entries()) {
+        fixed.push(isFixed(it, i));
+        if (i % 8 === 7) yield;
+    }
     const loose = items.flatMap((_, i) => (fixed[i] ? [] : [i]));
+    stage('sticky');
     const planned = yield* planRoutesTask({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
     const fresh: Plan[] = items.map((it, i) => {
         const h = drawn[i];
@@ -1071,6 +1114,7 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         return at(planned, loose.indexOf(i));
     });
 
+    stage('stickyPlace');
     const terms = (i: number): CostTerms => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
     const crossings = (i: number, pts: readonly Pt[]): number => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set<number>()) : 0);
     const chosen: (Route | null)[] = items.map((_, i) => (fixed[i] ? at(fresh, i).route : null));
@@ -1091,11 +1135,18 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
             for (let lane = 0; lane <= 4; lane++) for (const y of detourBands(target, cfg.rowGap ?? 260)) alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
         }
         const budget = crossings(i, f.points);
-        const scored = [f, ...alternatives].map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * budget }));
+        const scored: { o: Route; c: number }[] = [];
+        const scoring = terms(i);
+        const against = placedOthers(i);
+        for (const o of [f, ...alternatives]) {
+            yield;
+            scored.push({ o, c: lineCost(o.points, scoring, against) - SCREEN_COST * budget });
+        }
         const first = scored[0] as { o: Route; c: number };
         const pick = first.c < 1000 ? first : scored.reduce((best, s) => (s.c < best.c ? s : best), first);
         chosen[i] = pick.o;
     }
+    stage('stickyClear');
     for (const i of loose) {
         const r = chosen[i];
         if (!r) continue;

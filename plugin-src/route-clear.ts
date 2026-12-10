@@ -7,7 +7,7 @@
  * leave a line through a screen. The grid edges are tabulated once, so a failed search stays cheap, and the search is a
  * cooperative task that yields every few thousand states. Pure, no `figma` global.
  */
-import { drain, type Task } from './chunked';
+import { drain, stage, type Task } from './chunked';
 import { groupRectOf, groupsCrossed, screensCrossed, type GroupRect } from './route-avoid';
 import type { Pt, Rect } from './route';
 
@@ -167,7 +167,7 @@ type Grid = {
     vCost: Float32Array;
 };
 
-function tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupRects: readonly Rect[], own: ReadonlySet<number>): Grid {
+function* tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupRects: readonly Rect[], own: ReadonlySet<number>): Task<Grid> {
     const nx = xs.length;
     const ny = ys.length;
     const hBlocked = new Uint8Array((nx - 1) * ny);
@@ -175,7 +175,9 @@ function tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupR
     const hBox = new Uint8Array((nx - 1) * ny);
     const hCost = new Float32Array((nx - 1) * ny).fill(1);
     const vCost = new Float32Array(nx * (ny - 1)).fill(1);
+    let n = 0;
     for (const r of obstacles) {
+        if (++n % 16 === 0) yield;
         const cy0 = firstFrom(ys, r.y + 1, true);
         const cy1 = firstFrom(ys, r.y + r.height - 1, false);
         const cx0 = Math.max(0, firstFrom(xs, r.x + 1, true) - 1);
@@ -187,7 +189,8 @@ function tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupR
         const vy1 = Math.min(ny - 2, firstFrom(ys, r.y + r.height - 1, false) - 1);
         for (let cy = vy0; cy <= vy1; cy++) for (let cx = vx0; cx < vx1; cx++) vBlocked[cy * nx + cx] = 1;
     }
-    groupRects.forEach((g, k) => {
+    for (const [k, g] of groupRects.entries()) {
+        yield;
         const foreign = !own.has(k);
         const cy0 = firstFrom(ys, g.y + 1, true);
         const cy1 = firstFrom(ys, g.y + g.height - 1, false);
@@ -206,13 +209,13 @@ function tabulate(xs: number[], ys: number[], obstacles: readonly Rect[], groupR
         const vx1 = firstFrom(xs, g.x + g.width - 1, false);
         const vy0 = Math.max(0, firstFrom(ys, g.y + 1, true) - 1);
         const vy1 = Math.min(ny - 2, firstFrom(ys, g.y + g.height - 1, false));
-        if (!foreign) return;
+        if (!foreign) continue;
         for (let cy = vy0; cy <= vy1; cy++) {
             const mid = ((ys[cy] as number) + (ys[cy + 1] as number)) / 2;
             if (!(mid > g.y + 1 && mid < g.y + g.height - 1)) continue;
             for (let cx = vx0; cx < vx1; cx++) vCost[cy * nx + cx] = FOREIGN_GROUP;
         }
-    });
+    }
     return { xs, ys, hBlocked, vBlocked, hBox, hCost, vCost };
 }
 
@@ -241,6 +244,7 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const lead = startAt > 0 ? dirOf(points[startAt - 1] as Pt, from) : dirOf(from, points[startAt + 1] as Pt);
     const tail = dirOf(points[endAt - 1] as Pt, to);
 
+    stage('clearSetup');
     const bounds = [...obstacles, source, target, ...groupRects];
     const minX = Math.min(...bounds.map((r) => r.x)) - RING;
     const maxX = Math.max(...bounds.map((r) => r.x + r.width)) + RING;
@@ -252,12 +256,14 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const ny = ys.length;
     if (nx * ny > MAX_STATES) return null;
     yield;
-    const grid = tabulate(xs, ys, obstacles, groupRects, own);
+    stage('clearTabulate');
+    const grid = yield* tabulate(xs, ys, obstacles, groupRects, own);
     yield;
 
     const startNode = nearest(ys, from.y) * nx + nearest(xs, from.x);
     const goalNode = nearest(ys, to.y) * nx + nearest(xs, to.x);
-    if (!reachable(grid, nx, ny, startNode, goalNode)) return null;
+    stage('clearReach');
+    if (!(yield* reachable(grid, nx, ny, startNode, goalNode))) return null;
     yield;
     const g = new Float64Array(nx * ny * 4);
     const prev = new Int32Array(nx * ny * 4);
@@ -340,6 +346,7 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
         });
     }
 
+    stage('clearSearch');
     for (const mode of MODES) {
         const out = yield* search(mode);
         if (!out || out.length < 2) continue;
@@ -351,7 +358,7 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
 }
 
 /** Whether the goal can be reached from the start at all, ignoring directions and costs: only screens block. A walled-in target fails here in a flat sweep instead of three exhausted searches. */
-function reachable(grid: Grid, nx: number, ny: number, start: number, goal: number): boolean {
+function* reachable(grid: Grid, nx: number, ny: number, start: number, goal: number): Task<boolean> {
     if (start === goal) return true;
     const seen = new Uint8Array(nx * ny);
     const queue = new Int32Array(nx * ny);
@@ -360,6 +367,7 @@ function reachable(grid: Grid, nx: number, ny: number, start: number, goal: numb
     queue[tail++] = start;
     seen[start] = 1;
     while (head < tail) {
+        if ((head & 16383) === 16383) yield;
         const node = queue[head++] as number;
         const cx = node % nx;
         const cy = (node - cx) / nx;

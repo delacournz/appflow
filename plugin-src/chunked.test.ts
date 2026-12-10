@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { drain, runTask, type Task } from './chunked';
+import { drain, runTask, stage, type Task } from './chunked';
 
 function* count(n: number, seen: number[]): Task<number> {
     let sum = 0;
@@ -70,5 +70,23 @@ describe('chunked tasks', () => {
         }
         await runTask(slow(), { due: () => true, pause: async () => void (t += 100), chunk: (ms) => chunks.push(ms), now: () => t });
         expect(chunks).toEqual([5, 9, 2]);
+    });
+});
+
+describe('stages', () => {
+    test('each chunk is reported with the stage that was running when it ended', async () => {
+        let t = 0;
+        const seen: [number, string][] = [];
+        function* staged(): Task<void> {
+            stage('a');
+            t += 3;
+            yield;
+            stage('b');
+            t += 40;
+            yield;
+            t += 1;
+        }
+        await runTask(staged(), { due: () => true, pause: async () => undefined, chunk: (ms, name) => seen.push([ms, name]), now: () => t });
+        expect(seen).toEqual([[3, 'a'], [40, 'b'], [1, 'b']]);
     });
 });

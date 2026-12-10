@@ -98,13 +98,16 @@ export function noteMax(name: string, n: number): void {
 /**
  * Runs a cooperative task (`chunked.ts`) as part of the command: pauses for the editor whenever the last chunk ran
  * `YIELD_AFTER_MS`, throws `Cancelled` there if the server gave up before any write (the task is closed, no step runs
- * after it), and records the longest chunk as `counts.planMaxBlockMs`.
+ * after it), and records the longest chunk as `counts.planMaxBlockMs` and per stage as `counts['planBlock.<stage>']`.
  */
 export function runPlanning<T>(task: Task<T>): Promise<T> {
     return runTask(task, {
         due: () => !!active && now() - active.lastYield >= YIELD_AFTER_MS,
         pause: checkpoint,
-        chunk: (ms) => noteMax('planMaxBlockMs', ms),
+        chunk: (ms, stage) => {
+            noteMax('planMaxBlockMs', ms);
+            if (stage) noteMax(`planBlock.${stage}`, ms);
+        },
     });
 }
 
