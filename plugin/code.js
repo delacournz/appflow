@@ -2601,6 +2601,131 @@ ${logs.join(`
     });
   }
 
+  // plugin-src/perf.ts
+  var YIELD_AFTER_MS = 16;
+
+  class Cancelled extends Error {
+    commandId;
+    constructor(commandId) {
+      super("Cancelled: the server stopped waiting for this command before it changed anything.");
+      this.commandId = commandId;
+      this.name = "Cancelled";
+    }
+  }
+  var active = null;
+  var cancelRequests = new Set;
+  var now = () => Date.now();
+  var newContext = (id) => ({ id, started: now(), lastYield: now(), wrote: false, timings: new Map, counts: new Map, nodes: new Map, shared: new Map });
+  function count(name, n = 1) {
+    if (!active)
+      return;
+    active.counts.set(name, (active.counts.get(name) ?? 0) + n);
+  }
+  async function phase(name, fn) {
+    const ctx = active;
+    if (!ctx)
+      return fn();
+    const t0 = now();
+    try {
+      return await fn();
+    } finally {
+      ctx.timings.set(name, (ctx.timings.get(name) ?? 0) + (now() - t0));
+    }
+  }
+  function noteWrite() {
+    if (active)
+      active.wrote = true;
+  }
+  function requestCancel(id) {
+    cancelRequests.add(id);
+  }
+  function takeCancel(id) {
+    return cancelRequests.delete(id);
+  }
+  async function checkpoint() {
+    const ctx = active;
+    if (!ctx)
+      return;
+    if (now() - ctx.lastYield >= YIELD_AFTER_MS) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      ctx.lastYield = now();
+      count("yields");
+    }
+    if (!ctx.wrote && cancelRequests.has(ctx.id)) {
+      cancelRequests.delete(ctx.id);
+      throw new Cancelled(ctx.id);
+    }
+  }
+  function nodeMemo(id) {
+    return active?.nodes.get(id);
+  }
+  function rememberNode(id, node) {
+    active?.nodes.set(id, node);
+  }
+  function sharedMemo(node, ns, key) {
+    return active?.shared.get(`${node}\x00${ns}\x00${key}`);
+  }
+  function rememberShared(node, ns, key, value) {
+    active?.shared.set(`${node}\x00${ns}\x00${key}`, value);
+  }
+  async function runCommand(id, job) {
+    const ctx = newContext(id);
+    active = ctx;
+    try {
+      const value = await job();
+      return { value, stats: statsOf(ctx) };
+    } finally {
+      active = null;
+      cancelRequests.delete(id);
+    }
+  }
+  function statsOf(ctx) {
+    const timings = {};
+    for (const [k, v] of ctx.timings)
+      timings[k] = v;
+    timings.total = now() - ctx.started;
+    const counts = {};
+    for (const [k, v] of ctx.counts)
+      counts[k] = v;
+    return { timings, counts };
+  }
+  function commandMap() {
+    const maps = new WeakMap;
+    const mine = () => {
+      if (!active)
+        return null;
+      let m = maps.get(active);
+      if (!m)
+        maps.set(active, m = new Map);
+      return m;
+    };
+    return {
+      get: (k) => mine()?.get(k),
+      set: (k, v) => void mine()?.set(k, v),
+      delete: (k) => void mine()?.delete(k)
+    };
+  }
+  function addTiming(name, ms) {
+    if (active)
+      active.timings.set(name, (active.timings.get(name) ?? 0) + ms);
+  }
+
+  // plugin-src/plugin-data.ts
+  function getShared(node, ns, key) {
+    const hit = sharedMemo(node.id, ns, key);
+    if (hit !== undefined)
+      return hit;
+    count("sharedRead");
+    const raw = node.getSharedPluginData(ns, key);
+    rememberShared(node.id, ns, key, raw);
+    return raw;
+  }
+  function setShared(node, ns, key, value) {
+    noteWrite();
+    node.setSharedPluginData(ns, key, value);
+    rememberShared(node.id, ns, key, value);
+  }
+
   // plugin-src/board-ops.ts
   var newDirty = (seed = {}) => ({
     screens: new Set(seed.screens ?? []),
@@ -2617,9 +2742,9 @@ ${logs.join(`
     return out;
   }
   function setPluginDataIfChanged(node, key, value, namespace = FLOW_NAMESPACE) {
-    if (node.getSharedPluginData(namespace, key) === value)
+    if (getShared(node, namespace, key) === value)
       return false;
-    node.setSharedPluginData(namespace, key, value);
+    setShared(node, namespace, key, value);
     return true;
   }
   var writeScreen = (node, meta) => void setPluginDataIfChanged(node, SCREEN_KEY, JSON.stringify(meta));
@@ -2649,14 +2774,14 @@ ${logs.join(`
     const parent = board.node.parent;
     if (!parent || !("children" in parent))
       return [];
-    const holder = parent.children.find((c) => c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
+    const holder = parent.children.find((c) => c.type === "FRAME" && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
     if (!holder || !("children" in holder))
       return [];
     const out = [];
     for (const c of groupRectsIn(holder.children)) {
       if (c.type !== "RECTANGLE")
         continue;
-      const meta = parseGroupMeta(c.getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY));
+      const meta = parseGroupMeta(getShared(c, FLOW_NAMESPACE, GROUP_KEY));
       if (meta && meta.boardId === board.node.id)
         out.push({ id: c.id, ...meta.layout ? { layout: meta.layout } : {} });
     }
@@ -2668,7 +2793,8 @@ ${logs.join(`
     const { colExtra: _c, rowExtra: _r, ...rest } = meta;
     return { ...rest, originX: grid.originX, originY: grid.originY, colWidth: grid.colWidth, rowHeight: grid.rowHeight };
   };
-  async function loadScreens(board, scope = {}) {
+  var loadScreens = (board, scope = {}) => phase("loadScreens", () => loadScreensNow(board, scope));
+  async function loadScreensNow(board, scope) {
     const parent = board.node.parent;
     if (!parent || !("children" in parent))
       return { screens: [], stale: [] };
@@ -2786,6 +2912,7 @@ ${logs.join(`
   async function shiftScreen(s, dx, dy) {
     if (dx === 0 && dy === 0)
       return;
+    noteWrite();
     const [label, route, badge] = await Promise.all([
       s.meta.labelId ? sceneById(s.meta.labelId) : null,
       s.meta.routeId ? sceneById(s.meta.routeId) : null,
@@ -2833,22 +2960,27 @@ ${logs.join(`
     const needH = b.y + b.height - rect.y;
     const width = Math.max(1, shrink ? needW : Math.max(rect.width, needW));
     const height = Math.max(1, shrink ? needH : Math.max(rect.height, needH));
-    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5)
+    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5) {
+      noteWrite();
       bg.resize(width, height);
+    }
     if (!extent)
       return { width, height };
     const have = rectOf(bg);
     const grown = growBounds(have, [extent], board.meta.margin);
     const [dx, dy] = [grown.x - have.x, grown.y - have.y];
     if (dx !== 0 || dy !== 0) {
+      noteWrite();
       bg.x += dx;
       bg.y += dy;
       const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
       if (heading)
         shiftNode(heading, dx, dy);
     }
-    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5)
+    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5) {
+      noteWrite();
       bg.resize(grown.width, grown.height);
+    }
     return { width: grown.width, height: grown.height };
   }
   function applyExtras(board, extras) {
@@ -3236,7 +3368,7 @@ ${logs.join(`
     if (!parent || !("children" in parent))
       return null;
     for (const c of parent.children)
-      if (c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id)
+      if (c.type === "FRAME" && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id)
         return c;
     return null;
   }
@@ -3258,7 +3390,7 @@ ${logs.join(`
       holder.resize(1, 1);
       holder.x = at.x;
       holder.y = at.y;
-      holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
+      setShared(holder, FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
     }
     const name = holderName(boardNameOf(board));
     if (holder.name !== name)
@@ -3507,7 +3639,8 @@ ${logs.join(`
   var drawnAt = (g, fit) => g.rect.visible && !!g.title && g.title.type === "FRAME" && g.title.visible && closeTo(rectOf(g.rect), fit.box) && closeTo(rectOf(g.title), fit.title);
   var INACTIVE = { active: false, extent: null, extrasChanged: false, shifted: 0, moved: [], painted: [], pushed: [], snapped: [], issues: [], nesting: [], emptyGroups: [], deficits: { colExtra: [], rowExtra: [], uniform: { col: 0, row: 0 } }, boxes: [], summary: {} };
   var json = (v) => v;
-  async function refitGroups(board, screens, opts = {}) {
+  var refitGroups = (board, screens, opts = {}) => phase("refit", () => refitGroupsNow(board, screens, opts));
+  async function refitGroupsNow(board, screens, opts) {
     const groups = await loadGroups(board);
     const holder = findHolder(board);
     const dirty = opts.dirty;
@@ -5232,7 +5365,7 @@ ${logs.join(`
       });
       if (direct)
         return direct.id;
-      return readMeta(n, SCREEN_KEY, parseScreenMeta)?.boardId ?? readMeta(n, ARROW_KEY, parseArrowMeta)?.boardId ?? readMeta(n, GROUP_KEY, parseGroupMeta)?.boardId ?? (n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) || null);
+      return readMeta(n, SCREEN_KEY, parseScreenMeta)?.boardId ?? readMeta(n, ARROW_KEY, parseArrowMeta)?.boardId ?? readMeta(n, GROUP_KEY, parseGroupMeta)?.boardId ?? (getShared(n, FLOW_NAMESPACE, GROUP_LAYER_KEY) || null);
     };
     for (let n = root;n && n.type !== "PAGE" && n.type !== "DOCUMENT"; n = n.parent) {
       const id = owned(n);
@@ -6491,13 +6624,24 @@ ${logs.join(`
   var norm2 = (id) => id.replace("-", ":");
   var DOT_SIZE = 10;
   async function sceneById(id) {
-    const n = await figma.getNodeByIdAsync(norm2(id));
-    return n && "visible" in n && !n.removed ? n : null;
+    await checkpoint();
+    const key = norm2(id);
+    const pending = nodeMemo(key);
+    if (pending) {
+      const hit = await pending;
+      if (hit && !hit.removed)
+        return hit;
+    }
+    count("nodeLookup");
+    const lookup = figma.getNodeByIdAsync(key).then((n) => n && ("visible" in n) && !n.removed ? n : null);
+    rememberNode(key, lookup);
+    return lookup;
   }
   function firstOf(root, test) {
     return root.findOne((n) => test(n));
   }
   function rectOf(n) {
+    count("rectRead");
     const t = n.absoluteTransform;
     const w = "width" in n ? n.width : 0;
     const h = "height" in n ? n.height : 0;
@@ -6513,9 +6657,10 @@ ${logs.join(`
     return { x: p.x - t[0][2], y: p.y - t[1][2] };
   }
   function readMeta(node, key, parse) {
-    return parse(node.getSharedPluginData(FLOW_NAMESPACE, key));
+    return parse(getShared(node, FLOW_NAMESPACE, key));
   }
-  async function loadBoard(boardId) {
+  var loadBoard = (boardId) => phase("loadBoard", () => loadBoardNow(boardId));
+  async function loadBoardNow(boardId) {
     const node = await sceneById(boardId);
     if (!node)
       throw new Error(boardMissingMessage(boardId));
@@ -6524,17 +6669,17 @@ ${logs.join(`
       throw new Error(`${boardId} has no flowbridge board data. Run adopt_board first.`);
     let boardMeta = meta;
     let recovered;
-    let arrows = await figma.getNodeByIdAsync(meta.arrowsGroupId);
+    let arrows = await sceneById(meta.arrowsGroupId);
     if (!arrows || arrows.removed || !isArrowsContainerType(arrows.type) || !("children" in arrows)) {
       const rebuilt = await rebuildArrowsContainer(node, meta);
       if (!rebuilt)
         throw new Error(`The arrows group ${meta.arrowsGroupId} of board ${boardId} is gone and no arrow data was found to rebuild it.`);
       arrows = rebuilt.container;
       boardMeta = { ...meta, arrowsGroupId: rebuilt.container.id };
-      node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+      setShared(node, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
       recovered = `Arrows container ${meta.arrowsGroupId} was lost; rebuilt ${rebuilt.container.id} and moved ${rebuilt.moved} arrow groups into it.`;
     }
-    const labelsNode = boardMeta.labelsGroupId ? await figma.getNodeByIdAsync(boardMeta.labelsGroupId) : null;
+    const labelsNode = boardMeta.labelsGroupId ? await sceneById(boardMeta.labelsGroupId) : null;
     const labels = labelsNode && "children" in labelsNode && !labelsNode.removed ? labelsNode : null;
     return { node, meta: boardMeta, arrows, labels, ...recovered ? { recovered } : {} };
   }
@@ -6584,10 +6729,11 @@ ${logs.join(`
     }
     board.labels = found;
     board.meta = { ...board.meta, labelsGroupId: found.id };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    setShared(board.node, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
     return found;
   }
   function moveInto(node, container) {
+    noteWrite();
     const before = rectOf(node);
     container.appendChild(node);
     const d = restoreDelta(before, rectOf(node));
@@ -6686,8 +6832,12 @@ ${logs.join(`
       segments.push({ start: at, end: at + 1 }, { start: at + 1, end: at + 2 });
     }
     const network = { vertices, segments, regions: [] };
-    if (!sameNetwork(v.vectorNetwork, network))
+    drawnPoints.delete(v.id);
+    count("vectorRead");
+    if (!sameNetwork(v.vectorNetwork, network)) {
+      noteWrite();
       await v.setVectorNetworkAsync(network);
+    }
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
     if (v.x !== at.x)
       v.x = at.x;
@@ -6696,17 +6846,25 @@ ${logs.join(`
   }
   function centre(node, anchor) {
     const at = toLocal(node.parent ?? figma.currentPage, { x: anchor.x - node.width / 2, y: anchor.y - node.height / 2 });
+    if (node.x !== at.x || node.y !== at.y)
+      noteWrite();
     if (node.x !== at.x)
       node.x = at.x;
     if (node.y !== at.y)
       node.y = at.y;
   }
+  var drawnPoints = commandMap();
   function drawnRouteOf(parts) {
-    const net = parts.vector.vectorNetwork;
-    const t = parts.vector.absoluteTransform;
-    if (!net || !t)
-      return null;
-    const points = net.vertices.filter((v) => v.strokeCap !== "ROUND").map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+    let points = drawnPoints.get(parts.vector.id);
+    if (!points) {
+      count("vectorRead");
+      const net = parts.vector.vectorNetwork;
+      const t = parts.vector.absoluteTransform;
+      if (!net || !t)
+        return null;
+      points = net.vertices.filter((v) => v.strokeCap !== "ROUND").map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+      drawnPoints.set(parts.vector.id, points);
+    }
     const d = rectOf(parts.dot);
     return { points, dot: { x: d.x + d.width / 2, y: d.y + d.height / 2 } };
   }
@@ -6889,7 +7047,7 @@ ${logs.join(`
       parent.insertChild(labelsInsertIndex(parent.children.map((k) => k.id), board.arrows.id), labels);
   }
   function writeArrowMeta(group, meta) {
-    group.setSharedPluginData(FLOW_NAMESPACE, ARROW_KEY, JSON.stringify(meta));
+    setShared(group, FLOW_NAMESPACE, ARROW_KEY, JSON.stringify(meta));
   }
   var pts = (route) => route.points.map((p) => ({ x: p.x, y: p.y }));
   async function orderedEntries(entries) {
@@ -7033,18 +7191,22 @@ ${logs.join(`
         board.node.locked = true;
       if (board.recovered)
         warnings.push({ boardId: board.node.id, warning: board.recovered });
-      const entries = listArrows(board);
-      await migrateLabels(board, entries.map((e) => e.meta));
-      const ordered = await orderedEntries(entries);
+      const { entries, ordered } = await phase("loadArrows", async () => {
+        const listed = listArrows(board);
+        await migrateLabels(board, listed.map((e) => e.meta));
+        return { entries: listed, ordered: await orderedEntries(listed) };
+      });
       for (const o of ordered) {
         if (!o.ends)
           deleted.push({ arrowGroupId: o.entry.group.id, name: o.entry.group.name, from: o.entry.meta.from, to: o.entry.meta.to });
       }
       const live = ordered.flatMap((o) => o.ends ? [{ entry: o.entry, ends: o.ends }] : []);
-      const groups = await obstaclesOf(board);
+      const groups = await phase("obstacles", () => obstaclesOf(board));
       obstacleCount += groups.length;
-      const hints = options.force ? new Map : await drawnHints(live.map((l) => l.entry));
+      const hints = options.force ? new Map : await phase("hints", () => drawnHints(live.map((l) => l.entry)));
+      const planStart = Date.now();
       const { plans, rippled: rippledHere } = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set);
+      addTiming("plan", Date.now() - planStart);
       rippled.push(...rippledHere);
       const drawn = [];
       const kept = [];
@@ -7084,11 +7246,11 @@ ${logs.join(`
         if (plan.route.backwards)
           backwards.push({ arrowGroupId: l.entry.group.id, from: l.entry.meta.from, to: l.entry.meta.to, label: l.entry.meta.label });
       }
-      for (const id of await separateBoardLabels(drawn, kept, groups)) {
+      for (const id of await phase("labels", () => separateBoardLabels(drawn, kept, groups))) {
         const meta = live.find((l) => l.entry.group.id === id)?.entry.meta;
         warnings.push({ arrowGroupId: id, label: meta?.label ?? "", warning: "label overlaps another arrow label and no spot on its path is clear" });
       }
-      await drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle);
+      await phase("write", () => drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle));
       raiseArrows(board);
     }
     return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
@@ -7155,7 +7317,7 @@ ${logs.join(`
     const prevBoardMeta = readMeta(boardNode, BOARD_KEY, parseBoardMeta);
     const labelsHolder = (prevBoardMeta?.labelsGroupId ? parent.children.find((c) => c.id === prevBoardMeta.labelsGroupId) : null) ?? parent.children.find((c) => ("children" in c) && isLabelsContainerName(c.name) && c.name === labelsContainerName(boardNode.name, arrowsGroup.name)) ?? null;
     const labelsKids = labelsHolder && "children" in labelsHolder ? [...labelsHolder.children] : [];
-    const siblings = parent.children.filter((c) => c.id !== boardNode.id && c.id !== labelsHolder?.id && !groups.some((g) => g.id === c.id) && !c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY));
+    const siblings = parent.children.filter((c) => c.id !== boardNode.id && c.id !== labelsHolder?.id && !groups.some((g) => g.id === c.id) && !getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY));
     const found = collectScreens(siblings).filter((c) => {
       const r = rectOf(c.frame);
       return inside({ x: r.x, y: r.y }, bounds, 1) && r.x + c.frame.width <= bounds.x + bounds.width + 1 && r.y + c.frame.height <= bounds.y + bounds.height + 1;
@@ -7339,7 +7501,7 @@ ${logs.join(`
     const keptBadge = new Set(screenRects.flatMap((s) => own(s.id)?.badgeId && liveBadge.has(own(s.id)?.badgeId) ? [own(s.id)?.badgeId] : []));
     const badgeLinks = linkBadges(refs, badgeCandidates, keptBadge, new Set(screenRects.filter((s) => own(s.id)?.badgeId && liveBadge.has(own(s.id)?.badgeId)).map((s) => s.id)));
     if (!dryRun) {
-      boardNode.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+      setShared(boardNode, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
       boardNode.locked = true;
       for (const s of screenRects) {
         const cell = cellOfRect(s.rect, boardMeta);
@@ -7358,7 +7520,7 @@ ${logs.join(`
           groupId: s.groupId,
           ...badgeId ? { badgeId } : {}
         };
-        s.node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+        setShared(s.node, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
         const routeNode = meta.routeId ? await sceneById(meta.routeId) : null;
         if (routeNode?.type === "TEXT")
           await fitRoute(routeNode, s.node.width, null);
@@ -7369,7 +7531,7 @@ ${logs.join(`
       const labelsBox = adopted.labels ?? null;
       if (labelsBox) {
         boardMeta.labelsGroupId = labelsBox.id;
-        boardNode.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+        setShared(boardNode, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
       }
       for (const p of planned) {
         const container = p.vector.parent && "children" in p.vector.parent ? p.vector.parent : arrowsGroup;
@@ -7515,7 +7677,7 @@ ${logs.join(`
   var HEIGHT = 20;
   var FONT = { family: "Inter", style: "Medium" };
   var FONT_SIZE = 11;
-  var writeScreen2 = (frame, meta) => frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+  var writeScreen2 = (frame, meta) => setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
   function partsOf2(node) {
     if (!node || node.type !== "GROUP")
       return null;
@@ -8367,7 +8529,7 @@ ${logs.join(`
     let bg;
     if (styleBg?.type === "RECTANGLE") {
       bg = styleBg.clone();
-      bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, "");
+      setShared(bg, FLOW_NAMESPACE, BOARD_KEY, "");
     } else {
       bg = figma.createRectangle();
       const fills = styleBg && "fills" in styleBg && styleBg.fills !== figma.mixed ? styleBg.fills : [DARK_FILL];
@@ -8403,7 +8565,7 @@ ${logs.join(`
     arrows.x = bounds.x;
     arrows.y = bounds.y;
     const meta = { v: 1, kind: "board", ...grid, headingId: heading.id, arrowsGroupId: arrows.id, arrowStyle };
-    bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
+    setShared(bg, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
     bg.locked = true;
     return ok({
       boardId: bg.id,
@@ -8430,7 +8592,7 @@ ${logs.join(`
   function findOrphanParts(boardId) {
     const page = figma.currentPage;
     const screens = collectScreens(page.children).map((s) => s.frame).filter((f) => readMeta(f, SCREEN_KEY, parseScreenMeta)?.boardId === boardId);
-    const holder = page.children.find((c) => c.type === "FRAME" && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
+    const holder = page.children.find((c) => c.type === "FRAME" && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
     const groupRects = holder ? groupRectsIn(holder.children).filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
     let arrowsContainer = null;
     let arrowGroups = [];
@@ -8457,7 +8619,7 @@ ${logs.join(`
   function rewrite(node, key, parse, boardId) {
     const meta = readMeta(node, key, parse);
     if (meta)
-      node.setSharedPluginData(FLOW_NAMESPACE, key, JSON.stringify({ ...meta, boardId }));
+      setShared(node, FLOW_NAMESPACE, key, JSON.stringify({ ...meta, boardId }));
   }
   var repairBoard = async (args) => {
     const asked = str(args, "boardId");
@@ -8473,7 +8635,7 @@ ${logs.join(`
       return fail(`No screens on this page point at board ${oldId}.`);
     if (!parts.arrowsContainer)
       return fail(`No "Flow arrows" container holds arrows of board ${oldId}.`);
-    const backupRaw = parts.holder?.getSharedPluginData(FLOW_NAMESPACE, "board-backup") ?? "";
+    const backupRaw = parts.holder ? getShared(parts.holder, FLOW_NAMESPACE, "board-backup") : "";
     const backup = backupRaw ? JSON.parse(backupRaw) : null;
     const backupMeta = backup?.meta ? parseBoardMeta(JSON.stringify(backup.meta)) : null;
     const grid = inferRepairGrid(parts.screens.flatMap((f) => {
@@ -8529,7 +8691,7 @@ ${logs.join(`
     bg.x = b.x;
     bg.y = b.y;
     bg.resize(b.width, b.height);
-    bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
+    setShared(bg, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
     bg.locked = true;
     for (const f of parts.screens)
       rewrite(f, SCREEN_KEY, parseScreenMeta, bg.id);
@@ -8538,7 +8700,7 @@ ${logs.join(`
     for (const g of parts.groupRects)
       rewrite(g, GROUP_KEY, parseGroupMeta, bg.id);
     if (parts.holder)
-      parts.holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, bg.id);
+      setShared(parts.holder, FLOW_NAMESPACE, GROUP_LAYER_KEY, bg.id);
     const board = { node: bg, meta, arrows: parts.arrowsContainer };
     const settled = await rerouteBoards([board]);
     return ok({ boardId: bg.id, ...summary, settled });
@@ -9214,7 +9376,7 @@ ${v.grid}`).join(`
     }
     const groupBoards = [];
     for (const n of figma.currentPage.children) {
-      const board = n.type === "FRAME" ? n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) : "";
+      const board = n.type === "FRAME" ? getShared(n, FLOW_NAMESPACE, GROUP_LAYER_KEY) : "";
       if (board && n.type === "FRAME")
         groupBoards.push(...groupRectsIn(n.children).map(() => board));
     }
@@ -9285,10 +9447,10 @@ ${v.grid}`).join(`
   function clearFlowData(root) {
     const nodes = "findAll" in root ? [root, ...root.findAll()] : [root];
     for (const n of nodes) {
-      if (n.getSharedPluginData(FLOW_NAMESPACE, ARROW_KEY))
-        n.setSharedPluginData(FLOW_NAMESPACE, ARROW_KEY, "");
-      if (n.getSharedPluginData(FLOW_NAMESPACE, BOARD_KEY))
-        n.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, "");
+      if (getShared(n, FLOW_NAMESPACE, ARROW_KEY))
+        setShared(n, FLOW_NAMESPACE, ARROW_KEY, "");
+      if (getShared(n, FLOW_NAMESPACE, BOARD_KEY))
+        setShared(n, FLOW_NAMESPACE, BOARD_KEY, "");
     }
   }
   async function cloneText(id, dx, dy, name, value) {
@@ -9367,13 +9529,13 @@ ${v.grid}`).join(`
       return fail(`No node ${id}.`);
     if (src.type !== "FRAME")
       return fail(`${src.name} (${src.id}) is a ${src.type}, not a screen frame.`);
-    const meta = parseScreenMeta(src.getSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY));
+    const meta = parseScreenMeta(getShared(src, FLOW_NAMESPACE, SCREEN_KEY));
     if (!meta)
       return fail(`${src.name} (${src.id}) is not on an adopted board. Run adopt_board first.`);
     const boardNode = await sceneById2(meta.boardId);
     if (!boardNode)
       return fail(`The board ${meta.boardId} is gone.`);
-    const board = parseBoardMeta(boardNode.getSharedPluginData(FLOW_NAMESPACE, BOARD_KEY));
+    const board = parseBoardMeta(getShared(boardNode, FLOW_NAMESPACE, BOARD_KEY));
     if (!board)
       return fail(`${meta.boardId} has no flowbridge board data.`);
     const groupArg = str(args, "group");
@@ -9493,7 +9655,7 @@ ${v.grid}`).join(`
       flowGroupId,
       ...groupedBoard ? { layoutId } : {}
     };
-    copy.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(fresh));
+    setShared(copy, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(fresh));
     if (badgeCopy && fresh.build)
       await ensureBadge(copy, fresh, fresh.build);
     const bannerUpdated = banner ? await updateBanner(copy, banner) : false;
@@ -10433,7 +10595,7 @@ ${v.grid}`).join(`
       return { ...base, status: "skipped", groupId: null, reason: plan.reason };
     if (plan.kind === "already") {
       if (!dryRun && meta.groupId !== plan.groupId)
-        frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, plan.groupId)));
+        setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, plan.groupId)));
       return { ...base, status: "already", groupId: plan.groupId };
     }
     if (dryRun)
@@ -10444,7 +10606,7 @@ ${v.grid}`).join(`
     for (const n of nodes)
       group.appendChild(n);
     holder.insertChild(plan.index, group);
-    frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, group.id)));
+    setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, group.id)));
     return { ...base, status: "grouped", groupId: group.id };
   }
   async function groupBoard(board, dryRun, missingLabel) {
@@ -10520,7 +10682,7 @@ ${v.grid}`).join(`
       await fitRoute(route, frame.width, null);
     }
     const meta = { ...upgradeScreenMeta(stored, null), labelId: plan.labelId };
-    frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+    setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
     const badge = meta.badgeId ? await sceneById(meta.badgeId) : null;
     if (badge)
       await ensureBadge(frame, meta, buildStatusOf(meta.build));
@@ -10627,9 +10789,21 @@ ${v.grid}`).join(`
   figma.on("selectionchange", activity);
   figma.on("currentpagechange", activity);
   var queue = createQueue();
+  async function runHandler(id, handler, args) {
+    if (takeCancel(id))
+      return fail(new Cancelled(id).message);
+    const { value, stats } = await runCommand(id, () => handler(args));
+    if (!value.ok || typeof value.result !== "object" || value.result === null || Array.isArray(value.result))
+      return value;
+    return { ...value, result: { ...value.result, timings: stats.timings, counts: stats.counts } };
+  }
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "bdc4390e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "85fcbd50", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      return;
+    }
+    if (msg.type === "cancel") {
+      requestCancel(msg.id);
       return;
     }
     if (msg.type !== "command")
@@ -10637,9 +10811,9 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await queue(() => handler(msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"bdc4390e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"85fcbd50"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
-      reply = fail(errorText(error));
+      reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
     figma.ui.postMessage({ type: "reply", id: msg.id, reply });
   };
