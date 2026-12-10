@@ -936,16 +936,62 @@ const CLASH_RUN = 1;
 
 /**
  * Like `planRoutes`, but arrows that are still drawn validly keep that drawn route (`hints`: arrow id to its drawn points
- * and start dot). Kept = endpoints unchanged (start, end and dot match the plain plan), no more screens/groups/titles
- * crossed than the plain plan has, not running left where the plain plan does not, and no lane shared with an earlier
- * kept arrow. The rest are dirty and are placed around the kept ones: the plain plan's route if it is clean against
- * everything already placed (`lineCost`), else the nearest free lane of `routeArrow`. If neither is clean, the plain route
- * is taken and the kept arrows it clashes with are re-planned too (`rippled`); this repeats until clean, at worst the
- * whole plain plan. Without hints it returns the plain plan.
+ * and start dot). The fast path (`planChangedOnly`) fixes every drawn arrow that nobody named in `changed`, whose ends still
+ * match the plain plan and that crosses no screen, foreign group or title, and plans only the others, around the fixed ones.
+ * When that would ripple a fixed arrow, or when it is not applicable, the whole board is planned and the arrows still valid
+ * against that plan are kept (`stickyOver`): the rest are dirty and are placed around the kept ones, the plain plan's route if it is
+ * clean against everything already placed (`lineCost`), else the nearest free lane of `routeArrow`. If neither is clean, the
+ * plain route is taken and the kept arrows it clashes with are re-planned too (`rippled`). Without hints it returns the plain plan.
+ * `changed` names arrows that are always planned again.
  */
-export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>): StickyPlan {
-    const fresh = planRoutes(cfg, items);
-    if (!hints.size) return { plans: fresh, rippled: [], kept: [] };
+export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set()): StickyPlan {
+    if (!hints.size) return { plans: planRoutes(cfg, items), rippled: [], kept: [] };
+    return planChangedOnly(cfg, items, hints, changed) ?? stickyOver(cfg, items, hints, planRoutes(cfg, items), null);
+}
+
+/**
+ * Plans only the arrows that changed and leaves every other drawn arrow exactly as it is, as a fixed obstacle. An arrow is
+ * fixed when nobody named it in `changed`, its drawn ends still sit where the plain plan puts them, and it crosses no screen,
+ * foreign group or title. The rest are planned alone (`planRoutes` on that subset) and placed around the fixed ones. Null when
+ * placing them would ripple a fixed arrow: then the caller plans the whole board.
+ */
+function planChangedOnly(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string>): StickyPlan | null {
+    const screens = cfg.screens ?? [];
+    const groupList = cfg.groups ?? [];
+    const titles = cfg.titles ?? [];
+    const grp: GroupCtx = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
+    const drawn = items.map((it) => {
+        const h = hints.get(it.id);
+        return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
+    });
+    const plain = items.map((it, i) => {
+        const limit = cfg.limits[i];
+        return routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...(limit === undefined ? {} : { labelLimitX: limit }) });
+    });
+    const fixed = items.map((it, i): boolean => {
+        const h = drawn[i];
+        const p = plain[i];
+        if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2) return false;
+        const startSlack = it.ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
+        if (!atEnd(h.points[0] as Pt, p.points[0] as Pt, startSlack) || !atEnd(h.points[h.points.length - 1] as Pt, p.points[p.points.length - 1] as Pt, ENDPOINT_SLACK) || !atEnd(h.dot, p.dot, startSlack)) return false;
+        if (runsLeft(h.points) && !runsLeft(p.points)) return false;
+        if (screensCrossed(h.points, screens, [it.ends.source, it.ends.target]) > 0 || titleHitCount(h.points, titles) > 0) return false;
+        return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set<number>()) === 0;
+    });
+    const loose = items.flatMap((_, i) => (fixed[i] ? [] : [i]));
+    const planned = planRoutes({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => items[i] as (typeof items)[number]));
+    const fresh: Plan[] = items.map((it, i) => {
+        const h = drawn[i];
+        const p = plain[i];
+        if (fixed[i] && h && p && p.ok) return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null };
+        return planned[loose.indexOf(i)] as Plan;
+    });
+    const out = stickyOver(cfg, items, hints, fresh, fixed);
+    return out.rippled.length ? null : out;
+}
+
+/** The sticky placement over a given plain plan (`fresh`). With `fixed`, only those arrows may be kept, and as drawn. */
+function stickyOver(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, fresh: Plan[], fixed: readonly boolean[] | null): StickyPlan {
     const screens = cfg.screens ?? [];
     const groupList = cfg.groups ?? [];
     const titles = cfg.titles ?? [];
@@ -957,7 +1003,7 @@ export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: End
     const freshRoute = (i: number): Route | null => at(fresh, i).route;
     const budget = items.map((_, i) => {
         const r = freshRoute(i);
-        return r ? crossings(i, r.points) : 0;
+        return r && !fixed?.[i] ? crossings(i, r.points) : 0;
     });
 
     const drawn = items.map((it) => {
@@ -974,7 +1020,7 @@ export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: End
         if (titleHitCount(h.points, titles) > titleHitCount(f.points, titles)) return false;
         return !(runsLeft(h.points) && !runsLeft(f.points));
     };
-    const candidate = items.map((_, i) => stillValid(i));
+    const candidate = items.map((_, i) => (fixed ? fixed[i] === true : stillValid(i)));
     const keptClash = (i: number, j: number): boolean => {
         const a = at(drawn, i);
         const b = at(drawn, j);
@@ -993,7 +1039,7 @@ export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: End
         chosen = items.map(() => null);
         items.forEach((_, i) => {
             if (!at(candidate, i) || rippled.has(i)) return;
-            for (let j = 0; j < i; j++) if (at(kept, j) && keptClash(i, j)) return;
+            if (!fixed) for (let j = 0; j < i; j++) if (at(kept, j) && keptClash(i, j)) return;
             const f = freshRoute(i) as Route;
             const h = at(drawn, i) as { points: Pt[]; dot: Pt };
             kept[i] = true;

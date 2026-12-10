@@ -47,7 +47,8 @@ describe('planRoutesSticky', () => {
         const sticky = planRoutesSticky(cfgFor(items), items, drawnOf(items));
         expect([...sticky.kept].sort()).toEqual(['a', 'b', 'c']);
         expect(sticky.rippled).toEqual([]);
-        expect(sticky.plans).toEqual(planRoutes(cfgFor(items), items));
+        const plain = planRoutes(cfgFor(items), items);
+        for (const p of sticky.plans) expect({ points: p.route?.points, dot: p.route?.dot }).toEqual({ points: plain.find((q) => q.id === p.id)?.route?.points, dot: plain.find((q) => q.id === p.id)?.route?.dot });
     });
 
     test('a new arrow whose plain lane is taken by a drawn arrow lands in a free lane and leaves the drawn one alone', () => {
@@ -104,5 +105,55 @@ describe('planRoutesSticky', () => {
         expect(sticky.kept).toEqual(['o']);
         expect(pointsOf(sticky.plans, 'o')).toEqual(hintOf(hints, 'o').points);
         for (const [i, p] of sticky.plans.entries()) for (const q of sticky.plans.slice(i + 1)) expect(sharedRunLength(p.route?.points ?? [], q.route?.points ?? [])).toBeLessThanOrEqual(1);
+    });
+});
+
+describe('planRoutesSticky plans only what changed', () => {
+    const a = item('a', cellAt(1, 0), cellAt(3, 1));
+    const b = item('b', cellAt(1, 1), cellAt(3, 0));
+    const c = item('c', cellAt(1, 0), cellAt(3, 2));
+
+    test('an arrow named in `changed` is planned again even when its drawn route is valid', () => {
+        const items = [a, b, c];
+        const hints = drawnOf(items);
+        const shifted = new Map(hints);
+        const h = hintOf(hints, 'c');
+        shifted.set('c', { points: h.points.map((p, i) => (i === 0 || i === h.points.length - 1 ? p : { x: p.x + 2 * LANE_STEP, y: p.y })), dot: h.dot });
+        const sticky = planRoutesSticky(cfgFor(items), items, shifted, new Set(['c']));
+        expect(sticky.kept.sort()).toEqual(['a', 'b']);
+        expect(pointsOf(sticky.plans, 'c')).not.toEqual(shifted.get('c')?.points);
+    });
+
+    test('arrows nobody touched keep their drawn route exactly, even where a full plan would draw another', () => {
+        const items = [a, b, c];
+        const hints = drawnOf(items);
+        const h = hintOf(hints, 'b');
+        const nudged: DrawnRoute = { points: h.points.map((p, i) => (i > 0 && i < h.points.length - 1 ? { x: p.x + LANE_STEP, y: p.y } : p)), dot: h.dot };
+        const withNudge = new Map(hints).set('b', nudged);
+        const sticky = planRoutesSticky(cfgFor(items), items, withNudge);
+        expect(pointsOf(sticky.plans, 'b')).toEqual(nudged.points);
+        expect(sticky.kept).toContain('b');
+    });
+
+    test('a moved target is planned alone and the untouched arrows are not re-planned', () => {
+        const items = [a, b, c];
+        const hints = drawnOf(items);
+        const moved = [a, item('b', cellAt(1, 1), cellAt(3, 3)), c];
+        const sticky = planRoutesSticky(cfgFor(moved), moved, hints);
+        expect(sticky.kept.sort()).toEqual(['a', 'c']);
+        expect(pointsOf(sticky.plans, 'a')).toEqual(hintOf(hints, 'a').points);
+        expect(pointsOf(sticky.plans, 'c')).toEqual(hintOf(hints, 'c').points);
+        expect(sharedRunLength(pointsOf(sticky.plans, 'b'), pointsOf(sticky.plans, 'a'))).toBe(0);
+    });
+
+    test('a drawn route that crosses a group box is replanned', () => {
+        const items = [a];
+        const hints = drawnOf(items);
+        const h = hintOf(hints, 'a');
+        const box = { x: cellAt(2, 0).x - 40, y: cellAt(2, 0).y - 200, width: 500, height: 2600 };
+        const groups = [{ box, title: { x: box.x, y: box.y - 80, width: box.width, height: 80 } }];
+        const sticky = planRoutesSticky({ ...cfgFor(items), groups }, items, hints);
+        expect(sticky.kept).not.toContain('a');
+        void h;
     });
 });

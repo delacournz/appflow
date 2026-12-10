@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { GroupRect, StrokedBox } from './route-avoid';
-import { planRoutes, type Endpoints, type Plan, type PlanConfig } from './route-plan';
+import type { DrawnRoute } from './route-diff';
+import { planRoutes, planRoutesSticky, type Endpoints, type Plan, type PlanConfig } from './route-plan';
 import type { Rect } from './route';
 import golden from './test-fixtures/route-golden.json';
 
@@ -43,5 +44,28 @@ describe('planRoutes performance', () => {
             console.log(`perf: ${s.name}: ${s.items.length} arrows planned in ${ms.toFixed(0)} ms`);
             expect(ms).toBeLessThan(2000);
         }
+    });
+});
+
+describe('planRoutesSticky on a settled board', () => {
+    const settled = scenarios[0] as Scenario;
+    const hints = new Map(settled.plans.flatMap((p) => (p.route ? [[p.id, { points: p.route.points, dot: p.route.dot } as DrawnRoute] as const] : [])));
+    const best = (run: () => unknown): number => Math.min(...[0, 1, 2].map(() => { const t = performance.now(); run(); return performance.now() - t; }));
+
+    test('keeps almost every drawn arrow and plans far less than the whole board', () => {
+        const cfg = configOf(settled);
+        const sticky = planRoutesSticky(cfg, settled.items, hints);
+        expect(sticky.kept.length).toBeGreaterThanOrEqual(Math.floor(settled.items.length * 0.8));
+        const incremental = best(() => planRoutesSticky(cfg, settled.items, hints));
+        const full = best(() => planRoutes(cfg, settled.items));
+        console.log(`perf: settled board, ${sticky.kept.length}/${settled.items.length} arrows kept: incremental ${incremental.toFixed(1)} ms, full ${full.toFixed(1)} ms`);
+        expect(incremental).toBeLessThan(full);
+    });
+
+    test('naming one arrow as changed plans that arrow and keeps the rest', () => {
+        const id = (settled.items[7] as { id: string }).id;
+        const sticky = planRoutesSticky(configOf(settled), settled.items, hints, new Set([id]));
+        expect(sticky.kept).not.toContain(id);
+        expect(sticky.rippled).toEqual([]);
     });
 });

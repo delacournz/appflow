@@ -225,8 +225,8 @@ async function endpointsOf(meta: ArrowMeta): Promise<Endpoints | null> {
  * Plans the board's arrows. `groups` are the board's group boxes and titles: lanes keep off their strokes and titles, and long arrows route through the gaps between groups; without them the plan is the plain one.
  * `hints` are the currently drawn routes by arrow id: arrows still validly drawn keep them and only the others are planned around them (`planRoutesSticky`); without hints every arrow is planned afresh.
  */
-function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = [], hints: ReadonlyMap<string, DrawnRoute> = new Map()): StickyPlan {
-    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints);
+function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = [], hints: ReadonlyMap<string, DrawnRoute> = new Map(), changed: ReadonlySet<string> = new Set()): StickyPlan {
+    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints, changed);
 }
 
 /** The drawn route of each arrow in `entries` that has all its parts, by arrow group id. */
@@ -667,7 +667,7 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         const groups = await obstaclesOf(board);
         obstacleCount += groups.length;
         const hints = options.force ? new Map<string, DrawnRoute>() : await drawnHints(live.map((l) => l.entry));
-        const { plans, rippled: rippledHere } = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints);
+        const { plans, rippled: rippledHere } = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set<string>());
         rippled.push(...rippledHere);
         const drawn: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [];
         const kept: FrameNode[] = [];
