@@ -412,6 +412,27 @@ const groupTerms = (grp: GroupCtx, i: number): { groups: readonly GroupRect[]; o
 type CostTerms = { screens: readonly Rect[]; except: readonly Rect[]; titles: readonly Rect[]; edges: readonly Edge[]; groups?: readonly GroupRect[]; own?: ReadonlySet<number> };
 type CostOther = { route: Routed; ignore?: { v?: number; h?: number } };
 
+type Bounds = { x0: number; y0: number; x1: number; y1: number };
+const boundsCache = new WeakMap<readonly Pt[], Bounds>();
+
+/** The bounding box of a polyline, cached per array (route points are never mutated once built). */
+function boundsOf(points: readonly Pt[]): Bounds {
+    const hit = boundsCache.get(points);
+    if (hit) return hit;
+    const b: Bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const p of points) {
+        if (p.x < b.x0) b.x0 = p.x;
+        if (p.x > b.x1) b.x1 = p.x;
+        if (p.y < b.y0) b.y0 = p.y;
+        if (p.y > b.y1) b.y1 = p.y;
+    }
+    boundsCache.set(points, b);
+    return b;
+}
+
+/** Whether two boxes come within `gap` of each other. Lines further apart than that can neither share a run nor crowd one. */
+const near = (a: Bounds, b: Bounds, gap: number): boolean => !(b.x1 + gap < a.x0 || a.x1 + gap < b.x0 || b.y1 + gap < a.y0 || a.y1 + gap < b.y0);
+
 /**
  * The one cost every planner pass scores a candidate line `pts` with, highest weight first: a screen crossed (other than
  * `except`) or a foreign group crossed (equal weight), a shared collinear run with another line, a title hit, a lane along a group stroke, crowding. `others` are the
@@ -420,8 +441,9 @@ type CostOther = { route: Routed; ignore?: { v?: number; h?: number } };
 function lineCost(pts: readonly Pt[], terms: CostTerms, others: Iterable<CostOther>): number {
     let c = SCREEN_COST * screensCrossed(pts, terms.screens, terms.except) + 100 * titleHitCount(pts, terms.titles) + (terms.edges.length && laneConflicts(pts, terms.edges) ? 50 : 0);
     if (terms.groups?.length) c += GROUP_COST * groupsCrossed(pts, terms.groups, terms.own ?? new Set<number>());
+    const mine = boundsOf(pts);
     for (const { route: o, ignore } of others) {
-        if (!o.ok) continue;
+        if (!o.ok || !near(mine, boundsOf(o.points), LANE_STEP)) continue;
         if (sharedRunLength(pts, o.points, ignore ?? {}) > 1) c += 1000;
         else if (crowdedRunLength(pts, o.points, LANE_STEP) > 0) c += 0.5;
     }

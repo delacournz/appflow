@@ -219,12 +219,21 @@ export function titleHitCount(points: readonly Pt[], titles: readonly Rect[]): n
 /** How many of `screens` a segment of `points` passes through (strictly inside, more than 1px), ignoring screens equal to `except`. */
 export function screensCrossed(points: readonly Pt[], screens: readonly Rect[], except: readonly Rect[] = []): number {
     const runs = runsOf(points);
-    const same = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
-    return screens.filter(
-        (r) =>
-            !except.some((e) => same(e, r)) &&
-            runs.some((s) => (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1)),
-    ).length;
+    let n = 0;
+    for (const r of screens) {
+        let hit = false;
+        for (const s of runs) {
+            if (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) continue;
+        let skip = false;
+        for (const e of except) if (e.x === r.x && e.y === r.y && e.width === r.width && e.height === r.height) { skip = true; break; }
+        if (!skip) n++;
+    }
+    return n;
 }
 
 /** A group's box and title bar, the two rects whose union is what arrows must keep out of. */
@@ -251,11 +260,24 @@ export function ownGroups(source: Rect, target: Rect, groups: readonly GroupRect
 }
 
 /** How many foreign groups (index not in `own`) a segment of `points` passes through (strictly inside the group rect, inset 1px). */
+const groupRectCache = new WeakMap<readonly GroupRect[], Rect[]>();
 export function groupsCrossed(points: readonly Pt[], groups: readonly GroupRect[], own: ReadonlySet<number>): number {
     const runs = runsOf(points);
-    return groups.filter((g, i) => {
-        if (own.has(i)) return false;
-        const r = groupRectOf(g);
-        return runs.some((s) => (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1));
-    }).length;
+    let rects = groupRectCache.get(groups);
+    if (!rects) {
+        rects = groups.map(groupRectOf);
+        groupRectCache.set(groups, rects);
+    }
+    let n = 0;
+    for (let i = 0; i < rects.length; i++) {
+        if (own.has(i)) continue;
+        const r = rects[i] as Rect;
+        for (const s of runs) {
+            if (s.axis === 'v' ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1) {
+                n++;
+                break;
+            }
+        }
+    }
+    return n;
 }
