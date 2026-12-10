@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import type { GroupRect, StrokedBox } from './route-avoid';
 import type { DrawnRoute } from './route-diff';
-import { planRoutes, planRoutesSticky, type Endpoints, type Plan, type PlanConfig } from './route-plan';
+import { planRoutes, planRoutesSticky, planRoutesStickyTask, planRoutesTask, type Endpoints, type Plan, type PlanConfig } from './route-plan';
 import type { Rect } from './route';
 import golden from './test-fixtures/route-golden.json';
 
@@ -67,5 +67,38 @@ describe('planRoutesSticky on a settled board', () => {
         const sticky = planRoutesSticky(configOf(settled), settled.items, hints, new Set([id]));
         expect(sticky.kept).not.toContain(id);
         expect(sticky.rippled).toEqual([]);
+    });
+});
+
+describe('planning as a cooperative task', () => {
+    for (const s of scenarios) {
+        test(`${s.name}: yields often, never holds the thread long, and returns the same plans`, () => {
+            const task = planRoutesTask(configOf(s), s.items);
+            let steps = 0;
+            let longest = 0;
+            let last = performance.now();
+            let step = task.next();
+            for (;;) {
+                const now = performance.now();
+                longest = Math.max(longest, now - last);
+                last = now;
+                if (step.done) break;
+                steps++;
+                step = task.next();
+            }
+            console.log(`perf: ${s.name}: ${steps} yields, longest chunk ${longest.toFixed(1)} ms`);
+            expect(steps).toBeGreaterThan(s.items.length);
+            expect(longest).toBeLessThan(40);
+            expect(normal(step.value)).toEqual(s.plans);
+        });
+    }
+
+    test('sticky planning is a task too and keeps the same arrows', () => {
+        const s = scenarios[0] as Scenario;
+        const hints = new Map(s.plans.flatMap((p) => (p.route ? [[p.id, { points: p.route.points, dot: p.route.dot } as DrawnRoute] as const] : [])));
+        const task = planRoutesStickyTask(configOf(s), s.items, hints);
+        let step = task.next();
+        while (!step.done) step = task.next();
+        expect(step.value.kept).toEqual(planRoutesSticky(configOf(s), s.items, hints).kept);
     });
 });
