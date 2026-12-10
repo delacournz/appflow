@@ -13,6 +13,7 @@ import {
     BOARD_KEY,
     FLOW_NAMESPACE,
     GROUP_LAYER_KEY,
+    PLAN_KEY,
     SCREEN_KEY,
     arrowGroupName,
     cellOfRect,
@@ -28,6 +29,7 @@ import {
     type ScreenMeta,
 } from './flowmeta';
 import { fitRoute } from './anatomy';
+import { growBounds } from './duplicate-plan';
 import { liftOutOfGroups } from './lift';
 import { isScreenGroupName } from './screen-group';
 import { fail, ok, str, bool, type Handler } from './types';
@@ -37,9 +39,10 @@ import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
 import { yielder } from './command-queue';
 import { sameNetwork, sameRoute, type DrawnRoute } from './route-diff';
-import { planRoutesSticky, type Endpoints, type Plan, type StickyPlan } from './route-plan';
+import { planRoutesStickyTask, type Endpoints, type Plan, type PlanConfig, type StickyPlan } from './route-plan';
+import { boardFingerprint, parseStamp, stampJson, stampKey } from './plan-stamp';
 import { getShared, setShared } from './plugin-data';
-import { addTiming, checkpoint, commandMap, count, nodeMemo, noteWrite, phase, rememberNode } from './perf';
+import { addTiming, checkpoint, commandMap, count, nodeMemo, noteWrite, phase, rememberNode, runPlanning } from './perf';
 
 const norm = (id: string) => id.replace('-', ':');
 const DOT_SIZE = 10;
@@ -240,8 +243,46 @@ async function endpointsOf(meta: ArrowMeta): Promise<Endpoints | null> {
  * Plans the board's arrows. `groups` are the board's group boxes and titles: lanes keep off their strokes and titles, and long arrows route through the gaps between groups; without them the plan is the plain one.
  * `hints` are the currently drawn routes by arrow id: arrows still validly drawn keep them and only the others are planned around them (`planRoutesSticky`); without hints every arrow is planned afresh.
  */
-function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = [], hints: ReadonlyMap<string, DrawnRoute> = new Map(), changed: ReadonlySet<string> = new Set()): StickyPlan {
-    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints, changed);
+function planConfigOf(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[], screens: readonly Rect[]): PlanConfig {
+    return { gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...(g.strokeWeight ? { strokeWeight: g.strokeWeight } : {}) })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) };
+}
+
+/** Runs the planner as a task that hands the editor back every 16 ms and stops between chunks when the command is cancelled. */
+function planRoutes(meta: BoardMeta, items: { id: string; ends: Endpoints }[], groups: readonly GroupObstacle[] = [], screens: readonly Rect[] = [], hints: ReadonlyMap<string, DrawnRoute> = new Map(), changed: ReadonlySet<string> = new Set(), settled: ReadonlyMap<string, string | undefined> = new Map()): Promise<StickyPlan> {
+    return runPlanning(planRoutesStickyTask(planConfigOf(meta, items, groups, screens), items, hints, changed, settled));
+}
+
+/** Clear space kept between a line and the board background's edge. */
+const BOARD_LINE_PAD = 24;
+
+/**
+ * Grows the board background so it holds every point of the lines just planned, outer-ring runs included (the ring runs
+ * outside every screen and group box, which can be outside the background). Never shrinks. Returns whether it grew; a heading
+ * above the background moves with its top-left corner.
+ */
+export async function growBoardToHold(board: Board, points: readonly Pt[]): Promise<boolean> {
+    const bg = board.node;
+    if (!('resize' in bg) || !points.length) return false;
+    const have = rectOf(bg);
+    const minX = Math.min(...points.map((p) => p.x));
+    const minY = Math.min(...points.map((p) => p.y));
+    const maxX = Math.max(...points.map((p) => p.x));
+    const maxY = Math.max(...points.map((p) => p.y));
+    if (minX >= have.x && minY >= have.y && maxX <= have.x + have.width && maxY <= have.y + have.height) return false;
+    const grown = growBounds(have, [{ x: minX, y: minY, width: maxX - minX, height: maxY - minY }], BOARD_LINE_PAD);
+    const [dx, dy] = [grown.x - have.x, grown.y - have.y];
+    noteWrite();
+    if (dx !== 0 || dy !== 0) {
+        bg.x += dx;
+        bg.y += dy;
+        const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
+        if (heading) {
+            heading.x += dx;
+            heading.y += dy;
+        }
+    }
+    bg.resize(grown.width, grown.height);
+    return true;
 }
 
 /** The drawn route of each arrow in `entries` that has all its parts, by arrow group id. */
@@ -582,7 +623,7 @@ export const connect: Handler = async (args) => {
     const others = (await orderedEntries(existing.filter((a) => a !== match))).flatMap((o) => (o.ends ? [{ id: o.entry.group.id, ends: o.ends }] : []));
     const groups = await obstaclesOf(board);
     const hints = await drawnHints(existing.filter((a) => a !== match));
-    const { plans, rippled } = planRoutes(board.meta, [...others, { id: 'new', ends }], groups, boardScreenRects(board), hints);
+    const { plans, rippled } = await planRoutes(board.meta, [...others, { id: 'new', ends }], groups, boardScreenRects(board), hints);
     const mine = plans[plans.length - 1] as Plan;
     if (!mine.route) return fail(mine.error ?? 'Could not route the arrow.');
     const route = mine.route;
@@ -695,6 +736,7 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
     const errors: JsonObject[] = [];
     const warnings: JsonObject[] = [];
     let obstacleCount = 0;
+    const grown: string[] = [];
     for (const board of boards) {
         if (!board.node.locked) board.node.locked = true;
         if (board.recovered) warnings.push({ boardId: board.node.id, warning: board.recovered });
@@ -711,8 +753,21 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
         obstacleCount += groups.length;
         const hints = options.force ? new Map<string, DrawnRoute>() : await phase('hints', () => drawnHints(live.map((l) => l.entry)));
         const planStart = Date.now();
-        const { plans, rippled: rippledHere } = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set<string>());
+        const items = live.map((l) => ({ id: l.entry.group.id, ends: l.ends }));
+        const cfg = planConfigOf(board.meta, items, groups, boardScreenRects(board));
+        const fingerprint = boardFingerprint({ gutter: cfg.gutter, rowGap: cfg.rowGap ?? 0, screens: cfg.screens ?? [], groups: cfg.groups ?? [], ...(cfg.boxes ? { boxes: cfg.boxes } : {}), ...(cfg.titles ? { titles: cfg.titles } : {}) });
+        const keyOf = (i: number, points: readonly Pt[], dot: Pt): string => stampKey(fingerprint, (items[i] as (typeof items)[number]).ends, cfg.limits[i], points, dot);
+        const settled = new Map<string, string | undefined>();
+        if (!options.force) {
+            for (const [i, l] of live.entries()) {
+                const hint = hints.get(l.entry.group.id);
+                const stamp = hint ? parseStamp(getShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY)) : null;
+                if (hint && stamp && stamp.key === keyOf(i, hint.points, hint.dot)) settled.set(l.entry.group.id, stamp.warning);
+            }
+        }
+        const { plans, rippled: rippledHere, crossing } = await runPlanning(planRoutesStickyTask(cfg, items, hints, only ?? new Set<string>(), settled));
         addTiming('plan', Date.now() - planStart);
+        count('settledArrows', settled.size);
         rippled.push(...rippledHere);
         const drawn: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [];
         const kept: FrameNode[] = [];
@@ -747,14 +802,23 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
             drawn.push({ id: l.entry.group.id, route: plan.route, label: parts.label, vector: parts.vector });
             if (plan.route.backwards) backwards.push({ arrowGroupId: l.entry.group.id, from: l.entry.meta.from, to: l.entry.meta.to, label: l.entry.meta.label });
         }
+        for (const id of crossing) {
+            const i = live.findIndex((l) => l.entry.group.id === id);
+            const plan = plans[i];
+            const l = live[i];
+            if (!l || !plan?.route || (only && !only.has(id))) continue;
+            const text = stampJson({ v: 1, key: keyOf(i, plan.route.points, plan.route.dot), ...(plan.warning ? { warning: plan.warning } : {}) });
+            if (getShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY) !== text) setShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY, text);
+        }
         for (const id of await phase('labels', () => separateBoardLabels(drawn, kept, groups))) {
             const meta = live.find((l) => l.entry.group.id === id)?.entry.meta;
             warnings.push({ arrowGroupId: id, label: meta?.label ?? '', warning: 'label overlaps another arrow label and no spot on its path is clear' });
         }
         await phase('write', () => drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle));
+        if (await growBoardToHold(board, plans.flatMap((p) => p.route?.points ?? []))) grown.push(board.node.id);
         raiseArrows(board);
     }
-    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
+    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings, boardsGrown: grown };
 }
 
 export const rerouteFlow: Handler = async (args) => {
@@ -762,7 +826,7 @@ export const rerouteFlow: Handler = async (args) => {
     const boards = await boardsFor(args);
     if (!boards.length) return fail('No adopted boards on this page. Run adopt_board first, or pass boardId.');
     const reply = await rerouteBoards(boards, only, { force: args.full === true });
-    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...(reply.changed as string[])].sort(), rippled: [...(reply.rippled as string[])].sort() }) });
+    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...(reply.changed as string[])].sort(), rippled: [...(reply.rippled as string[])].sort(), boardResized: (reply.boardsGrown as string[]).length > 0 }) });
 };
 
 type Reason = 'no-arrowhead' | 'tail-outside-board' | 'no-source-screen' | 'no-target-screen' | 'ambiguous-source' | 'ambiguous-target' | 'same-screen' | 'incomplete-group' | 'no-start-dot' | 'no-label';

@@ -6,6 +6,8 @@ export const FLOW_NAMESPACE = 'flowbridge';
 export const BOARD_KEY = 'board';
 export const SCREEN_KEY = 'screen';
 export const ARROW_KEY = 'arrow';
+/** Shared plugin data on an arrow group: a stamp saying its drawn line is the best the planner found (`plan-stamp.ts`). */
+export const PLAN_KEY = 'plan';
 export const GROUP_KEY = 'group';
 /** Plugin data key on the per-board `Flow groups · {board}` holder frame; the value is the board's node id. */
 export const GROUP_LAYER_KEY = 'groups-layer';
