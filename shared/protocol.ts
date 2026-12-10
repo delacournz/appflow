@@ -18,8 +18,8 @@ export type PluginReply =
     | { ok: true; result: JsonValue; logs?: string[]; images?: string[]; files?: Base64File[] }
     | { ok: false; error: string };
 
-/** server → plugin */
-export type ServerMessage = { id: string; cmd: PluginCommand };
+/** server → plugin. `cancel` names a command the server stopped waiting for: the plugin skips it, or stops it before it writes. */
+export type ServerMessage = { id: string; cmd: PluginCommand } | { cancel: string };
 
 /**
  * What the plugin says about its document when it connects. `fileKey` needs

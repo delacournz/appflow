@@ -4,6 +4,7 @@ import { ARROW_KEY, BOARD_KEY, FLOW_NAMESPACE, GROUP_KEY, GROUP_LAYER_KEY, SCREE
 import { boardLayoutLint } from './layout-lint';
 import { isScene, requireNode, walk } from './nodes';
 import { type Handler, num, ok, str } from './types';
+import { getShared, setShared } from './plugin-data';
 
 /** Flow arrows must read left to right: right, down or up, never left. */
 
@@ -101,7 +102,7 @@ function boardsAround(root: BaseNode): SceneNode[] {
             readMeta(n, SCREEN_KEY, parseScreenMeta)?.boardId ??
             readMeta(n, ARROW_KEY, parseArrowMeta)?.boardId ??
             readMeta(n, GROUP_KEY, parseGroupMeta)?.boardId ??
-            (n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) || null)
+            (getShared(n, FLOW_NAMESPACE, GROUP_LAYER_KEY) || null)
         );
     };
     for (let n: BaseNode | null = root; n && n.type !== 'PAGE' && n.type !== 'DOCUMENT'; n = n.parent) {

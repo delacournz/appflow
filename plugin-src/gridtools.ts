@@ -9,6 +9,7 @@ import { BOARD_KEY, FLOW_NAMESPACE, parseBoardMeta, SCREEN_KEY, parseScreenMeta,
 import { boardBounds, cellRect, compactedExtras, compactPlan, planMove, shiftedExtras, shiftPlan, type GridMeta, type Move, type ExtrasPair } from './grid';
 import { boundsOfRects, compactGridPlan, planGridMove, shiftGridPlan, type GridScreen } from './grid-plan';
 import { fail, num, ok, str, bool, type Handler, type MainReply } from './types';
+import { getShared, setShared } from './plugin-data';
 
 export const DEFAULT_ARROW_STYLE: BoardMeta['arrowStyle'] = { strokeVariableId: null, color: { r: 0.576, g: 0.839, b: 0.933 }, weight: 2, cornerRadius: 20 };
 export const DARK_FILL: SolidPaint = { type: 'SOLID', color: { r: 0.067, g: 0.067, b: 0.067 } };
@@ -307,7 +308,7 @@ export const createBoard: Handler = async (args) => {
     let bg: RectangleNode;
     if (styleBg?.type === 'RECTANGLE') {
         bg = styleBg.clone();
-        bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, '');
+        setShared(bg, FLOW_NAMESPACE, BOARD_KEY, '');
     } else {
         bg = figma.createRectangle();
         const fills = styleBg && 'fills' in styleBg && styleBg.fills !== figma.mixed ? styleBg.fills : [DARK_FILL];
@@ -345,7 +346,7 @@ export const createBoard: Handler = async (args) => {
     arrows.y = bounds.y;
 
     const meta: BoardMeta = { v: 1, kind: 'board', ...grid, headingId: heading.id, arrowsGroupId: arrows.id, arrowStyle };
-    bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
+    setShared(bg, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
     bg.locked = true;
 
     return ok({

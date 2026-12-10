@@ -38,6 +38,8 @@ import { labelLimitBetween } from './grid-plan';
 import { yielder } from './command-queue';
 import { sameNetwork, sameRoute, type DrawnRoute } from './route-diff';
 import { planRoutesSticky, type Endpoints, type Plan, type StickyPlan } from './route-plan';
+import { getShared, setShared } from './plugin-data';
+import { addTiming, checkpoint, commandMap, count, nodeMemo, noteWrite, phase, rememberNode } from './perf';
 
 const norm = (id: string) => id.replace('-', ':');
 const DOT_SIZE = 10;
@@ -47,9 +49,19 @@ type Style = BoardMeta['arrowStyle'];
 export type Board = { node: SceneNode; meta: BoardMeta; arrows: SceneNode & ChildrenMixin; labels?: (SceneNode & ChildrenMixin) | null; recovered?: string };
 type ArrowEntry = { group: GroupNode; meta: ArrowMeta };
 
+/** A scene node by id. Looked up once per command, even when several callers ask at once; every call is a yield point for the long reads that go through here. */
 export async function sceneById(id: string): Promise<SceneNode | null> {
-    const n = await figma.getNodeByIdAsync(norm(id));
-    return n && 'visible' in n && !n.removed ? (n as SceneNode) : null;
+    await checkpoint();
+    const key = norm(id);
+    const pending = nodeMemo<Promise<SceneNode | null>>(key);
+    if (pending) {
+        const hit = await pending;
+        if (hit && !hit.removed) return hit;
+    }
+    count('nodeLookup');
+    const lookup = figma.getNodeByIdAsync(key).then((n) => (n && 'visible' in n && !n.removed ? (n as SceneNode) : null));
+    rememberNode(key, lookup);
+    return lookup;
 }
 
 /** The first descendant that passes a type guard. `findOne` does not narrow its result. */
@@ -58,6 +70,7 @@ function firstOf<T extends SceneNode>(root: ChildrenMixin, test: (n: SceneNode) 
 }
 
 export function rectOf(n: SceneNode): Rect {
+    count('rectRead');
     const t = n.absoluteTransform;
     const w = 'width' in n ? n.width : 0;
     const h = 'height' in n ? n.height : 0;
@@ -74,26 +87,27 @@ export function toLocal(parent: BaseNode, p: Pt): Pt {
 }
 
 export function readMeta<T>(node: BaseNode, key: string, parse: (raw: string) => T | null): T | null {
-    return parse(node.getSharedPluginData(FLOW_NAMESPACE, key));
+    return parse(getShared(node, FLOW_NAMESPACE, key));
 }
 
-export async function loadBoard(boardId: string): Promise<Board> {
+export const loadBoard = (boardId: string): Promise<Board> => phase('loadBoard', () => loadBoardNow(boardId));
+async function loadBoardNow(boardId: string): Promise<Board> {
     const node = await sceneById(boardId);
     if (!node) throw new Error(boardMissingMessage(boardId));
     const meta = readMeta(node, BOARD_KEY, parseBoardMeta);
     if (!meta) throw new Error(`${boardId} has no flowbridge board data. Run adopt_board first.`);
     let boardMeta = meta;
     let recovered: string | undefined;
-    let arrows = await figma.getNodeByIdAsync(meta.arrowsGroupId);
+    let arrows: BaseNode | null = await sceneById(meta.arrowsGroupId);
     if (!arrows || arrows.removed || !isArrowsContainerType(arrows.type) || !('children' in arrows)) {
         const rebuilt = await rebuildArrowsContainer(node, meta);
         if (!rebuilt) throw new Error(`The arrows group ${meta.arrowsGroupId} of board ${boardId} is gone and no arrow data was found to rebuild it.`);
         arrows = rebuilt.container;
         boardMeta = { ...meta, arrowsGroupId: rebuilt.container.id };
-        node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+        setShared(node, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
         recovered = `Arrows container ${meta.arrowsGroupId} was lost; rebuilt ${rebuilt.container.id} and moved ${rebuilt.moved} arrow groups into it.`;
     }
-    const labelsNode = boardMeta.labelsGroupId ? await figma.getNodeByIdAsync(boardMeta.labelsGroupId) : null;
+    const labelsNode = boardMeta.labelsGroupId ? await sceneById(boardMeta.labelsGroupId) : null;
     const labels = labelsNode && 'children' in labelsNode && !labelsNode.removed ? (labelsNode as SceneNode & ChildrenMixin) : null;
     return { node, meta: boardMeta, arrows: arrows as SceneNode & ChildrenMixin, labels, ...(recovered ? { recovered } : {}) };
 }
@@ -149,12 +163,13 @@ export async function ensureLabels(board: Board): Promise<SceneNode & ChildrenMi
     }
     board.labels = found;
     board.meta = { ...board.meta, labelsGroupId: found.id };
-    board.node.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
+    setShared(board.node, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(board.meta));
     return found;
 }
 
 /** Moves `node` into `container` keeping its absolute position, whatever either container's own offset. */
 export function moveInto(node: SceneNode, container: SceneNode & ChildrenMixin): void {
+    noteWrite();
     const before = rectOf(node);
     container.appendChild(node);
     const d = restoreDelta(before, rectOf(node));
@@ -280,7 +295,12 @@ async function writeVector(v: VectorNode, points: readonly Pt[], style: Style, a
         segments.push({ start: at, end: at + 1 }, { start: at + 1, end: at + 2 });
     }
     const network = { vertices, segments, regions: [] };
-    if (!sameNetwork(v.vectorNetwork, network)) await v.setVectorNetworkAsync(network);
+    drawnPoints.delete(v.id);
+    count('vectorRead');
+    if (!sameNetwork(v.vectorNetwork, network)) {
+        noteWrite();
+        await v.setVectorNetworkAsync(network);
+    }
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
     if (v.x !== at.x) v.x = at.x;
     if (v.y !== at.y) v.y = at.y;
@@ -288,16 +308,25 @@ async function writeVector(v: VectorNode, points: readonly Pt[], style: Style, a
 
 function centre(node: SceneNode & LayoutMixin, anchor: Pt): void {
     const at = toLocal(node.parent ?? figma.currentPage, { x: anchor.x - node.width / 2, y: anchor.y - node.height / 2 });
+    if (node.x !== at.x || node.y !== at.y) noteWrite();
     if (node.x !== at.x) node.x = at.x;
     if (node.y !== at.y) node.y = at.y;
 }
 
+/** Drawn points per vector for the command running now; `writeVector` forgets the one it rewrites. */
+const drawnPoints = commandMap<Pt[]>();
+
 /** The route points and start dot as currently drawn, in page coordinates; chevron sub-paths (round caps) are left out. */
 function drawnRouteOf(parts: { vector: VectorNode; dot: EllipseNode }): DrawnRoute | null {
-    const net = parts.vector.vectorNetwork;
-    const t = parts.vector.absoluteTransform;
-    if (!net || !t) return null;
-    const points = net.vertices.filter((v) => v.strokeCap !== 'ROUND').map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+    let points = drawnPoints.get(parts.vector.id);
+    if (!points) {
+        count('vectorRead');
+        const net = parts.vector.vectorNetwork;
+        const t = parts.vector.absoluteTransform;
+        if (!net || !t) return null;
+        points = net.vertices.filter((v) => v.strokeCap !== 'ROUND').map((v) => ({ x: v.x + t[0][2], y: v.y + t[1][2] }));
+        drawnPoints.set(parts.vector.id, points);
+    }
     const d = rectOf(parts.dot);
     return { points, dot: { x: d.x + d.width / 2, y: d.y + d.height / 2 } };
 }
@@ -503,7 +532,7 @@ export function raiseArrows(board: Board): void {
 }
 
 function writeArrowMeta(group: GroupNode, meta: ArrowMeta): void {
-    group.setSharedPluginData(FLOW_NAMESPACE, ARROW_KEY, JSON.stringify(meta));
+    setShared(group, FLOW_NAMESPACE, ARROW_KEY, JSON.stringify(meta));
 }
 
 const pts = (route: Route): JsonValue => route.points.map((p) => ({ x: p.x, y: p.y }));
@@ -657,17 +686,21 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
     for (const board of boards) {
         if (!board.node.locked) board.node.locked = true;
         if (board.recovered) warnings.push({ boardId: board.node.id, warning: board.recovered });
-        const entries = listArrows(board);
-        await migrateLabels(board, entries.map((e) => e.meta));
-        const ordered = await orderedEntries(entries);
+        const { entries, ordered } = await phase('loadArrows', async () => {
+            const listed = listArrows(board);
+            await migrateLabels(board, listed.map((e) => e.meta));
+            return { entries: listed, ordered: await orderedEntries(listed) };
+        });
         for (const o of ordered) {
             if (!o.ends) deleted.push({ arrowGroupId: o.entry.group.id, name: o.entry.group.name, from: o.entry.meta.from, to: o.entry.meta.to });
         }
         const live = ordered.flatMap((o) => (o.ends ? [{ entry: o.entry, ends: o.ends }] : []));
-        const groups = await obstaclesOf(board);
+        const groups = await phase('obstacles', () => obstaclesOf(board));
         obstacleCount += groups.length;
-        const hints = options.force ? new Map<string, DrawnRoute>() : await drawnHints(live.map((l) => l.entry));
+        const hints = options.force ? new Map<string, DrawnRoute>() : await phase('hints', () => drawnHints(live.map((l) => l.entry)));
+        const planStart = Date.now();
         const { plans, rippled: rippledHere } = planRoutes(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set<string>());
+        addTiming('plan', Date.now() - planStart);
         rippled.push(...rippledHere);
         const drawn: { id: string; route: Route; label: FrameNode; vector: VectorNode }[] = [];
         const kept: FrameNode[] = [];
@@ -702,11 +735,11 @@ export async function rerouteBoards(boards: Board[], only: Set<string> | null = 
             drawn.push({ id: l.entry.group.id, route: plan.route, label: parts.label, vector: parts.vector });
             if (plan.route.backwards) backwards.push({ arrowGroupId: l.entry.group.id, from: l.entry.meta.from, to: l.entry.meta.to, label: l.entry.meta.label });
         }
-        for (const id of await separateBoardLabels(drawn, kept, groups)) {
+        for (const id of await phase('labels', () => separateBoardLabels(drawn, kept, groups))) {
             const meta = live.find((l) => l.entry.group.id === id)?.entry.meta;
             warnings.push({ arrowGroupId: id, label: meta?.label ?? '', warning: 'label overlaps another arrow label and no spot on its path is clear' });
         }
-        await drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle);
+        await phase('write', () => drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle));
         raiseArrows(board);
     }
     return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
@@ -775,7 +808,7 @@ export const adoptBoard: Handler = async (args) => {
         parent.children.find((c) => 'children' in c && isLabelsContainerName(c.name) && c.name === labelsContainerName(boardNode.name, arrowsGroup.name)) ??
         null;
     const labelsKids = labelsHolder && 'children' in labelsHolder ? [...labelsHolder.children] : [];
-    const siblings = parent.children.filter((c) => c.id !== boardNode.id && c.id !== labelsHolder?.id && !groups.some((g) => g.id === c.id) && !c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY));
+    const siblings = parent.children.filter((c) => c.id !== boardNode.id && c.id !== labelsHolder?.id && !groups.some((g) => g.id === c.id) && !getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY));
     const found = collectScreens(siblings).filter((c) => {
         const r = rectOf(c.frame);
         return inside({ x: r.x, y: r.y }, bounds, 1) && r.x + c.frame.width <= bounds.x + bounds.width + 1 && r.y + c.frame.height <= bounds.y + bounds.height + 1;
@@ -979,7 +1012,7 @@ export const adoptBoard: Handler = async (args) => {
     );
 
     if (!dryRun) {
-        boardNode.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+        setShared(boardNode, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
         boardNode.locked = true;
         for (const s of screenRects) {
             const cell = cellOfRect(s.rect, boardMeta);
@@ -998,7 +1031,7 @@ export const adoptBoard: Handler = async (args) => {
                 groupId: s.groupId,
                 ...(badgeId ? { badgeId } : {}),
             };
-            s.node.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+            setShared(s.node, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
             const routeNode = meta.routeId ? await sceneById(meta.routeId) : null;
             if (routeNode?.type === 'TEXT') await fitRoute(routeNode, s.node.width, null);
         }
@@ -1007,7 +1040,7 @@ export const adoptBoard: Handler = async (args) => {
         const labelsBox = adopted.labels ?? null;
         if (labelsBox) {
             boardMeta.labelsGroupId = labelsBox.id;
-            boardNode.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
+            setShared(boardNode, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(boardMeta));
         }
         for (const p of planned) {
             const container = p.vector.parent && 'children' in p.vector.parent ? p.vector.parent : arrowsGroup;

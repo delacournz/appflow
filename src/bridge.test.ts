@@ -26,7 +26,7 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
     }
 }
 
-type FakeOptions = Partial<Hello> & { /** Never answer a command. */ silent?: boolean };
+type FakeOptions = Partial<Hello> & { /** Never answer a command. */ silent?: boolean; /** Called with the id of each command the server stops waiting for. */ onCancel?: (id: string) => void };
 
 /** A fake plugin window: answers every command with the tool name it got (and its file name when it sent one). */
 async function fakePlugin(port: number, opts: FakeOptions | string = {}): Promise<WebSocket> {
@@ -40,8 +40,12 @@ async function fakePlugin(port: number, opts: FakeOptions | string = {}): Promis
     const hello: Hello = { fileName: o.fileName ?? 'File', editorType: o.editorType ?? 'figma', build: o.build ?? 'b1', ...(o.fileKey === undefined ? {} : { fileKey: o.fileKey }), ...(o.docId === undefined ? {} : { docId: o.docId }) };
     ws.send(JSON.stringify({ hello }));
     ws.onmessage = (event) => {
-        if (o.silent) return;
         const msg = JSON.parse(String(event.data)) as ServerMessage;
+        if ('cancel' in msg) {
+            o.onCancel?.(msg.cancel);
+            return;
+        }
+        if (o.silent) return;
         const reply: PluginReply = { ok: true, result: o.fileName ? { echoed: msg.cmd.tool, file: o.fileName } : { echoed: msg.cmd.tool } };
         ws.send(JSON.stringify({ id: msg.id, reply }));
     };
@@ -52,6 +56,19 @@ const hasFiles = (b: Bridge, ...names: string[]) => names.every((n) => b.files()
 const connOf = (b: Bridge, fileName: string) => b.files().find((f) => f.fileName === fileName)?.connId ?? '';
 
 describe('bridge', () => {
+    test('a call that times out tells the plugin to cancel it', async () => {
+        const port = randomPort();
+        const a = bridge(port);
+        await waitFor(() => a.role() === 'leader');
+        const cancelled: string[] = [];
+        await fakePlugin(port, { silent: true, onCancel: (id) => cancelled.push(id) });
+        await waitFor(() => a.connected());
+        const reply = await a.call('slow', {}, 50);
+        expect(reply.ok).toBe(false);
+        await waitFor(() => cancelled.length === 1);
+        expect(cancelled[0]).toMatch(/^[0-9a-f-]{36}$/);
+    });
+
     test('first bridge leads, second follows', async () => {
         const port = randomPort();
         const a = bridge(port);

@@ -45,7 +45,9 @@ function fromBase64(base64: string): Uint8Array {
 const send = (id: string, reply: PluginReply) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify({ id, reply }));
 const toMain = (message: object) => parent.postMessage({ pluginMessage: message }, '*');
 
-async function onCommand({ id, cmd }: ServerMessage) {
+async function onCommand(message: ServerMessage) {
+    if ('cancel' in message) return void toMain({ type: 'cancel', id: message.cancel });
+    const { id, cmd } = message;
     last.textContent = `${new Date().toLocaleTimeString()} · ${cmd.tool}`;
     let args: JsonObject = cmd.args ?? {};
     try {

@@ -6,6 +6,7 @@ import { planGrouping, planUngroup, routeSlot, upgradeScreenMeta } from './scree
 import { buildStatusOf } from './screen-status';
 import { bool, fail, ok, type Handler } from './types';
 import type { JsonObject } from '../shared/protocol';
+import { getShared, setShared } from './plugin-data';
 
 type Detail = { frameId: string; name: string; status: 'grouped' | 'already' | 'skipped'; groupId: string | null; reason?: string };
 
@@ -35,7 +36,7 @@ export async function groupScreen(frame: FrameNode, meta: ScreenMeta, dryRun = f
     });
     if (plan.kind === 'conflict') return { ...base, status: 'skipped', groupId: null, reason: plan.reason };
     if (plan.kind === 'already') {
-        if (!dryRun && meta.groupId !== plan.groupId) frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, plan.groupId)));
+        if (!dryRun && meta.groupId !== plan.groupId) setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, plan.groupId)));
         return { ...base, status: 'already', groupId: plan.groupId };
     }
     if (dryRun) return { ...base, status: 'grouped', groupId: null };
@@ -44,7 +45,7 @@ export async function groupScreen(frame: FrameNode, meta: ScreenMeta, dryRun = f
     group.name = plan.name;
     for (const n of nodes) group.appendChild(n);
     holder.insertChild(plan.index, group);
-    frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, group.id)));
+    setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(upgradeScreenMeta(meta, group.id)));
     return { ...base, status: 'grouped', groupId: group.id };
 }
 
@@ -121,7 +122,7 @@ export async function ungroupScreen(frame: FrameNode, stored: ScreenMeta, group:
         await fitRoute(route, frame.width, null);
     }
     const meta: ScreenMeta = { ...upgradeScreenMeta(stored, null), labelId: plan.labelId };
-    frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+    setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
     const badge = meta.badgeId ? await sceneById(meta.badgeId) : null;
     if (badge) await ensureBadge(frame, meta, buildStatusOf(meta.build));
     return { ...base, status: group || label ? 'ungrouped' : 'already', labelRemoved: !!label };

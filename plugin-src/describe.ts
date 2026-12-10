@@ -8,6 +8,7 @@ import { GROUP_LAYER_KEY, FLOW_NAMESPACE } from './flowmeta';
 import { buildStatusOf } from './screen-status';
 import { groupRectsIn } from './flow-group-plan';
 import { fail, num, ok, str, type Handler } from './types';
+import { getShared, setShared } from './plugin-data';
 
 const DEFAULT_WIDTH = 16;
 
@@ -89,7 +90,7 @@ async function missingBoards() {
     }
     const groupBoards: string[] = [];
     for (const n of figma.currentPage.children) {
-        const board = n.type === 'FRAME' ? n.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) : '';
+        const board = n.type === 'FRAME' ? getShared(n, FLOW_NAMESPACE, GROUP_LAYER_KEY) : '';
         if (board && n.type === 'FRAME') groupBoards.push(...groupRectsIn(n.children).map(() => board));
     }
     const existing = new Set<string>();

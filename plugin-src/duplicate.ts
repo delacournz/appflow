@@ -11,6 +11,7 @@ import { emptyTouched, touchedJson, type Touched } from './touched';
 import { loadScreens } from './board-ops';
 import { checkGroupArg, footprintOf, groupGrids, joinAndRefit, loadGroups, previewPush, pushGroupsOf, pushRefusal, strayPushes } from './flow-groups';
 import { bool, fail, ok, str, type Handler } from './types';
+import { getShared, setShared } from './plugin-data';
 
 const norm = (id: string) => id.replace('-', ':');
 
@@ -56,8 +57,8 @@ function moveToAbs(node: SceneNode, at: { x: number; y: number }): void {
 function clearFlowData(root: SceneNode): void {
     const nodes: SceneNode[] = 'findAll' in root ? [root, ...root.findAll()] : [root];
     for (const n of nodes) {
-        if (n.getSharedPluginData(FLOW_NAMESPACE, ARROW_KEY)) n.setSharedPluginData(FLOW_NAMESPACE, ARROW_KEY, '');
-        if (n.getSharedPluginData(FLOW_NAMESPACE, BOARD_KEY)) n.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, '');
+        if (getShared(n, FLOW_NAMESPACE, ARROW_KEY)) setShared(n, FLOW_NAMESPACE, ARROW_KEY, '');
+        if (getShared(n, FLOW_NAMESPACE, BOARD_KEY)) setShared(n, FLOW_NAMESPACE, BOARD_KEY, '');
     }
 }
 
@@ -126,11 +127,11 @@ export const duplicateScreen: Handler = async (args) => {
     const src = await sceneById(id);
     if (!src) return fail(`No node ${id}.`);
     if (src.type !== 'FRAME') return fail(`${src.name} (${src.id}) is a ${src.type}, not a screen frame.`);
-    const meta: ScreenMeta | null = parseScreenMeta(src.getSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY));
+    const meta: ScreenMeta | null = parseScreenMeta(getShared(src, FLOW_NAMESPACE, SCREEN_KEY));
     if (!meta) return fail(`${src.name} (${src.id}) is not on an adopted board. Run adopt_board first.`);
     const boardNode = await sceneById(meta.boardId);
     if (!boardNode) return fail(`The board ${meta.boardId} is gone.`);
-    const board = parseBoardMeta(boardNode.getSharedPluginData(FLOW_NAMESPACE, BOARD_KEY));
+    const board = parseBoardMeta(getShared(boardNode, FLOW_NAMESPACE, BOARD_KEY));
     if (!board) return fail(`${meta.boardId} has no flowbridge board data.`);
 
     const groupArg = str(args, 'group');
@@ -248,7 +249,7 @@ export const duplicateScreen: Handler = async (args) => {
         flowGroupId,
         ...(groupedBoard ? { layoutId } : {}),
     };
-    copy.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(fresh));
+    setShared(copy, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(fresh));
     if (badgeCopy && fresh.build) await ensureBadge(copy, fresh, fresh.build);
 
     const bannerUpdated = banner ? await updateBanner(copy, banner) : false;

@@ -13,6 +13,7 @@ import { boardBounds } from './grid';
 import { DARK_FILL, DEFAULT_ARROW_STYLE, findStyleBoard } from './gridtools';
 import { bool, fail, ok, str, type Handler } from './types';
 import { groupRectsIn } from './flow-group-plan';
+import { getShared, setShared } from './plugin-data';
 
 type Orphans = {
     screens: FrameNode[];
@@ -38,7 +39,7 @@ function findOrphanParts(boardId: string): Orphans {
     const screens = collectScreens(page.children)
         .map((s) => s.frame)
         .filter((f) => readMeta(f, SCREEN_KEY, parseScreenMeta)?.boardId === boardId);
-    const holder = page.children.find((c): c is FrameNode => c.type === 'FRAME' && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
+    const holder = page.children.find((c): c is FrameNode => c.type === 'FRAME' && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === boardId) ?? null;
     const groupRects = holder ? groupRectsIn(holder.children).filter((c) => readMeta(c, GROUP_KEY, parseGroupMeta)?.boardId === boardId) : [];
     let arrowsContainer: (SceneNode & ChildrenMixin) | null = null;
     let arrowGroups: SceneNode[] = [];
@@ -62,7 +63,7 @@ async function missingBoardIds(): Promise<string[]> {
 
 function rewrite<T extends { boardId: string }>(node: BaseNode, key: string, parse: (raw: string) => T | null, boardId: string): void {
     const meta = readMeta(node, key, parse);
-    if (meta) node.setSharedPluginData(FLOW_NAMESPACE, key, JSON.stringify({ ...meta, boardId }));
+    if (meta) setShared(node, FLOW_NAMESPACE, key, JSON.stringify({ ...meta, boardId }));
 }
 
 export const repairBoard: Handler = async (args) => {
@@ -77,7 +78,7 @@ export const repairBoard: Handler = async (args) => {
     if (!parts.screens.length) return fail(`No screens on this page point at board ${oldId}.`);
     if (!parts.arrowsContainer) return fail(`No "Flow arrows" container holds arrows of board ${oldId}.`);
 
-    const backupRaw = parts.holder?.getSharedPluginData(FLOW_NAMESPACE, 'board-backup') ?? '';
+    const backupRaw = (parts.holder ? getShared(parts.holder, FLOW_NAMESPACE, 'board-backup') : '');
     const backup = backupRaw ? (JSON.parse(backupRaw) as { meta?: unknown; name?: string }) : null;
     const backupMeta = backup?.meta ? parseBoardMeta(JSON.stringify(backup.meta)) : null;
     const grid: RepairGrid = inferRepairGrid(
@@ -136,13 +137,13 @@ export const repairBoard: Handler = async (args) => {
     bg.x = b.x;
     bg.y = b.y;
     bg.resize(b.width, b.height);
-    bg.setSharedPluginData(FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
+    setShared(bg, FLOW_NAMESPACE, BOARD_KEY, JSON.stringify(meta));
     bg.locked = true;
 
     for (const f of parts.screens) rewrite(f, SCREEN_KEY, parseScreenMeta, bg.id);
     for (const a of parts.arrowGroups) rewrite(a, ARROW_KEY, parseArrowMeta, bg.id);
     for (const g of parts.groupRects) rewrite(g, GROUP_KEY, parseGroupMeta, bg.id);
-    if (parts.holder) parts.holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, bg.id);
+    if (parts.holder) setShared(parts.holder, FLOW_NAMESPACE, GROUP_LAYER_KEY, bg.id);
 
     const board: Board = { node: bg, meta, arrows: parts.arrowsContainer };
     const settled = await rerouteBoards([board]);

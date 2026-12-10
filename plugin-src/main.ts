@@ -20,7 +20,9 @@ import { groupScreens, ungroupScreens } from './group-screens';
 import { errorText } from './nodes';
 import { compactBoard, createBoard, insertColumns, insertRows, moveScreen } from './gridtools';
 import { createQueue } from './command-queue';
+import type { JsonObject } from '../shared/protocol';
 import { fail, type Handler, type MainReply } from './types';
+import { Cancelled, requestCancel, runCommand, takeCancel } from './perf';
 
 const handlers: Record<string, Handler> = {
     figma_status: status,
@@ -67,7 +69,7 @@ const handlers: Record<string, Handler> = {
 
 declare const __BUILD__: string;
 
-type UiMessage = { type: 'hello' } | { type: 'command'; id: string; cmd: PluginCommand };
+type UiMessage = { type: 'hello' } | { type: 'command'; id: string; cmd: PluginCommand } | { type: 'cancel'; id: string };
 
 figma.showUI(__html__, { width: 300, height: 140, themeColors: true });
 
@@ -106,18 +108,30 @@ figma.on('currentpagechange', activity);
 /** Commands run one at a time: a retry after a timeout waits for the first run instead of interleaving with it on the same board. */
 const queue = createQueue();
 
+/** Runs one command with its stats and adds them to an object result as `timings` (ms per phase, `total` included) and `counts`. A command cancelled while it waited in the queue never starts. */
+async function runHandler(id: string, handler: Handler, args: JsonObject): Promise<MainReply> {
+    if (takeCancel(id)) return fail(new Cancelled(id).message);
+    const { value, stats } = await runCommand(id, () => handler(args));
+    if (!value.ok || typeof value.result !== 'object' || value.result === null || Array.isArray(value.result)) return value;
+    return { ...value, result: { ...value.result, timings: stats.timings, counts: stats.counts } };
+}
+
 figma.ui.onmessage = async (msg: UiMessage) => {
     if (msg.type === 'hello') {
         figma.ui.postMessage({ type: 'hello', fileName: figma.root.name, editorType: figma.editorType, build: __BUILD__, fileKey: figma.fileKey ?? null, docId: DOC_ID });
+        return;
+    }
+    if (msg.type === 'cancel') {
+        requestCancel(msg.id);
         return;
     }
     if (msg.type !== 'command') return;
     const handler = handlers[msg.cmd.tool];
     let reply: MainReply;
     try {
-        reply = handler ? await queue(() => handler(msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${__BUILD__}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+        reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${__BUILD__}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
-        reply = fail(errorText(error));
+        reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
     figma.ui.postMessage({ type: 'reply', id: msg.id, reply });
 };

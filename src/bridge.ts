@@ -81,9 +81,12 @@ export function startBridge(opts: BridgeOptions): Bridge {
         for (const [id, entry] of [...pending.entries()]) if (connId === undefined || entry.connId === connId) settle(id, reply);
     }
 
-    function track(timeoutMs: number, resolve: (reply: PluginReply) => void, connId?: string): string {
+    function track(timeoutMs: number, resolve: (reply: PluginReply) => void, connId?: string, onTimeout?: () => void): string {
         const id = crypto.randomUUID();
-        const timer = setTimeout(() => settle(id, { ok: false, error: `Timed out after ${timeoutMs} ms. The work may still be running in Figma.` }), timeoutMs);
+        const timer = setTimeout(() => {
+            onTimeout?.();
+            settle(id, { ok: false, error: `Timed out after ${timeoutMs} ms. The plugin was told to stop; if it had already started writing it finishes first.` });
+        }, timeoutMs);
         pending.set(id, { resolve, timer, ...(connId === undefined ? {} : { connId }) });
         return id;
     }
@@ -110,7 +113,14 @@ export function startBridge(opts: BridgeOptions): Bridge {
         return new Promise((resolve) => {
             const t = target(connId);
             if ('ok' in t) return resolve(t);
-            const id = track(timeoutMs, resolve, t.connId);
+            const id = track(timeoutMs, resolve, t.connId, () => {
+                const cancel: ServerMessage = { cancel: id };
+                try {
+                    t.ws.send(JSON.stringify(cancel));
+                } catch {
+                    log('cancel not sent: the plugin socket is closed');
+                }
+            });
             const msg: ServerMessage = { id, cmd };
             t.ws.send(JSON.stringify(msg));
         });

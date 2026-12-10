@@ -12,6 +12,8 @@ import type { Rect } from './rect';
 import { checkPitch, uniformFields, type Pitch, type Spacing } from './pitch';
 import { badgeBelongsTo, badgeFallbackOffset, shiftTargets } from './screen-group';
 import { groupRectsIn } from './flow-group-plan';
+import { noteWrite, phase } from './perf';
+import { getShared, setShared } from './plugin-data';
 
 /** Board plumbing shared by the grid tools and the flow group refit. Kept apart from both so neither imports the other. */
 
@@ -50,8 +52,8 @@ export function arrowScope(board: Board, dirty: Dirty | null): Set<string> | nul
 
 /** Sets plugin data only when the stored value differs. Returns whether it wrote. */
 export function setPluginDataIfChanged(node: BaseNodeMixin, key: string, value: string, namespace: string = FLOW_NAMESPACE): boolean {
-    if (node.getSharedPluginData(namespace, key) === value) return false;
-    node.setSharedPluginData(namespace, key, value);
+    if (getShared(node, namespace, key) === value) return false;
+    setShared(node, namespace, key, value);
     return true;
 }
 
@@ -94,12 +96,12 @@ export const isGrouped = (board: Board): boolean => board.meta.spacing === 'grou
 export function readGroupLayouts(board: Board): GroupLayout[] {
     const parent = board.node.parent;
     if (!parent || !('children' in parent)) return [];
-    const holder = parent.children.find((c) => c.type === 'FRAME' && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
+    const holder = parent.children.find((c) => c.type === 'FRAME' && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id);
     if (!holder || !('children' in holder)) return [];
     const out: GroupLayout[] = [];
     for (const c of groupRectsIn(holder.children)) {
         if (c.type !== 'RECTANGLE') continue;
-        const meta = parseGroupMeta(c.getSharedPluginData(FLOW_NAMESPACE, GROUP_KEY));
+        const meta = parseGroupMeta(getShared(c, FLOW_NAMESPACE, GROUP_KEY));
         if (meta && meta.boardId === board.node.id) out.push({ id: c.id, ...(meta.layout ? { layout: meta.layout } : {}) });
     }
     return out;
@@ -129,7 +131,9 @@ export type LoadScope = {
     dirty?: Pick<Dirty, 'screens'>;
 };
 
-export async function loadScreens(board: Board, scope: LoadScope = {}): Promise<{ screens: Screen[]; stale: StaleFix[]; pitchRepaired?: { from: Pitch; to: Pitch } }> {
+type LoadedScreens = { screens: Screen[]; stale: StaleFix[]; pitchRepaired?: { from: Pitch; to: Pitch } };
+export const loadScreens = (board: Board, scope: LoadScope = {}): Promise<LoadedScreens> => phase('loadScreens', () => loadScreensNow(board, scope));
+async function loadScreensNow(board: Board, scope: LoadScope): Promise<LoadedScreens> {
     const parent = board.node.parent;
     if (!parent || !('children' in parent)) return { screens: [], stale: [] };
     const pitchRepaired = guardPitch(board, collectScreens(parent.children));
@@ -252,6 +256,7 @@ function shiftNode(node: SceneNode | null, dx: number, dy: number): void {
 /** Shifts a screen's frame, label, route and badge by the same delta, and snaps the badge back into its slot. */
 export async function shiftScreen(s: Screen, dx: number, dy: number): Promise<void> {
     if (dx === 0 && dy === 0) return;
+    noteWrite();
     const [label, route, badge] = await Promise.all([
         s.meta.labelId ? sceneById(s.meta.labelId) : null,
         s.meta.routeId ? sceneById(s.meta.routeId) : null,
@@ -307,18 +312,25 @@ export async function resizeBoard(board: Board, screens: Screen[], shrink: boole
     const needH = b.y + b.height - rect.y;
     const width = Math.max(1, shrink ? needW : Math.max(rect.width, needW));
     const height = Math.max(1, shrink ? needH : Math.max(rect.height, needH));
-    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5) bg.resize(width, height);
+    if (Math.abs(width - rect.width) > 0.5 || Math.abs(height - rect.height) > 0.5) {
+        noteWrite();
+        bg.resize(width, height);
+    }
     if (!extent) return { width, height };
     const have = rectOf(bg);
     const grown = growBounds(have, [extent], board.meta.margin);
     const [dx, dy] = [grown.x - have.x, grown.y - have.y];
     if (dx !== 0 || dy !== 0) {
+        noteWrite();
         bg.x += dx;
         bg.y += dy;
         const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
         if (heading) shiftNode(heading, dx, dy);
     }
-    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5) bg.resize(grown.width, grown.height);
+    if (Math.abs(grown.width - have.width) > 0.5 || Math.abs(grown.height - have.height) > 0.5) {
+        noteWrite();
+        bg.resize(grown.width, grown.height);
+    }
     return { width: grown.width, height: grown.height };
 }
 

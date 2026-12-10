@@ -70,6 +70,8 @@ import type { Rect } from './rect';
 import { cleanExtras, type ExtrasInput } from './tracks';
 import { unionRect } from './rect';
 import { fail, ok, str, bool, type Handler } from './types';
+import { phase } from './perf';
+import { getShared, setShared } from './plugin-data';
 
 const norm = (id: string) => id.replace('-', ':');
 const bandsJson = (extras: ExtrasInput | undefined): JsonObject[] => cleanExtras(extras).map((b) => ({ at: b.at, from: b.from, to: b.to, px: b.px }));
@@ -97,7 +99,7 @@ const boardNameOf = (board: Board): string => board.node.name.replace(/^Board ba
 function findHolder(board: Board): FrameNode | null {
     const parent = board.node.parent;
     if (!parent || !('children' in parent)) return null;
-    for (const c of parent.children) if (c.type === 'FRAME' && c.getSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id) return c;
+    for (const c of parent.children) if (c.type === 'FRAME' && getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY) === board.node.id) return c;
     return null;
 }
 
@@ -119,7 +121,7 @@ function ensureHolder(board: Board): FrameNode {
         holder.resize(1, 1);
         holder.x = at.x;
         holder.y = at.y;
-        holder.setSharedPluginData(FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
+        setShared(holder, FLOW_NAMESPACE, GROUP_LAYER_KEY, board.node.id);
     }
     const name = holderName(boardNameOf(board));
     if (holder.name !== name) holder.name = name;
@@ -440,7 +442,9 @@ const json = (v: unknown): JsonValue => v as JsonValue;
  * `dirty.screens`. Screens it shifts and groups it repaints are added to `dirty`. Without `dirty` every box is redrawn.
  * Existing `Flow group ·` wrappers are kept while they still hold the right boxes.
  */
-export async function refitGroups(board: Board, screens: Screen[], opts: { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty; baseline?: GroupPushPlan | null; pushCap?: PushCap } = {}): Promise<RefitResult> {
+type RefitOpts = { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty; baseline?: GroupPushPlan | null; pushCap?: PushCap };
+export const refitGroups = (board: Board, screens: Screen[], opts: RefitOpts = {}): Promise<RefitResult> => phase('refit', () => refitGroupsNow(board, screens, opts));
+async function refitGroupsNow(board: Board, screens: Screen[], opts: RefitOpts): Promise<RefitResult> {
     const groups = await loadGroups(board);
     const holder = findHolder(board);
     const dirty = opts.dirty;

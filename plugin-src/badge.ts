@@ -8,13 +8,14 @@ import { fitRoute } from './anatomy';
 import { badgeFallbackOffset } from './screen-group';
 import { badgeName, badgePosition, buildStatusOf, statusFromBadgeText, statusFromInput, type StatusInput } from './screen-status';
 import { bool, fail, ok, type Handler } from './types';
+import { getShared, setShared } from './plugin-data';
 
 const PAD_X = 8;
 const HEIGHT = 20;
 const FONT: FontName = { family: 'Inter', style: 'Medium' };
 const FONT_SIZE = 11;
 
-const writeScreen = (frame: FrameNode, meta: ScreenMeta): void => frame.setSharedPluginData(FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
+const writeScreen = (frame: FrameNode, meta: ScreenMeta): void => setShared(frame, FLOW_NAMESPACE, SCREEN_KEY, JSON.stringify(meta));
 
 /** The pill's parts. The badge is a GROUP (not a frame) so screen scans never mistake it for a screen. */
 function partsOf(node: SceneNode | null): { group: GroupNode; pill: RectangleNode; text: TextNode } | null {
