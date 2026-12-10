@@ -2603,18 +2603,23 @@ ${logs.join(`
   }
 
   // plugin-src/chunked.ts
+  var current = "";
+  function stage(name) {
+    current = name;
+  }
   async function runTask(task, pacing) {
     const now = pacing.now ?? Date.now;
+    current = "";
     let from = now();
     for (;; ) {
       const step = task.next();
       if (step.done) {
-        pacing.chunk?.(now() - from);
+        pacing.chunk?.(now() - from, current);
         return step.value;
       }
       if (!pacing.due())
         continue;
-      pacing.chunk?.(now() - from);
+      pacing.chunk?.(now() - from, current);
       try {
         await pacing.pause();
       } catch (error) {
@@ -2689,7 +2694,11 @@ ${logs.join(`
     return runTask(task, {
       due: () => !!active && now() - active.lastYield >= YIELD_AFTER_MS,
       pause: checkpoint,
-      chunk: (ms) => noteMax("planMaxBlockMs", ms)
+      chunk: (ms, stage) => {
+        noteMax("planMaxBlockMs", ms);
+        if (stage)
+          noteMax(`planBlock.${stage}`, ms);
+      }
     });
   }
   function nodeMemo(id) {
@@ -3713,7 +3722,7 @@ ${logs.join(`
         snapped = await regridBoard(board, groups, screens);
         for (const m of snapped)
           movedIds.add(m.id);
-        const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap);
+        const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap, opts.staleArrowsOf);
         for (const id of placed.screenIds)
           movedIds.add(id);
         for (const r of placed.refused)
@@ -3764,7 +3773,7 @@ ${logs.join(`
     for (const id of movedIds)
       dirty?.screens.add(id);
     await snapBadges(screens, dirty ? dirty.screens : null);
-    const { prints, fitted } = await measureBoxes(board, groups, screens);
+    const { prints, fitted } = await measureBoxes(board, groups, screens, opts.staleArrowsOf);
     const parentsFirst = orderParentsFirst(groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, g }))).map((x) => x.g);
     const emptyGroups = [];
     const boxes = [];
@@ -3852,14 +3861,14 @@ ${logs.join(`
       summary.pushed = pushedIds;
     return { active: true, extent, extrasChanged, shifted, moved: [...movedIds], painted, pushed: pushedIds, snapped, issues, nesting, emptyGroups, deficits, boxes, summary: hasDeficits(deficits) ? { ...summary, gapDeficits: json(deficits) } : summary };
   }
-  async function measureBoxes(board, groups, screens) {
+  async function measureBoxes(board, groups, screens, staleArrowsOf = new Set) {
     const prints = new Map;
     const breathe = yielder(40);
     for (const s of screens) {
       prints.set(s.node.id, await footprintOf(s));
       await breathe();
     }
-    const arrowRects = await internalArrowsOf(board);
+    const arrowRects = await internalArrowsOf(board, staleArrowsOf);
     const inside = internalArrowRects(groups.map(recOf), arrowRects);
     const membersOf = (g) => [
       ...g.meta.screenIds.flatMap((id) => {
@@ -3905,7 +3914,7 @@ ${logs.join(`
     const d = { dx: a.dx - (base?.dx ?? 0), dy: a.dy - (base?.dy ?? 0) };
     return d.dx === 0 && d.dy === 0 ? null : d;
   }
-  async function placeGroups(board, groups, screens, baseline, cap) {
+  async function placeGroups(board, groups, screens, baseline, cap, staleArrowsOf = new Set) {
     const screenIds = new Set;
     const groupIds = new Set;
     const refused = new Map;
@@ -3923,7 +3932,7 @@ ${logs.join(`
     const contents = new Map;
     for (const s of screens)
       contents.set(s.node.id, (await footprintOf(s)).content);
-    const arrows = await internalArrowsOf(board);
+    const arrows = await internalArrowsOf(board, staleArrowsOf);
     const plan = planGroupPush(groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, ...g.meta.layout ? { layout: g.meta.layout } : {}, metrics: metricsOf(g.meta.style) })), contents, arrows);
     for (const [id, full] of plan.screens) {
       const s = screens.find((x) => x.node.id === id);
@@ -4038,9 +4047,11 @@ ${logs.join(`
     }
     return pushed.sort();
   }
-  async function internalArrowsOf(board) {
+  async function internalArrowsOf(board, staleFor = new Set) {
     const out = [];
     for (const a of listArrows(board)) {
+      if (staleFor.has(a.meta.from) || staleFor.has(a.meta.to))
+        continue;
       const nodes = await Promise.all([sceneById(a.meta.labelId), sceneById(a.meta.vectorId)]);
       out.push({ from: a.meta.from, to: a.meta.to, rects: nodes.flatMap((n) => n ? [rectOf(n)] : []) });
     }
@@ -5932,7 +5943,7 @@ ${logs.join(`
     }
     return lo;
   }
-  function tabulate(xs, ys, obstacles, groupRects, own) {
+  function* tabulate(xs, ys, obstacles, groupRects, own) {
     const nx = xs.length;
     const ny = ys.length;
     const hBlocked = new Uint8Array((nx - 1) * ny);
@@ -5940,7 +5951,10 @@ ${logs.join(`
     const hBox = new Uint8Array((nx - 1) * ny);
     const hCost = new Float32Array((nx - 1) * ny).fill(1);
     const vCost = new Float32Array(nx * (ny - 1)).fill(1);
+    let n = 0;
     for (const r of obstacles) {
+      if (++n % 16 === 0)
+        yield;
       const cy0 = firstFrom(ys, r.y + 1, true);
       const cy1 = firstFrom(ys, r.y + r.height - 1, false);
       const cx0 = Math.max(0, firstFrom(xs, r.x + 1, true) - 1);
@@ -5956,7 +5970,8 @@ ${logs.join(`
         for (let cx = vx0;cx < vx1; cx++)
           vBlocked[cy * nx + cx] = 1;
     }
-    groupRects.forEach((g, k) => {
+    for (const [k, g] of groupRects.entries()) {
+      yield;
       const foreign = !own.has(k);
       const cy0 = firstFrom(ys, g.y + 1, true);
       const cy1 = firstFrom(ys, g.y + g.height - 1, false);
@@ -5978,7 +5993,7 @@ ${logs.join(`
       const vy0 = Math.max(0, firstFrom(ys, g.y + 1, true) - 1);
       const vy1 = Math.min(ny - 2, firstFrom(ys, g.y + g.height - 1, false));
       if (!foreign)
-        return;
+        continue;
       for (let cy = vy0;cy <= vy1; cy++) {
         const mid = (ys[cy] + ys[cy + 1]) / 2;
         if (!(mid > g.y + 1 && mid < g.y + g.height - 1))
@@ -5986,7 +6001,7 @@ ${logs.join(`
         for (let cx = vx0;cx < vx1; cx++)
           vCost[cy * nx + cx] = FOREIGN_GROUP;
       }
-    });
+    }
     return { xs, ys, hBlocked, vBlocked, hBox, hCost, vCost };
   }
   function* routeClearTask(input) {
@@ -6004,6 +6019,7 @@ ${logs.join(`
     const to = points[endAt];
     const lead = startAt > 0 ? dirOf(points[startAt - 1], from) : dirOf(from, points[startAt + 1]);
     const tail = dirOf(points[endAt - 1], to);
+    stage("clearSetup");
     const bounds = [...obstacles, source, target, ...groupRects];
     const minX = Math.min(...bounds.map((r) => r.x)) - RING;
     const maxX = Math.max(...bounds.map((r) => r.x + r.width)) + RING;
@@ -6016,11 +6032,13 @@ ${logs.join(`
     if (nx * ny > MAX_STATES)
       return null;
     yield;
-    const grid = tabulate(xs, ys, obstacles, groupRects, own);
+    stage("clearTabulate");
+    const grid = yield* tabulate(xs, ys, obstacles, groupRects, own);
     yield;
     const startNode = nearest2(ys, from.y) * nx + nearest2(xs, from.x);
     const goalNode = nearest2(ys, to.y) * nx + nearest2(xs, to.x);
-    if (!reachable(grid, nx, ny, startNode, goalNode))
+    stage("clearReach");
+    if (!(yield* reachable(grid, nx, ny, startNode, goalNode)))
       return null;
     yield;
     const g = new Float64Array(nx * ny * 4);
@@ -6112,6 +6130,7 @@ ${logs.join(`
         return !(a && b && (a.x === p.x && p.x === b.x || a.y === p.y && p.y === b.y));
       });
     }
+    stage("clearSearch");
     for (const mode of MODES) {
       const out = yield* search(mode);
       if (!out || out.length < 2)
@@ -6123,7 +6142,7 @@ ${logs.join(`
     }
     return null;
   }
-  function reachable(grid, nx, ny, start, goal) {
+  function* reachable(grid, nx, ny, start, goal) {
     if (start === goal)
       return true;
     const seen = new Uint8Array(nx * ny);
@@ -6133,6 +6152,8 @@ ${logs.join(`
     queue[tail++] = start;
     seen[start] = 1;
     while (head < tail) {
+      if ((head & 16383) === 16383)
+        yield;
       const node = queue[head++];
       const cx = node % nx;
       const cy = (node - cx) / nx;
@@ -6175,6 +6196,7 @@ ${logs.join(`
   var NEAR_EDGE = 24;
   var MAX_NUDGE = 8;
   function* planRoutesTask(cfg, items) {
+    stage("setup");
     const { gutter, limits } = cfg;
     const edges = (cfg.boxes ?? []).flatMap(boxEdges);
     const groupList = cfg.groups ?? [];
@@ -6221,6 +6243,7 @@ ${logs.join(`
       });
       for (const [g, idx] of byGroup) {
         for (let k = 0;k <= MAX_NUDGE; k++) {
+          yield;
           const clean = idx.every((i) => {
             const r = routeArrow(withLimit(i, { ...items[i].ends, gutter, lane: 0, fan: fans.get(items[i].id), fanShift: k * LANE_STEP }));
             return r.ok && !laneConflicts(r.points, edges);
@@ -6242,19 +6265,39 @@ ${logs.join(`
     if (edges.length) {
       const keys = items.map((it, i) => first[i].ok && first[i].kind !== "straight" && first[i].kind !== "elbow" && !fans.has(it.id) ? gutterKey(it.ends.source, it.ends.target) : `solo:${it.id}`);
       const finalLane = [...lanes];
-      const yRange = (r) => r.ok ? [Math.min(...r.points.map((p) => p.y)), Math.max(...r.points.map((p) => p.y))] : [0, 0];
-      items.forEach((it, i) => {
+      const ranges = new WeakMap;
+      const yRange = (r) => {
+        if (!r.ok)
+          return [0, 0];
+        const hit = ranges.get(r);
+        if (hit)
+          return hit;
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const p of r.points) {
+          if (p.y < lo)
+            lo = p.y;
+          if (p.y > hi)
+            hi = p.y;
+        }
+        const out = [lo, hi];
+        ranges.set(r, out);
+        return out;
+      };
+      for (const [i, it] of items.entries()) {
+        yield;
         const r = routes[i];
         if (!r.ok || fans.has(it.id) || !laneConflicts(r.points, edges))
-          return;
+          continue;
         for (let k = 1;k <= MAX_NUDGE; k++) {
           const lane = lanes[i] + k;
           const cand = routeArrow(withLimit(i, { ...it.ends, gutter, lane }));
           if (!cand.ok || laneConflicts(cand.points, edges))
             continue;
           const [lo, hi] = yRange(cand);
-          const taken = items.some((_, j) => {
-            if (j === i || keys[j] !== keys[i] || keys[i]?.startsWith("solo:"))
+          const shared = !(keys[i]?.startsWith("solo:") ?? false);
+          const taken = shared && items.some((_, j) => {
+            if (j === i || keys[j] !== keys[i])
               return false;
             const [a, b] = yRange(routes[j]);
             return finalLane[j] === lane && a <= hi && lo <= b;
@@ -6263,11 +6306,12 @@ ${logs.join(`
             continue;
           routes[i] = cand;
           finalLane[i] = lane;
-          return;
+          break;
         }
-      });
+      }
     }
-    separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], grp, (i, extra) => routeArrow(withLimit(i, { ...items[i].ends, gutter, lane: 0, fan: fans.get(items[i].id), fanShift: extra })));
+    stage("separateFans");
+    yield* separateFans(routes, items, fans, fanGroupOf, shifts, edges, cfg.titles ?? [], grp, (i, extra) => routeArrow(withLimit(i, { ...items[i].ends, gutter, lane: 0, fan: fans.get(items[i].id), fanShift: extra })));
     const edgeOf = (e) => `${e.source.x}:${e.source.y}:${gutterKey(e.source, e.target)}`;
     const fanLanes = new Map;
     items.forEach((it, i) => {
@@ -6292,17 +6336,25 @@ ${logs.join(`
       };
     });
     yield;
+    stage("joinTargets");
     yield* joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter, grp);
+    stage("detourScreens");
     yield* detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    stage("detourGroups");
     const groupWarnings = yield* detourAroundGroups(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    stage("gapRuns");
     yield* clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter, grp);
     yield;
+    stage("shiftTitles");
     const warnings = titles.length ? yield* shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map;
     yield;
+    stage("separateLines");
     yield* separateLines(final, builders, titles, edges, grp);
     yield;
-    forkStarts(final, items, grp);
+    stage("forkStarts");
+    yield* forkStarts(final, items, grp);
     yield;
+    stage("repair");
     yield* repairCrossings(final, items, cfg.screens ?? [], grp);
     for (const [i, text] of groupWarnings) {
       const r = final[i];
@@ -6344,7 +6396,7 @@ ${logs.join(`
     });
     return out;
   }
-  function forkStarts(routes, items, grp) {
+  function* forkStarts(routes, items, grp) {
     const groups = new Map;
     routes.forEach((r, i) => {
       if (!r.ok)
@@ -6354,6 +6406,7 @@ ${logs.join(`
       groups.set(key, [...groups.get(key) ?? [], i]);
     });
     for (const idx of groups.values()) {
+      yield;
       const members = idx.filter((i) => {
         const r = routes[i];
         const t = items[i].ends.target;
@@ -6512,7 +6565,7 @@ ${logs.join(`
         break;
     }
   }
-  function separateFans(routes, items, fans, fanGroupOf, shifts, edges, titles, grp, reroute) {
+  function* separateFans(routes, items, fans, fanGroupOf, shifts, edges, titles, grp, reroute) {
     const groups = new Map;
     items.forEach((it, i) => {
       const g = fanGroupOf.get(it.id);
@@ -6532,6 +6585,7 @@ ${logs.join(`
       const base = shifts.get(g) ?? 0;
       let best = null;
       for (let k = 0;k <= MAX_NUDGE; k++) {
+        yield;
         const rs = idx.map((i) => reroute(i, base + k * LANE_STEP));
         const c = costOf(rs);
         if (!best || c < best.c)
@@ -6615,6 +6669,7 @@ ${logs.join(`
       let best = null;
       for (let lane = 0;lane <= 4 && (!best || best.c >= 1); lane++) {
         for (const y of bands) {
+          yield;
           const cand = routeViaBand(source, target, trigger, y, lane);
           const c = cost(cand.points);
           if (!best || c < best.c)
@@ -6701,13 +6756,17 @@ ${logs.join(`
           if (found.best && found.best.c < 1 || found.scored >= CORRIDOR_BUDGET)
             break;
           const rows = [];
+          let built = 0;
           for (const bandY of cand.bands) {
+            yield;
             if (groupsCrossed([start, { x: x1, y: start.y }, { x: x1, y: bandY }], groups, own) > 0)
               continue;
             const limit = reach(bandY, x1);
             for (const dropX of cand.drops) {
               if (dropX <= x1 || dropX >= maxDrop || dropX > limit)
                 continue;
+              if (++built % 64 === 0)
+                yield;
               for (const entryBandY of entryBands) {
                 if (entryBandY !== undefined && (dropX >= entryX || dropX < clearFrom(entryBandY)))
                   continue;
@@ -6733,6 +6792,7 @@ ${logs.join(`
     const x1 = source.x + source.width + FAN_EDGE;
     const counted = [];
     for (const bandY of nearest(cand.bands, midY, 8)) {
+      yield;
       for (const dropX of nearest(cand.drops.filter((x) => x > x1 && x < maxDrop), midX, 8)) {
         const opts = { bandY, dropX, lane: 0 };
         counted.push({ opts, d: Math.abs(bandY - midY) + Math.abs(dropX - midX), n: groupsCrossed(cornersOf(start, x1, ey, target.x, opts), groups, own) });
@@ -6828,6 +6888,7 @@ ${logs.join(`
       let best = null;
       const base = source.y + source.height + BACKWARDS_DROP;
       for (let k = 0;k <= GAP_RUN_STEPS && (!best || best.c >= 1); k++) {
+        yield;
         const gapY = base + k * LANE_STEP;
         const cand = routeViaGap(source, target, trigger, gutter, 0, { gapY, kind, backwards: r.backwards });
         const c = cost(cand.points);
@@ -7011,11 +7072,14 @@ ${logs.join(`
       const h = hints.get(it.id);
       return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
     });
-    const plain = items.map((it, i) => {
+    const plain = [];
+    for (const [i, it] of items.entries()) {
       const limit = cfg.limits[i];
-      return routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...limit === undefined ? {} : { labelLimitX: limit } });
-    });
-    const fixed = items.map((it, i) => {
+      plain.push(routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...limit === undefined ? {} : { labelLimitX: limit } }));
+      if (i % 16 === 15)
+        yield;
+    }
+    const isFixed = (it, i) => {
       const h = drawn[i];
       const p = plain[i];
       if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2)
@@ -7030,8 +7094,15 @@ ${logs.join(`
       if (screensCrossed(h.points, screens, [it.ends.source, it.ends.target]) > 0 || titleHitCount(h.points, titles) > 0)
         return false;
       return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set) === 0;
-    });
+    };
+    const fixed = [];
+    for (const [i, it] of items.entries()) {
+      fixed.push(isFixed(it, i));
+      if (i % 8 === 7)
+        yield;
+    }
     const loose = items.flatMap((_, i) => fixed[i] ? [] : [i]);
+    stage("sticky");
     const planned = yield* planRoutesTask({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
     const fresh = items.map((it, i) => {
       const h = drawn[i];
@@ -7042,6 +7113,7 @@ ${logs.join(`
       }
       return at(planned, loose.indexOf(i));
     });
+    stage("stickyPlace");
     const terms = (i) => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
     const crossings = (i, pts) => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set) : 0);
     const chosen = items.map((_, i) => fixed[i] ? at(fresh, i).route : null);
@@ -7066,11 +7138,18 @@ ${logs.join(`
             alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
       }
       const budget = crossings(i, f.points);
-      const scored = [f, ...alternatives].map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * budget }));
+      const scored = [];
+      const scoring = terms(i);
+      const against = placedOthers(i);
+      for (const o of [f, ...alternatives]) {
+        yield;
+        scored.push({ o, c: lineCost(o.points, scoring, against) - SCREEN_COST * budget });
+      }
       const first = scored[0];
       const pick = first.c < 1000 ? first : scored.reduce((best, s) => s.c < best.c ? s : best, first);
       chosen[i] = pick.o;
     }
+    stage("stickyClear");
     for (const i of loose) {
       const r = chosen[i];
       if (!r)
@@ -8935,7 +9014,7 @@ ${logs.join(`
     if (extras)
       applyExtras(board, extras);
     const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
-    const first = await refitGroups(board, screens, { dirty });
+    const first = await refitGroups(board, screens, { dirty, staleArrowsOf: new Set(moved.map((m) => String(m.id))) });
     let size = await resizeBoard(board, screens, shrink, first.extent);
     let reroute = tallyReroute(tally, await rerouteBoards([board]));
     let fit = first;
@@ -11391,7 +11470,7 @@ ${v.grid}`).join(`
   }
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "433621a6", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "28fc105b", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type === "cancel") {
@@ -11403,7 +11482,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"433621a6"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"28fc105b"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
