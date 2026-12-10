@@ -5780,6 +5780,243 @@ ${logs.join(`
     return vertices && planned.segments.every((p, i) => drawn.segments[i]?.start === p.start && drawn.segments[i]?.end === p.end);
   }
 
+  // plugin-src/route-clear.ts
+  var CLEAR = 24;
+  var RING = 120;
+  var BEND = 60;
+  var FOREIGN_GROUP = 12;
+  var LEFT = 1.5;
+  var MAX_STATES = 1500000;
+  var DX = [1, 0, -1, 0];
+  var DY = [0, 1, 0, -1];
+  var dirOf = (a, b) => b.x > a.x ? 0 : b.y > a.y ? 1 : b.x < a.x ? 2 : 3;
+  var inside = (r, x, y) => x > r.x + 1 && x < r.x + r.width - 1 && y > r.y + 1 && y < r.y + r.height - 1;
+  function uniqueSorted(values, required) {
+    const out = [...required];
+    for (const v of [...values].sort((a, b) => a - b)) {
+      if (!out.some((o) => Math.abs(o - v) < 4))
+        out.push(v);
+    }
+    return [...new Set(out)].sort((a, b) => a - b);
+  }
+
+  class Heap {
+    keys = [];
+    vals = [];
+    get size() {
+      return this.keys.length;
+    }
+    push(key, val) {
+      let i = this.keys.length;
+      this.keys.push(key);
+      this.vals.push(val);
+      while (i > 0) {
+        const p = i - 1 >> 1;
+        if (this.keys[p] <= key)
+          break;
+        this.keys[i] = this.keys[p];
+        this.vals[i] = this.vals[p];
+        i = p;
+      }
+      this.keys[i] = key;
+      this.vals[i] = val;
+    }
+    pop() {
+      const top = this.vals[0];
+      const key = this.keys.pop();
+      const val = this.vals.pop();
+      const n = this.keys.length;
+      if (n) {
+        let i = 0;
+        for (;; ) {
+          let c = 2 * i + 1;
+          if (c >= n)
+            break;
+          if (c + 1 < n && this.keys[c + 1] < this.keys[c])
+            c++;
+          if (this.keys[c] >= key)
+            break;
+          this.keys[i] = this.keys[c];
+          this.vals[i] = this.vals[c];
+          i = c;
+        }
+        this.keys[i] = key;
+        this.vals[i] = val;
+      }
+      return top;
+    }
+  }
+  var same = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+  function pointOutside(points, r, from, step) {
+    let i = from;
+    while (i >= 0 && i < points.length && inside(r, points[i].x, points[i].y))
+      i += step;
+    return Math.min(points.length - 1, Math.max(0, i));
+  }
+  function leftRunsInBoxes(points, groupRects) {
+    let n = 0;
+    for (let i = 1;i < points.length; i++) {
+      const a = points[i - 1];
+      const b = points[i];
+      if (b.x >= a.x || a.y !== b.y)
+        continue;
+      if (groupRects.some((g) => a.y > g.y + 1 && a.y < g.y + g.height - 1 && Math.min(a.x, b.x) < g.x + g.width - 1 && Math.max(a.x, b.x) > g.x + 1))
+        n++;
+    }
+    return n;
+  }
+  function routeViolations(points, input) {
+    return {
+      screens: screensCrossed(points, input.screens, [input.source, input.target]),
+      groups: input.groups.length ? groupsCrossed(points, input.groups, input.own) : 0,
+      left: leftRunsInBoxes(points, input.groups.map(groupRectOf))
+    };
+  }
+  function routeClearOfScreens(input) {
+    const { points, source, target, screens, groups, own } = input;
+    if (points.length < 2)
+      return null;
+    const except = [source, target];
+    const before = routeViolations(points, input);
+    if (before.screens === 0)
+      return null;
+    const obstacles = screens.filter((s) => !same(s, source) && !same(s, target));
+    const groupRects = groups.map(groupRectOf);
+    const startAt = Math.min(points.length - 2, pointOutside(points, source, 0, 1));
+    const endAt = points.length - 1;
+    const from = points[startAt];
+    const to = points[endAt];
+    const lead = startAt > 0 ? dirOf(points[startAt - 1], from) : dirOf(from, points[startAt + 1]);
+    const tail = dirOf(points[endAt - 1], to);
+    const bounds = [...obstacles, source, target, ...groupRects];
+    const minX = Math.min(...bounds.map((r) => r.x)) - RING;
+    const maxX = Math.max(...bounds.map((r) => r.x + r.width)) + RING;
+    const minY = Math.min(...bounds.map((r) => r.y)) - RING;
+    const maxY = Math.max(...bounds.map((r) => r.y + r.height)) + RING;
+    const xs = uniqueSorted([minX, maxX, ...[...obstacles, ...groupRects].flatMap((r) => [r.x - CLEAR, r.x + r.width + CLEAR])], [from.x, to.x]);
+    const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y]);
+    const nx = xs.length;
+    const ny = ys.length;
+    const xi = (x) => nearest2(xs, x);
+    const yi = (y) => nearest2(ys, y);
+    if (nx * ny > MAX_STATES)
+      return null;
+    const rowScreens = ys.map((y) => obstacles.filter((s) => y > s.y + 1 && y < s.y + s.height - 1));
+    const colScreens = xs.map((x) => obstacles.filter((s) => x > s.x + 1 && x < s.x + s.width - 1));
+    const startNode = yi(from.y) * nx + xi(from.x);
+    const goalNode = yi(to.y) * nx + xi(to.x);
+    const state = (node, d) => node * 4 + d;
+    const g = new Float64Array(nx * ny * 4).fill(Infinity);
+    const prev = new Int32Array(nx * ny * 4).fill(-1);
+    const heap = new Heap;
+    const goalX = xs[goalNode % nx];
+    const goalY = ys[Math.floor(goalNode / nx)];
+    const h = (node) => Math.abs(xs[node % nx] - goalX) + Math.abs(ys[Math.floor(node / nx)] - goalY);
+    const s0 = state(startNode, lead);
+    g[s0] = 0;
+    heap.push(h(startNode), s0);
+    let opened = 0;
+    let found = -1;
+    while (heap.size) {
+      const s = heap.pop();
+      const node = s >> 2;
+      const d = s & 3;
+      const cost = g[s];
+      if (node === goalNode && d === tail) {
+        found = s;
+        break;
+      }
+      if (++opened > MAX_STATES)
+        return null;
+      const cx = node % nx;
+      const cy = Math.floor(node / nx);
+      for (const nd of [0, 1, 2, 3]) {
+        if (nd === (d + 2) % 4)
+          continue;
+        const ax = cx + DX[nd];
+        const ay = cy + DY[nd];
+        if (ax < 0 || ay < 0 || ax >= nx || ay >= ny)
+          continue;
+        const x0 = xs[cx];
+        const y0 = ys[cy];
+        const x1 = xs[ax];
+        const y1 = ys[ay];
+        const len = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+        if (nd === 0 || nd === 2) {
+          const lo = Math.min(x0, x1);
+          const hi = Math.max(x0, x1);
+          if (rowScreens[cy].some((r) => hi > r.x + 1 && lo < r.x + r.width - 1))
+            continue;
+        } else {
+          const lo = Math.min(y0, y1);
+          const hi = Math.max(y0, y1);
+          if (colScreens[cx].some((r) => hi > r.y + 1 && lo < r.y + r.height - 1))
+            continue;
+        }
+        const midX = (x0 + x1) / 2;
+        const midY = (y0 + y1) / 2;
+        let weight = 1;
+        let inAny = false;
+        for (let k = 0;k < groupRects.length; k++) {
+          if (!inside(groupRects[k], midX, midY))
+            continue;
+          inAny = true;
+          if (!own.has(k))
+            weight = Math.max(weight, FOREIGN_GROUP);
+        }
+        if (nd === 2) {
+          if (inAny)
+            continue;
+          weight = Math.max(weight, LEFT);
+        }
+        const next = cost + len * weight + (nd === d ? 0 : BEND);
+        const ns = state(ay * nx + ax, nd);
+        if (next < g[ns]) {
+          g[ns] = next;
+          prev[ns] = s;
+          heap.push(next + h(ay * nx + ax), ns);
+        }
+      }
+    }
+    if (found < 0)
+      return null;
+    const path = [];
+    for (let s = found;s >= 0; s = prev[s]) {
+      const node = s >> 2;
+      path.push({ x: xs[node % nx], y: ys[Math.floor(node / nx)] });
+    }
+    path.reverse();
+    const merged = [];
+    for (const p of [...points.slice(0, startAt), ...path]) {
+      const last = merged[merged.length - 1];
+      if (last && last.x === p.x && last.y === p.y)
+        continue;
+      merged.push(p);
+    }
+    const out = merged.filter((p, i) => {
+      const a = merged[i - 1];
+      const b = merged[i + 1];
+      return !(a && b && (a.x === p.x && p.x === b.x || a.y === p.y && p.y === b.y));
+    });
+    const after = routeViolations(out, input);
+    const worse = after.screens > before.screens || after.screens === before.screens && after.groups + after.left >= before.groups + before.left;
+    return worse ? null : out;
+  }
+  function nearest2(sorted, v) {
+    let lo = 0;
+    let hi = sorted.length - 1;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (sorted[mid] < v)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo > 0 && Math.abs(sorted[lo - 1] - v) <= Math.abs(sorted[lo] - v))
+      return lo - 1;
+    return lo;
+  }
+
   // plugin-src/route-plan.ts
   var TITLE_MARGIN = 8;
   var NEAR_LANE = 100;
@@ -5909,6 +6146,7 @@ ${logs.join(`
     const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map;
     separateLines(final, builders, titles, edges, grp);
     forkStarts(final, items, grp);
+    repairCrossings(final, items, cfg.screens ?? [], grp);
     const screenWarnings = crossingWarnings(final, items, cfg.screens ?? [], groupWarnings);
     return items.map((it, i) => {
       const r = final[i];
@@ -5916,6 +6154,18 @@ ${logs.join(`
         return { id: it.id, route: null, error: r.error };
       const warning = [warnings.get(i), groupWarnings.get(i), screenWarnings.get(i)].filter((w) => !!w).join("; ");
       return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...warning ? { warning } : {} };
+    });
+  }
+  function repairCrossings(routes, items, screens, grp) {
+    if (!screens.length)
+      return;
+    routes.forEach((r, i) => {
+      if (!r.ok)
+        return;
+      const { source, target } = items[i].ends;
+      const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: grp.groups, own: grp.owns[i] ?? new Set });
+      if (points)
+        routes[i] = { ...r, points };
     });
   }
   function crossingWarnings(routes, items, screens, already) {
@@ -6613,6 +6863,15 @@ ${logs.join(`
       const pick = first.c < 1000 ? first : scored.reduce((best, s) => s.c < best.c ? s : best, first);
       chosen[i] = pick.o;
     }
+    for (const i of loose) {
+      const r = chosen[i];
+      if (!r)
+        continue;
+      const { source, target } = at(items, i).ends;
+      const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: groupList, own: grp.owns[i] ?? new Set });
+      if (points)
+        chosen[i] = { ...r, points };
+    }
     const plans = fresh.map((p, i) => {
       const r = chosen[i];
       return r ? { ...p, route: r } : p;
@@ -6796,6 +7055,18 @@ ${logs.join(`
       const drawn = parts ? drawnRouteOf(parts) : null;
       if (drawn)
         out.set(e.group.id, drawn);
+    }
+    return out;
+  }
+  async function arrowsCrossing(board, rects, skip) {
+    const out = [];
+    for (const e of listArrows(board)) {
+      if (skip.has(e.group.id))
+        continue;
+      const parts = await partsOf(e.meta);
+      const drawn = parts ? drawnRouteOf(parts) : null;
+      if (drawn && screensCrossed(drawn.points, rects) > 0)
+        out.push(e.group.id);
     }
     return out;
   }
@@ -7263,7 +7534,7 @@ ${logs.join(`
     const reply = await rerouteBoards(boards, only, { force: args.full === true });
     return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...reply.changed].sort(), rippled: [...reply.rippled].sort() }) });
   };
-  var inside = (p, r, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
+  var inside2 = (p, r, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
   function hasNavigate(n) {
     if (!("reactions" in n))
       return;
@@ -7320,7 +7591,7 @@ ${logs.join(`
     const siblings = parent.children.filter((c) => c.id !== boardNode.id && c.id !== labelsHolder?.id && !groups.some((g) => g.id === c.id) && !getShared(c, FLOW_NAMESPACE, GROUP_LAYER_KEY));
     const found = collectScreens(siblings).filter((c) => {
       const r = rectOf(c.frame);
-      return inside({ x: r.x, y: r.y }, bounds, 1) && r.x + c.frame.width <= bounds.x + bounds.width + 1 && r.y + c.frame.height <= bounds.y + bounds.height + 1;
+      return inside2({ x: r.x, y: r.y }, bounds, 1) && r.x + c.frame.width <= bounds.x + bounds.width + 1 && r.y + c.frame.height <= bounds.y + bounds.height + 1;
     });
     const frames = found.map((c) => c.frame);
     const w = modeOf(frames.map((f) => f.width), 1);
@@ -7455,7 +7726,7 @@ ${logs.join(`
         unmatched.push({ id: v.id, name: v.name, reason: "no-arrowhead" });
         continue;
       }
-      if (!inside(abs[0], bounds, MAX_OFFSET)) {
+      if (!inside2(abs[0], bounds, MAX_OFFSET)) {
         outsideBoard++;
         continue;
       }
@@ -7963,7 +8234,8 @@ ${logs.join(`
     }
     await resizeBoard(board, screens, false, unionRect(subtree.flatMap((g) => footprintOf2(g) ?? [])));
     const tally = newTally();
-    const reroute = tallyReroute(tally, await rerouteBoards([board], new Set(arrowIds)));
+    const passers = await arrowsCrossing(board, landing, new Set(arrowIds));
+    const reroute = tallyReroute(tally, await rerouteBoards([board], new Set([...arrowIds, ...passers])));
     const touched = buildTouched({ board, before, dirty, tally });
     return ok({ ...summary, reroute: { rerouted: reroute.rerouted ?? 0, errors: reroute.errors ?? [], warnings: reroute.warnings ?? [] }, touched: touchedJson(touched) });
   };
@@ -10799,7 +11071,7 @@ ${v.grid}`).join(`
   }
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "85fcbd50", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "60234767", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type === "cancel") {
@@ -10811,7 +11083,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"85fcbd50"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"60234767"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
