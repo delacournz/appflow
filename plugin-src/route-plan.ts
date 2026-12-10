@@ -931,35 +931,24 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 const ENDPOINT_SLACK = 5 * LANE_STEP;
 const atEnd = (drawn: Pt, planned: Pt, slackY: number): boolean => Math.abs(drawn.x - planned.x) <= SAME_TOLERANCE && Math.abs(drawn.y - planned.y) <= slackY;
 const runsLeft = (pts: readonly Pt[]): boolean => pts.some((p, i) => i > 0 && p.x < (pts[i - 1] as Pt).x - SAME_TOLERANCE);
-/** A run shared by a drawn pair beyond this is a lane clash (the same 1px slack `lineCost` allows). */
-const CLASH_RUN = 1;
 
 /**
- * Like `planRoutes`, but arrows that are still drawn validly keep that drawn route (`hints`: arrow id to its drawn points
- * and start dot). The fast path (`planChangedOnly`) fixes every drawn arrow that nobody named in `changed`, whose ends still
- * match the plain plan and that crosses no screen, foreign group or title, and plans only the others, around the fixed ones.
- * When that would ripple a fixed arrow, or when it is not applicable, the whole board is planned and the arrows still valid
- * against that plan are kept (`stickyOver`): the rest are dirty and are placed around the kept ones, the plain plan's route if it is
- * clean against everything already placed (`lineCost`), else the nearest free lane of `routeArrow`. If neither is clean, the
- * plain route is taken and the kept arrows it clashes with are re-planned too (`rippled`). Without hints it returns the plain plan.
- * `changed` names arrows that are always planned again.
+ * Like `planRoutes`, but arrows that are still drawn validly keep that drawn route exactly (`hints`: arrow id to its drawn
+ * points and start dot). A drawn arrow is fixed when nobody named it in `changed`, its drawn ends still sit where the plain
+ * plan puts them, and it crosses no screen, foreign group or title. Fixed arrows are never planned and never moved to make room:
+ * the others are planned alone (`planRoutes` on that subset) and placed around them, each taking the plain plan's route if it
+ * is clean against everything already placed (`lineCost`), else the nearest free lane of `routeArrow`, else the cheapest option
+ * even when it shares a line with a fixed arrow (`lint_flow_layout` reports that). Without hints it returns the plain plan of
+ * every arrow.
  */
 export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set()): StickyPlan {
     if (!hints.size) return { plans: planRoutes(cfg, items), rippled: [], kept: [] };
-    return planChangedOnly(cfg, items, hints, changed) ?? stickyOver(cfg, items, hints, planRoutes(cfg, items), null);
-}
-
-/**
- * Plans only the arrows that changed and leaves every other drawn arrow exactly as it is, as a fixed obstacle. An arrow is
- * fixed when nobody named it in `changed`, its drawn ends still sit where the plain plan puts them, and it crosses no screen,
- * foreign group or title. The rest are planned alone (`planRoutes` on that subset) and placed around the fixed ones. Null when
- * placing them would ripple a fixed arrow: then the caller plans the whole board.
- */
-function planChangedOnly(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string>): StickyPlan | null {
     const screens = cfg.screens ?? [];
     const groupList = cfg.groups ?? [];
     const titles = cfg.titles ?? [];
+    const edges: Edge[] = (cfg.boxes ?? []).flatMap(boxEdges);
     const grp: GroupCtx = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
+    const at = <T>(xs: readonly T[], i: number): T => xs[i] as T;
     const drawn = items.map((it) => {
         const h = hints.get(it.id);
         return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
@@ -979,113 +968,41 @@ function planChangedOnly(cfg: PlanConfig, items: { id: string; ends: Endpoints }
         return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set<number>()) === 0;
     });
     const loose = items.flatMap((_, i) => (fixed[i] ? [] : [i]));
-    const planned = planRoutes({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => items[i] as (typeof items)[number]));
+    const planned = planRoutes({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
     const fresh: Plan[] = items.map((it, i) => {
         const h = drawn[i];
         const p = plain[i];
         if (fixed[i] && h && p && p.ok) return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null };
-        return planned[loose.indexOf(i)] as Plan;
+        return at(planned, loose.indexOf(i));
     });
-    const out = stickyOver(cfg, items, hints, fresh, fixed);
-    return out.rippled.length ? null : out;
-}
 
-/** The sticky placement over a given plain plan (`fresh`). With `fixed`, only those arrows may be kept, and as drawn. */
-function stickyOver(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, fresh: Plan[], fixed: readonly boolean[] | null): StickyPlan {
-    const screens = cfg.screens ?? [];
-    const groupList = cfg.groups ?? [];
-    const titles = cfg.titles ?? [];
-    const edges: Edge[] = (cfg.boxes ?? []).flatMap(boxEdges);
-    const grp: GroupCtx = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
-    const at = <T>(xs: readonly T[], i: number): T => xs[i] as T;
     const terms = (i: number): CostTerms => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
     const crossings = (i: number, pts: readonly Pt[]): number => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set<number>()) : 0);
-    const freshRoute = (i: number): Route | null => at(fresh, i).route;
-    const budget = items.map((_, i) => {
-        const r = freshRoute(i);
-        return r && !fixed?.[i] ? crossings(i, r.points) : 0;
-    });
-
-    const drawn = items.map((it) => {
-        const h = hints.get(it.id);
-        return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
-    });
-    const stillValid = (i: number): boolean => {
-        const h = drawn[i];
-        const f = freshRoute(i);
-        if (!h || !f || h.points.length < 2) return false;
-        const startSlack = at(items, i).ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
-        if (!atEnd(h.points[0] as Pt, f.points[0] as Pt, startSlack) || !atEnd(h.points[h.points.length - 1] as Pt, f.points[f.points.length - 1] as Pt, ENDPOINT_SLACK) || !atEnd(h.dot, f.dot, startSlack)) return false;
-        if (crossings(i, h.points) > at(budget, i)) return false;
-        if (titleHitCount(h.points, titles) > titleHitCount(f.points, titles)) return false;
-        return !(runsLeft(h.points) && !runsLeft(f.points));
-    };
-    const candidate = items.map((_, i) => (fixed ? fixed[i] === true : stillValid(i)));
-    const keptClash = (i: number, j: number): boolean => {
-        const a = at(drawn, i);
-        const b = at(drawn, j);
-        const fa = freshRoute(i);
-        const fb = freshRoute(j);
-        if (!a || !b || !fa || !fb) return false;
-        return sharedRunLength(a.points, b.points) > Math.max(CLASH_RUN, sharedRunLength(fa.points, fb.points));
-    };
-
-    const rippled = new Set<number>();
-    const forced = new Set<number>();
-    let chosen: (Route | null)[] = [];
-    let kept: boolean[] = [];
-    for (let round = 0; round <= items.length + 1; round++) {
-        kept = items.map(() => false);
-        chosen = items.map(() => null);
-        items.forEach((_, i) => {
-            if (!at(candidate, i) || rippled.has(i)) return;
-            if (!fixed) for (let j = 0; j < i; j++) if (at(kept, j) && keptClash(i, j)) return;
-            const f = freshRoute(i) as Route;
-            const h = at(drawn, i) as { points: Pt[]; dot: Pt };
-            kept[i] = true;
-            chosen[i] = { ...f, points: h.points, dot: h.dot };
-        });
-        const placedOthers = (i: number): CostOther[] => chosen.flatMap((r, j) => (r && j !== i ? [{ route: r }] : []));
-        const sharesWith = (i: number, pts: readonly Pt[]): number[] => chosen.flatMap((r, j) => (r && j !== i && sharedRunLength(pts, r.points) > CLASH_RUN ? [j] : []));
-        let clashing = false;
-        for (let i = 0; i < items.length && !clashing; i++) {
-            const f = freshRoute(i);
-            if (kept[i] || !f) continue;
-            const alternatives: Route[] = [];
-            if (!forced.has(i)) {
-                const { source, target, trigger } = at(items, i).ends;
-                const limit = at(cfg.limits, i);
-                const withEdges = (r: Route): Route => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
-                for (let lane = 1; lane <= MAX_NUDGE; lane++) {
-                    const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...(limit === undefined ? {} : { labelLimitX: limit }) });
-                    if (cand.ok) alternatives.push(withEdges(cand));
-                }
-                if (target.x >= source.x + source.width) {
-                    for (let lane = 0; lane <= 4; lane++) for (const y of detourBands(target, cfg.rowGap ?? 260)) alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
-                }
-            }
-            const options = [f, ...alternatives];
-            const scored = options.map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * at(budget, i) }));
-            const plain = scored[0] as { o: Route; c: number };
-            const pick = plain.c < 1000 ? plain : scored.reduce<{ o: Route; c: number } | null>((best, s) => (!best || s.c < best.c ? s : best), null);
-            if (pick && pick.c < 1000) {
-                chosen[i] = pick.o;
-                continue;
-            }
-            chosen[i] = f;
-            const hit = sharesWith(i, f.points);
-            if (!hit.length) continue;
-            for (const j of hit) {
-                if (kept[j]) rippled.add(j);
-                else if (chosen[j] !== freshRoute(j)) forced.add(j);
-            }
-            if (hit.some((j) => kept[j] || chosen[j] !== freshRoute(j))) clashing = true;
+    const chosen: (Route | null)[] = items.map((_, i) => (fixed[i] ? at(fresh, i).route : null));
+    const placedOthers = (i: number): CostOther[] => chosen.flatMap((r, j) => (r && j !== i ? [{ route: r }] : []));
+    for (const i of loose) {
+        const f = at(fresh, i).route;
+        if (!f) continue;
+        const { source, target, trigger } = at(items, i).ends;
+        const limit = at(cfg.limits, i);
+        const withEdges = (r: Route): Route => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
+        const alternatives: Route[] = [];
+        for (let lane = 1; lane <= MAX_NUDGE; lane++) {
+            const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...(limit === undefined ? {} : { labelLimitX: limit }) });
+            if (cand.ok) alternatives.push(withEdges(cand));
         }
-        if (!clashing) break;
+        if (target.x >= source.x + source.width) {
+            for (let lane = 0; lane <= 4; lane++) for (const y of detourBands(target, cfg.rowGap ?? 260)) alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
+        }
+        const budget = crossings(i, f.points);
+        const scored = [f, ...alternatives].map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * budget }));
+        const first = scored[0] as { o: Route; c: number };
+        const pick = first.c < 1000 ? first : scored.reduce((best, s) => (s.c < best.c ? s : best), first);
+        chosen[i] = pick.o;
     }
     const plans = fresh.map((p, i) => {
         const r = chosen[i];
         return r ? { ...p, route: r } : p;
     });
-    return { plans, rippled: items.flatMap((it, i) => (rippled.has(i) && !kept[i] ? [it.id] : [])), kept: items.flatMap((it, i) => (kept[i] ? [it.id] : [])) };
+    return { plans, rippled: [], kept: items.flatMap((it, i) => (fixed[i] ? [it.id] : [])) };
 }

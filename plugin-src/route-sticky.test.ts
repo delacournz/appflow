@@ -80,7 +80,7 @@ describe('planRoutesSticky', () => {
         expect(sticky.kept).toEqual([]);
     });
 
-    test('when no lane is free the drawn arrow in the way is rippled and the rest stay', () => {
+    test('when no lane is free the drawn arrow in the way stays put and the new arrow takes its cheapest option', () => {
         const k = item('k', cellAt(1, 0), cellAt(2, 12));
         const n = item('n', cellAt(1, 11), cellAt(2, 0));
         const other = item('o', cellAt(2, 3), cellAt(3, 14));
@@ -101,10 +101,11 @@ describe('planRoutesSticky', () => {
         hints.set('k', { points: zig, dot: first });
         const items = [n, k, other];
         const sticky = planRoutesSticky(cfg(items), items, hints);
-        expect(sticky.rippled).toEqual(['k']);
-        expect(sticky.kept).toEqual(['o']);
+        expect(sticky.rippled).toEqual([]);
+        expect([...sticky.kept].sort()).toEqual(['k', 'o']);
+        expect(pointsOf(sticky.plans, 'k')).toEqual(hintOf(hints, 'k').points.map((p) => ({ x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 })));
         expect(pointsOf(sticky.plans, 'o')).toEqual(hintOf(hints, 'o').points);
-        for (const [i, p] of sticky.plans.entries()) for (const q of sticky.plans.slice(i + 1)) expect(sharedRunLength(p.route?.points ?? [], q.route?.points ?? [])).toBeLessThanOrEqual(1);
+        expect(pointsOf(sticky.plans, 'n').length).toBeGreaterThanOrEqual(2);
     });
 });
 
