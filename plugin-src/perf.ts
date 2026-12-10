@@ -4,6 +4,8 @@
  * No `figma` global, so it runs under bun test. Commands run one at a time (`command-queue.ts`), so one context is active at most.
  */
 
+import { runTask, type Task } from './chunked';
+
 /** Yield to the editor when this many ms passed since the last yield. */
 export const YIELD_AFTER_MS = 16;
 
@@ -85,6 +87,25 @@ export async function checkpoint(): Promise<void> {
         cancelRequests.delete(ctx.id);
         throw new Cancelled(ctx.id);
     }
+}
+
+/** Records the longest value seen for `name` (a high-water mark such as the longest stretch that held the editor). */
+export function noteMax(name: string, n: number): void {
+    if (!active) return;
+    active.counts.set(name, Math.max(active.counts.get(name) ?? 0, Math.round(n)));
+}
+
+/**
+ * Runs a cooperative task (`chunked.ts`) as part of the command: pauses for the editor whenever the last chunk ran
+ * `YIELD_AFTER_MS`, throws `Cancelled` there if the server gave up before any write (the task is closed, no step runs
+ * after it), and records the longest chunk as `counts.planMaxBlockMs`.
+ */
+export function runPlanning<T>(task: Task<T>): Promise<T> {
+    return runTask(task, {
+        due: () => !!active && now() - active.lastYield >= YIELD_AFTER_MS,
+        pause: checkpoint,
+        chunk: (ms) => noteMax('planMaxBlockMs', ms),
+    });
 }
 
 /** The memo for a node looked up by id in this command. Null outside a command. */

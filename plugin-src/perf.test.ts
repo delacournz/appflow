@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
-import { Cancelled, checkpoint, count, noteWrite, nodeMemo, phase, rememberNode, requestCancel, runCommand, sharedMemo, rememberShared, takeCancel } from './perf';
+import type { Task } from './chunked';
+import { Cancelled, checkpoint, runPlanning, count, noteWrite, nodeMemo, phase, rememberNode, requestCancel, runCommand, sharedMemo, rememberShared, takeCancel } from './perf';
 
 describe('runCommand', () => {
     test('collects phase timings and counts, and nests phases', async () => {
@@ -89,5 +90,40 @@ describe('checkpoint', () => {
             await checkpoint();
         });
         expect(stats.counts.yields).toBe(1);
+    });
+});
+
+describe('runPlanning', () => {
+    function* spin(chunks: number, ms: number, steps: number[]): Task<number> {
+        for (let i = 0; i < chunks; i++) {
+            const end = Date.now() + ms;
+            while (Date.now() < end);
+            steps.push(i);
+            yield;
+        }
+        return chunks;
+    }
+
+    test('hands the editor back between slow chunks and reports the longest one', async () => {
+        const { value, stats } = await runCommand('plan', () => runPlanning(spin(3, 20, [])));
+        expect(value).toBe(3);
+        expect(stats.counts.yields).toBeGreaterThanOrEqual(3);
+        expect(stats.counts.planMaxBlockMs).toBeGreaterThanOrEqual(19);
+        expect(stats.counts.planMaxBlockMs).toBeLessThan(80);
+    });
+
+    test('a cancel stops it between chunks: no later chunk runs', async () => {
+        const steps: number[] = [];
+        const run = runCommand('stop', () => runPlanning(spin(10, 20, steps)));
+        setTimeout(() => requestCancel('stop'), 30);
+        await expect(run).rejects.toBeInstanceOf(Cancelled);
+        const at = steps.length;
+        await new Promise((r) => setTimeout(r, 60));
+        expect(steps.length).toBe(at);
+        expect(at).toBeLessThan(10);
+    });
+
+    test('outside a command it just runs', async () => {
+        expect(await runPlanning(spin(2, 1, []))).toBe(2);
     });
 });
