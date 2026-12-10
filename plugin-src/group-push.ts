@@ -14,6 +14,12 @@ import { overlapPairs, resolveOverlaps, type PlaceBox } from './group-place';
 import { unionRect, type Rect } from './rect';
 
 export type PushGroup = { id: string; parentId?: string; screenIds: readonly string[]; layout?: { originX: number; originY: number }; metrics: BoxMetrics };
+/** The farthest (|dx| + |dy|, px) a reroute may push a group beyond what the board already needed. */
+export const PUSH_CAP = 1500;
+
+/** Whether a push is longer than `limit`. */
+export const beyondCap = (d: { dx: number; dy: number }, limit: number = PUSH_CAP): boolean => Math.abs(d.dx) + Math.abs(d.dy) > limit;
+
 export type PushArrow = { from: string; to: string; rects: readonly Rect[] };
 export type GroupPushPlan = {
     /** Screens that move, with how far (right and down only). */

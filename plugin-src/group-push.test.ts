@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { planGroupPush, type PushGroup } from './group-push';
+import { beyondCap, planGroupPush, type PushGroup } from './group-push';
 import { unionRect, type Rect } from './rect';
 
 const metrics = { padding: 40, strokeWeight: 2, titleSize: 20 };
@@ -74,5 +74,14 @@ describe('planGroupPush', () => {
         expect(p.screens.get('kk1')).toEqual(d);
         expect([...p.groupIds].sort()).toEqual(['k', 'kk', 'm']);
         expect(p.screens.has('a1')).toBe(false);
+    });
+});
+
+describe('beyondCap', () => {
+    test('counts both axes against the limit', () => {
+        expect(beyondCap({ dx: 1000, dy: 400 })).toBe(false);
+        expect(beyondCap({ dx: 1000, dy: 600 })).toBe(true);
+        expect(beyondCap({ dx: -900, dy: 700 }, 1500)).toBe(true);
+        expect(beyondCap({ dx: 0, dy: 0 }, 0)).toBe(false);
     });
 });

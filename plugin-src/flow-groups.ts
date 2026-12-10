@@ -13,7 +13,7 @@ import type { JsonObject, JsonValue } from '../shared/protocol';
 import { yielder } from './command-queue';
 import { applyBanded, applyExtras, applyMoves, applyPitch, arrowScope, gridLookup, isGrouped, layoutOfScreen, newDirty, setPluginDataIfChanged, setSpacing, shiftScreen, cellsOf, loadScreens, resizeBoard, setGapExtra, snapBadges, writeBoardMeta, writeScreen, type Dirty, type GridLookup, type Screen } from './board-ops';
 import { boundsOfRects, planRegrid } from './grid-plan';
-import { planGroupPush, type GroupPushPlan, type PushArrow, type PushGroup } from './group-push';
+import { PUSH_CAP, beyondCap, planGroupPush, type GroupPushPlan, type PushArrow, type PushGroup } from './group-push';
 import { growBounds } from './duplicate-plan';
 import { BOARD_GRID, cellRectIn, migrateToGrouped } from './layout-grid';
 import { basePitchOf, pitchFromNeeds, samePitch, spacingOf } from './pitch';
@@ -440,7 +440,7 @@ const json = (v: unknown): JsonValue => v as JsonValue;
  * `dirty.screens`. Screens it shifts and groups it repaints are added to `dirty`. Without `dirty` every box is redrawn.
  * Existing `Flow group ·` wrappers are kept while they still hold the right boxes.
  */
-export async function refitGroups(board: Board, screens: Screen[], opts: { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty } = {}): Promise<RefitResult> {
+export async function refitGroups(board: Board, screens: Screen[], opts: { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty; baseline?: GroupPushPlan | null; pushCap?: PushCap } = {}): Promise<RefitResult> {
     const groups = await loadGroups(board);
     const holder = findHolder(board);
     const dirty = opts.dirty;
@@ -473,8 +473,9 @@ export async function refitGroups(board: Board, screens: Screen[], opts: { relea
         if (groups.length) {
             snapped = await regridBoard(board, groups, screens);
             for (const m of snapped) movedIds.add(m.id);
-            const placed = await placeGroups(board, groups, screens, dirty?.baseline);
+            const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap);
             for (const id of placed.screenIds) movedIds.add(id);
+            for (const r of placed.refused) opts.pushCap?.refused.set(r.id, r);
             for (const id of placed.groupIds) if (untouchedBefore.has(id)) pushed.add(id);
             shifted = snapped.length + placed.screenIds.size;
         }
@@ -679,9 +680,18 @@ function minus(a: { dx: number; dy: number }, base: { dx: number; dy: number } |
  * origin; a child group goes with its parent. With a `baseline` (the push the board needed before the change) only the part
  * beyond it is applied: an overlap that was already there is reported, not repaired. Returns the screens and groups that moved.
  */
-async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[], baseline?: GroupPushPlan | null): Promise<{ screenIds: Set<string>; groupIds: Set<string> }> {
+async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[], baseline?: GroupPushPlan | null, cap?: PushCap): Promise<{ screenIds: Set<string>; groupIds: Set<string>; refused: PushedGroup[] }> {
     const screenIds = new Set<string>();
     const groupIds = new Set<string>();
+    const refused = new Map<string, PushedGroup>();
+    const groupOf = (screenId: string): LoadedGroup | undefined => groups.find((g) => g.meta.screenIds.includes(screenId));
+    const frozen = new Set((baseline?.overlaps ?? []).flat());
+    const tooFar = (g: LoadedGroup | undefined, d: { dx: number; dy: number }): boolean => {
+        if (g && frozen.has(g.id)) return true;
+        if (!cap || cap.allow || !g || !beyondCap(d, cap.limit)) return false;
+        if (!refused.has(g.id)) refused.set(g.id, { id: g.id, name: g.meta.name, screens: g.meta.screenIds.length, dx: d.dx, dy: d.dy });
+        return true;
+    };
     const contents = new Map<string, Rect>();
     for (const s of screens) contents.set(s.node.id, (await footprintOf(s)).content);
     const arrows = await internalArrowsOf(board);
@@ -693,19 +703,19 @@ async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[
     for (const [id, full] of plan.screens) {
         const s = screens.find((x) => x.node.id === id);
         const d = minus(full, baseline?.screens.get(id));
-        if (!s || !d) continue;
+        if (!s || !d || tooFar(groupOf(id), d)) continue;
         await shiftScreen(s, d.dx, d.dy);
         screenIds.add(id);
     }
     for (const [id, full] of plan.layoutShifts) {
         const g = groups.find((x) => x.id === id);
         const d = minus(full, baseline?.layoutShifts.get(id));
-        if (!g || !d || !g.meta.layout) continue;
+        if (!g || !d || !g.meta.layout || tooFar(g, d)) continue;
         g.meta = { ...g.meta, layout: { originX: g.meta.layout.originX + d.dx, originY: g.meta.layout.originY + d.dy } };
         writeGroup(g);
         groupIds.add(id);
     }
-    return { screenIds, groupIds };
+    return { screenIds, groupIds, refused: [...refused.values()] };
 }
 
 /** The loaded groups as the pure planner's input. */
@@ -714,6 +724,12 @@ export const pushGroupsOf = (groups: readonly LoadedGroup[]): PushGroup[] =>
 
 /** A group that a simulated push moves, and how far. */
 export type PushedGroup = { id: string; name: string; screens: number; dx: number; dy: number };
+
+/** A limit on how far a refit may push a group beyond its baseline. Pushes over `limit` are skipped and listed in `refused` unless `allow`. */
+export type PushCap = { limit: number; allow: boolean; refused: Map<string, PushedGroup> };
+
+/** What a settle pass needs to leave existing overlaps alone: the push the board needed as drawn, and the cap on new pushes. */
+export type PushGuard = { baseline?: GroupPushPlan | null; cap?: PushCap };
 
 /** What a grouped board's refit and push would do, simulated in memory (no writes). */
 export type PushPreview = {
@@ -852,8 +868,8 @@ export async function internalArrowsOf(board: Board): Promise<{ from: string; to
  * the board by whatever the drawn boxes still lack (gap-fix.ts); the growth is recomputed from the base on every call, so
  * the pitch neither ratchets up across calls nor stays grown once the need is gone. Returns the last fit.
  */
-async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
-    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute, dirty, tally);
+async function settleBoard(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally, guard: PushGuard = {}): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+    if (isGrouped(board)) return settleGrouped(board, screens, first, reroute, dirty, tally, guard);
     const scoped = dirty ? { dirty } : {};
     const uniform = spacingOf(board.meta) === 'uniform';
     const out = await runSettle<RefitResult, JsonObject>(
@@ -882,12 +898,12 @@ const MAX_GROUPED_PASSES = 3;
  * Grouped boards have no pitch or extras to converge: after the arrows are drawn, refit once more so boxes wrap the labels
  * that landed inside them (and a box that grew pushes its neighbours), and redraw only when a box changed.
  */
-export async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
+export async function settleGrouped(board: Board, screens: Screen[], first: RefitResult, reroute: JsonObject, dirty: Dirty | null, tally?: Tally, guard: PushGuard = {}): Promise<{ fit: RefitResult; reroute: JsonObject; passes: number }> {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
     while (passes < MAX_GROUPED_PASSES) {
-        const next = await refitGroups(board, screens, dirty ? { dirty } : {});
+        const next = await refitGroups(board, screens, { ...(dirty ? { dirty } : {}), ...(guard.baseline ? { baseline: guard.baseline } : {}), ...(guard.cap ? { pushCap: guard.cap } : {}) });
         passes++;
         const same = sameBoxes(fit.boxes, next.boxes);
         fit = next;
@@ -1371,14 +1387,20 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
     const only = strList(args, 'arrowIds');
     const fits: JsonObject[] = [];
     const stale: JsonObject[] = [];
+    const preexisting: JsonObject[] = [];
+    const guards = new Map<string, PushGuard>();
     const first = new Map<string, { fit: RefitResult; dirty: Dirty; before: Rect; tally: Tally }>();
     for (const board of boards) {
         if (!(await loadGroups(board)).length) continue;
         const dirty = newDirty({ arrows: only ?? [] });
         const before = boardFrameOf(board);
         const loaded = await loadScreens(board, full ? { full: true } : { dirty });
+        const preview = isGrouped(board) ? await previewPush(board, loaded.screens, await loadGroups(board)) : null;
+        const guard: PushGuard = preview ? { baseline: preview.baseline, cap: { limit: PUSH_CAP, allow: bool(args, 'allowPush', false), refused: new Map() } } : {};
+        if (preview?.preexisting.length) preexisting.push(...preview.preexisting.map((p) => ({ boardId: board.node.id, kind: p.kind, ids: [...p.ids] })));
+        guards.set(board.node.id, guard);
         stale.push(...loaded.stale.filter((s) => !s.fixed).map((s) => ({ boardId: board.node.id, ...s, fixedTo: { ...s.fixedTo } })));
-        const fit = await refitGroups(board, loaded.screens, full ? {} : { dirty });
+        const fit = await refitGroups(board, loaded.screens, { ...(full ? {} : { dirty }), ...(guard.baseline ? { baseline: guard.baseline } : {}), ...(guard.cap ? { pushCap: guard.cap } : {}) });
         await resizeBoard(board, loaded.screens, false, fit.extent);
         first.set(board.node.id, { fit, dirty, before, tally: newTally() });
     }
@@ -1388,7 +1410,7 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
         const start = first.get(board.node.id);
         if (!start) continue;
         const { screens } = await loadScreens(board, full ? { full: true } : { dirty: start.dirty });
-        const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally);
+        const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally, guards.get(board.node.id));
         await resizeBoard(board, screens, false, settled.fit.extent);
         touched.push(buildTouched({ board, before: start.before, dirty: start.dirty, fit: settled.fit, tally: start.tally }));
         fits.push({ boardId: board.node.id, spacing: spacingOf(board.meta), pitch: { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }, settlePasses: settled.passes, ...settled.fit.summary });
@@ -1398,7 +1420,9 @@ export const rerouteFlowWithGroups: Handler = async (args) => {
     const own = typeof base.touched === 'object' && base.touched !== null && !Array.isArray(base.touched) ? (base.touched as JsonObject) : {};
     const ownIds = (k: string): string[] => (Array.isArray(own[k]) ? (own[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []);
     const merged = mergeTouched({ screens: [], arrows: ownIds('arrows'), groups: [], pushed: [], boardResized: false, rippled: ownIds('rippled') }, ...touched);
-    return ok({ ...base, ...(fits.length ? { groups: fits } : {}), ...(conversions.length ? { conversions } : {}), ...(stale.length ? { stale } : {}), touched: touchedJson(merged) });
+    const refused = [...guards.values()].flatMap((g) => [...(g.cap?.refused.values() ?? [])]);
+    const refusedJson: JsonObject = refused.length ? { pushRefused: refused.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy })), pushRefusedNote: `These groups overlap another and were left where they are: moving them would push them more than ${PUSH_CAP} px. Move them by hand (move_group) or pass allowPush: true with the user's OK.` } : {};
+    return ok({ ...base, ...(fits.length ? { groups: fits } : {}), ...(preexisting.length ? { preexisting } : {}), ...refusedJson, ...(conversions.length ? { conversions } : {}), ...(stale.length ? { stale } : {}), touched: touchedJson(merged) });
 };
 
 /** connect: after the arrow and its label exist, refit and report any box the label now crosses. */
