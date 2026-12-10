@@ -158,3 +158,33 @@ describe('routeClearTask', () => {
         expect(screensCrossed(out as Pt[], screens, [src, dst])).toBe(0);
     });
 });
+
+describe('a line whose first point outside the source sits inside another screen', () => {
+    const source = r(3000, 0);
+    const below = r(3000, 1112);
+    const target = r(0, 0);
+    const screens = [source, below, target, r(3700, 0), r(3700, 1112)];
+    const through = pts(3300, 300, 3300, 1500, -50, 1500, -50, 426, 0, 426);
+
+    test('leaves the source by another side and avoids every screen', () => {
+        const out = routeClearOfScreens({ points: through, source, target, screens, groups: [], own: new Set() });
+        expect(out).not.toBeNull();
+        const route = out as Pt[];
+        expect(route[0]).toEqual({ x: 3300, y: 300 });
+        expect(orthogonal(route)).toBe(true);
+        expect(screensCrossed(route, screens, [source, target])).toBe(0);
+    });
+});
+
+describe('a line that runs through the screen below before it leaves the source column', () => {
+    const source = r(3000, 0);
+    const target = r(0, 0);
+    const screens = [source, r(3000, 1112), target, r(3700, 0), r(3700, 1112)];
+    const through = pts(3300, 300, 3300, 2200, -50, 2200, -50, 426, 0, 426);
+
+    test('does not keep the stretch through that screen', () => {
+        const out = routeClearOfScreens({ points: through, source, target, screens, groups: [], own: new Set() });
+        expect(out).not.toBeNull();
+        expect(screensCrossed(out as Pt[], screens, [source, target])).toBe(0);
+    });
+});

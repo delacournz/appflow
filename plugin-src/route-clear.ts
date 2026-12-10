@@ -243,6 +243,7 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const to = points[endAt] as Pt;
     const lead = startAt > 0 ? dirOf(points[startAt - 1] as Pt, from) : dirOf(from, points[startAt + 1] as Pt);
     const tail = dirOf(points[endAt - 1] as Pt, to);
+    const exits = exitsOf(points[0] as Pt, source, obstacles);
 
     stage('clearSetup');
     const bounds = [...obstacles, source, target, ...groupRects];
@@ -250,8 +251,8 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const maxX = Math.max(...bounds.map((r) => r.x + r.width)) + RING;
     const minY = Math.min(...bounds.map((r) => r.y)) - RING;
     const maxY = Math.max(...bounds.map((r) => r.y + r.height)) + RING;
-    const xs = uniqueSorted([minX, maxX, ...[...obstacles, ...groupRects].flatMap((r) => [r.x - CLEAR, r.x + r.width + CLEAR])], [from.x, to.x]);
-    const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y]);
+    const xs = uniqueSorted([minX, maxX, ...[...obstacles, ...groupRects].flatMap((r) => [r.x - CLEAR, r.x + r.width + CLEAR])], [from.x, to.x, ...exits.map((e) => e.at.x)]);
+    const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y, ...exits.map((e) => e.at.y)]);
     const nx = xs.length;
     const ny = ys.length;
     if (nx * ny > MAX_STATES) return null;
@@ -260,10 +261,20 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
     const grid = yield* tabulate(xs, ys, obstacles, groupRects, own);
     yield;
 
-    const startNode = nearest(ys, from.y) * nx + nearest(xs, from.x);
-    const goalNode = nearest(ys, to.y) * nx + nearest(xs, to.x);
+    const nodeOf = (p: Pt): number => nearest(ys, p.y) * nx + nearest(xs, p.x);
+    const startNode = nodeOf(from);
+    const goalNode = nodeOf(to);
     stage('clearReach');
-    if (!(yield* reachable(grid, nx, ny, startNode, goalNode))) return null;
+    const starts: Start[] = [];
+    const leadClear = screensCrossed(points.slice(0, startAt + 1), screens, [source, target]) === 0;
+    if (leadClear && (yield* reachable(grid, nx, ny, startNode, goalNode))) starts.push({ node: startNode, lead, prefix: points.slice(0, startAt) });
+    else {
+        for (const e of exits) {
+            const node = nodeOf(e.at);
+            if (yield* reachable(grid, nx, ny, node, goalNode)) starts.push({ node, lead: e.lead, prefix: [points[0] as Pt] });
+        }
+    }
+    if (!starts.length) return null;
     yield;
     const g = new Float64Array(nx * ny * 4);
     const prev = new Int32Array(nx * ny * 4);
@@ -275,9 +286,11 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
         g.fill(Infinity);
         prev.fill(-1);
         const heap = new Heap();
-        const s0 = startNode * 4 + lead;
-        g[s0] = 0;
-        heap.push(h(startNode), s0);
+        starts.forEach((st, i) => {
+            const s0 = st.node * 4 + st.lead;
+            g[s0] = i;
+            heap.push(i + h(st.node), s0);
+        });
         let opened = 0;
         let found = -1;
         while (heap.size) {
@@ -328,13 +341,16 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
         }
         if (found < 0) return null;
         const path: Pt[] = [];
+        let first = found;
         for (let s = found; s >= 0; s = prev[s] as number) {
+            first = s;
             const node = s >> 2;
             path.push({ x: xs[node % nx] as number, y: ys[Math.floor(node / nx)] as number });
         }
         path.reverse();
         const merged: Pt[] = [];
-        for (const p of [...points.slice(0, startAt), ...path]) {
+        const start = starts.find((st) => st.node === first >> 2) as Start;
+        for (const p of [...start.prefix, ...path]) {
             const last = merged[merged.length - 1];
             if (last && last.x === p.x && last.y === p.y) continue;
             merged.push(p);
@@ -355,6 +371,24 @@ export function* routeClearTask(input: ClearInput): Task<Pt[] | null> {
         if (better) return out;
     }
     return null;
+}
+
+type Start = { node: number; lead: Dir; prefix: Pt[] };
+
+/**
+ * Other places to leave the source from: just outside each side, in line with the source dot. A route whose first point
+ * outside the source runs on through another screen (an arrow dragged down through the screen below) has no usable start
+ * there, so the search begins at one of these instead.
+ */
+function exitsOf(dot: Pt, source: Rect, obstacles: readonly Rect[]): { at: Pt; lead: Dir }[] {
+    if (!inside(source, dot.x, dot.y)) return [];
+    const all: { at: Pt; lead: Dir }[] = [
+        { at: { x: source.x + source.width + CLEAR, y: dot.y }, lead: 0 },
+        { at: { x: dot.x, y: source.y + source.height + CLEAR }, lead: 1 },
+        { at: { x: dot.x, y: source.y - CLEAR }, lead: 3 },
+        { at: { x: source.x - CLEAR, y: dot.y }, lead: 2 },
+    ];
+    return all.filter((e) => !obstacles.some((o) => inside(o, e.at.x, e.at.y)));
 }
 
 /** Whether the goal can be reached from the start at all, ignoring directions and costs: only screens block. A walled-in target fails here in a flat sweep instead of three exhausted searches. */
