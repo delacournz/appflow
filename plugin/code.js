@@ -6019,14 +6019,15 @@ ${logs.join(`
     const to = points[endAt];
     const lead = startAt > 0 ? dirOf(points[startAt - 1], from) : dirOf(from, points[startAt + 1]);
     const tail = dirOf(points[endAt - 1], to);
+    const exits = exitsOf(points[0], source, obstacles);
     stage("clearSetup");
     const bounds = [...obstacles, source, target, ...groupRects];
     const minX = Math.min(...bounds.map((r) => r.x)) - RING;
     const maxX = Math.max(...bounds.map((r) => r.x + r.width)) + RING;
     const minY = Math.min(...bounds.map((r) => r.y)) - RING;
     const maxY = Math.max(...bounds.map((r) => r.y + r.height)) + RING;
-    const xs = uniqueSorted([minX, maxX, ...[...obstacles, ...groupRects].flatMap((r) => [r.x - CLEAR, r.x + r.width + CLEAR])], [from.x, to.x]);
-    const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y]);
+    const xs = uniqueSorted([minX, maxX, ...[...obstacles, ...groupRects].flatMap((r) => [r.x - CLEAR, r.x + r.width + CLEAR])], [from.x, to.x, ...exits.map((e) => e.at.x)]);
+    const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y, ...exits.map((e) => e.at.y)]);
     const nx = xs.length;
     const ny = ys.length;
     if (nx * ny > MAX_STATES)
@@ -6035,10 +6036,22 @@ ${logs.join(`
     stage("clearTabulate");
     const grid = yield* tabulate(xs, ys, obstacles, groupRects, own);
     yield;
-    const startNode = nearest2(ys, from.y) * nx + nearest2(xs, from.x);
-    const goalNode = nearest2(ys, to.y) * nx + nearest2(xs, to.x);
+    const nodeOf = (p) => nearest2(ys, p.y) * nx + nearest2(xs, p.x);
+    const startNode = nodeOf(from);
+    const goalNode = nodeOf(to);
     stage("clearReach");
-    if (!(yield* reachable(grid, nx, ny, startNode, goalNode)))
+    const starts = [];
+    const leadClear = screensCrossed(points.slice(0, startAt + 1), screens, [source, target]) === 0;
+    if (leadClear && (yield* reachable(grid, nx, ny, startNode, goalNode)))
+      starts.push({ node: startNode, lead, prefix: points.slice(0, startAt) });
+    else {
+      for (const e of exits) {
+        const node = nodeOf(e.at);
+        if (yield* reachable(grid, nx, ny, node, goalNode))
+          starts.push({ node, lead: e.lead, prefix: [points[0]] });
+      }
+    }
+    if (!starts.length)
       return null;
     yield;
     const g = new Float64Array(nx * ny * 4);
@@ -6050,9 +6063,11 @@ ${logs.join(`
       g.fill(Infinity);
       prev.fill(-1);
       const heap = new Heap;
-      const s0 = startNode * 4 + lead;
-      g[s0] = 0;
-      heap.push(h(startNode), s0);
+      starts.forEach((st, i) => {
+        const s0 = st.node * 4 + st.lead;
+        g[s0] = i;
+        heap.push(i + h(st.node), s0);
+      });
       let opened = 0;
       let found = -1;
       while (heap.size) {
@@ -6112,13 +6127,16 @@ ${logs.join(`
       if (found < 0)
         return null;
       const path = [];
+      let first = found;
       for (let s = found;s >= 0; s = prev[s]) {
+        first = s;
         const node = s >> 2;
         path.push({ x: xs[node % nx], y: ys[Math.floor(node / nx)] });
       }
       path.reverse();
       const merged = [];
-      for (const p of [...points.slice(0, startAt), ...path]) {
+      const start = starts.find((st) => st.node === first >> 2);
+      for (const p of [...start.prefix, ...path]) {
         const last = merged[merged.length - 1];
         if (last && last.x === p.x && last.y === p.y)
           continue;
@@ -6141,6 +6159,17 @@ ${logs.join(`
         return out;
     }
     return null;
+  }
+  function exitsOf(dot, source, obstacles) {
+    if (!inside(source, dot.x, dot.y))
+      return [];
+    const all = [
+      { at: { x: source.x + source.width + CLEAR, y: dot.y }, lead: 0 },
+      { at: { x: dot.x, y: source.y + source.height + CLEAR }, lead: 1 },
+      { at: { x: dot.x, y: source.y - CLEAR }, lead: 3 },
+      { at: { x: source.x - CLEAR, y: dot.y }, lead: 2 }
+    ];
+    return all.filter((e) => !obstacles.some((o) => inside(o, e.at.x, e.at.y)));
   }
   function* reachable(grid, nx, ny, start, goal) {
     if (start === goal)
@@ -11470,7 +11499,7 @@ ${v.grid}`).join(`
   }
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "28fc105b", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "cb7668df", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type === "cancel") {
@@ -11482,7 +11511,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"28fc105b"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"cb7668df"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
