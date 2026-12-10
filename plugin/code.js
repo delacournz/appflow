@@ -2878,6 +2878,25 @@ ${logs.join(`
     writeBoardMeta(board);
   }
 
+  // plugin-src/command-queue.ts
+  function createQueue() {
+    let tail = Promise.resolve();
+    return (job) => {
+      const run = tail.then(job, job);
+      tail = run.catch(() => {
+        return;
+      });
+      return run;
+    };
+  }
+  function yielder(every) {
+    let n = 0;
+    return async () => {
+      if (++n % every === 0)
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+  }
+
   // plugin-src/group-place.ts
   var MAX_PASSES = 1000;
   var right = (r) => r.x + r.width;
@@ -2946,6 +2965,8 @@ ${logs.join(`
   }
 
   // plugin-src/group-push.ts
+  var PUSH_CAP = 1500;
+  var beyondCap = (d, limit = PUSH_CAP) => Math.abs(d.dx) + Math.abs(d.dy) > limit;
   var MAX_PASSES2 = 8;
   var moveRect = (r, d) => ({ ...r, x: r.x + d.dx, y: r.y + d.dy });
   function planGroupPush(groups, contents, arrows, opts = {}) {
@@ -3523,9 +3544,11 @@ ${logs.join(`
         snapped = await regridBoard(board, groups, screens);
         for (const m of snapped)
           movedIds.add(m.id);
-        const placed = await placeGroups(board, groups, screens, dirty?.baseline);
+        const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap);
         for (const id of placed.screenIds)
           movedIds.add(id);
+        for (const r of placed.refused)
+          opts.pushCap?.refused.set(r.id, r);
         for (const id of placed.groupIds)
           if (untouchedBefore.has(id))
             pushed.add(id);
@@ -3662,8 +3685,11 @@ ${logs.join(`
   }
   async function measureBoxes(board, groups, screens) {
     const prints = new Map;
-    for (const s of screens)
+    const breathe = yielder(40);
+    for (const s of screens) {
       prints.set(s.node.id, await footprintOf(s));
+      await breathe();
+    }
     const arrowRects = await internalArrowsOf(board);
     const inside = internalArrowRects(groups.map(recOf), arrowRects);
     const membersOf = (g) => [
@@ -3710,9 +3736,21 @@ ${logs.join(`
     const d = { dx: a.dx - (base?.dx ?? 0), dy: a.dy - (base?.dy ?? 0) };
     return d.dx === 0 && d.dy === 0 ? null : d;
   }
-  async function placeGroups(board, groups, screens, baseline) {
+  async function placeGroups(board, groups, screens, baseline, cap) {
     const screenIds = new Set;
     const groupIds = new Set;
+    const refused = new Map;
+    const groupOf = (screenId) => groups.find((g) => g.meta.screenIds.includes(screenId));
+    const frozen = new Set((baseline?.overlaps ?? []).flat());
+    const tooFar = (g, d) => {
+      if (g && frozen.has(g.id))
+        return true;
+      if (!cap || cap.allow || !g || !beyondCap(d, cap.limit))
+        return false;
+      if (!refused.has(g.id))
+        refused.set(g.id, { id: g.id, name: g.meta.name, screens: g.meta.screenIds.length, dx: d.dx, dy: d.dy });
+      return true;
+    };
     const contents = new Map;
     for (const s of screens)
       contents.set(s.node.id, (await footprintOf(s)).content);
@@ -3721,7 +3759,7 @@ ${logs.join(`
     for (const [id, full] of plan.screens) {
       const s = screens.find((x) => x.node.id === id);
       const d = minus(full, baseline?.screens.get(id));
-      if (!s || !d)
+      if (!s || !d || tooFar(groupOf(id), d))
         continue;
       await shiftScreen(s, d.dx, d.dy);
       screenIds.add(id);
@@ -3729,13 +3767,13 @@ ${logs.join(`
     for (const [id, full] of plan.layoutShifts) {
       const g = groups.find((x) => x.id === id);
       const d = minus(full, baseline?.layoutShifts.get(id));
-      if (!g || !d || !g.meta.layout)
+      if (!g || !d || !g.meta.layout || tooFar(g, d))
         continue;
       g.meta = { ...g.meta, layout: { originX: g.meta.layout.originX + d.dx, originY: g.meta.layout.originY + d.dy } };
       writeGroup(g);
       groupIds.add(id);
     }
-    return { screenIds, groupIds };
+    return { screenIds, groupIds, refused: [...refused.values()] };
   }
   var pushGroupsOf = (groups) => groups.map((g) => ({ id: g.id, ...g.meta.parentId ? { parentId: g.meta.parentId } : {}, screenIds: g.meta.screenIds, ...g.meta.layout ? { layout: g.meta.layout } : {}, metrics: metricsOf(g.meta.style) }));
   async function previewPush(board, screens, groups, change = {}) {
@@ -3839,9 +3877,9 @@ ${logs.join(`
     }
     return out;
   }
-  async function settleBoard(board, screens, first, reroute, dirty, tally) {
+  async function settleBoard(board, screens, first, reroute, dirty, tally, guard = {}) {
     if (isGrouped(board))
-      return settleGrouped(board, screens, first, reroute, dirty, tally);
+      return settleGrouped(board, screens, first, reroute, dirty, tally, guard);
     const scoped = dirty ? { dirty } : {};
     const uniform = spacingOf(board.meta) === "uniform";
     const out = await runSettle({
@@ -3861,12 +3899,12 @@ ${logs.join(`
     return out;
   }
   var MAX_GROUPED_PASSES = 3;
-  async function settleGrouped(board, screens, first, reroute, dirty, tally) {
+  async function settleGrouped(board, screens, first, reroute, dirty, tally, guard = {}) {
     let fit = first;
     let drawn = reroute;
     let passes = 0;
     while (passes < MAX_GROUPED_PASSES) {
-      const next = await refitGroups(board, screens, dirty ? { dirty } : {});
+      const next = await refitGroups(board, screens, { ...dirty ? { dirty } : {}, ...guard.baseline ? { baseline: guard.baseline } : {}, ...guard.cap ? { pushCap: guard.cap } : {} });
       passes++;
       const same = sameBoxes(fit.boxes, next.boxes);
       fit = next;
@@ -4337,6 +4375,8 @@ ${logs.join(`
     const only = strList(args, "arrowIds");
     const fits = [];
     const stale = [];
+    const preexisting = [];
+    const guards = new Map;
     const first = new Map;
     for (const board of boards) {
       if (!(await loadGroups(board)).length)
@@ -4344,8 +4384,13 @@ ${logs.join(`
       const dirty = newDirty({ arrows: only ?? [] });
       const before = boardFrameOf(board);
       const loaded = await loadScreens(board, full ? { full: true } : { dirty });
+      const preview = isGrouped(board) ? await previewPush(board, loaded.screens, await loadGroups(board)) : null;
+      const guard = preview ? { baseline: preview.baseline, cap: { limit: PUSH_CAP, allow: bool(args, "allowPush", false), refused: new Map } } : {};
+      if (preview?.preexisting.length)
+        preexisting.push(...preview.preexisting.map((p) => ({ boardId: board.node.id, kind: p.kind, ids: [...p.ids] })));
+      guards.set(board.node.id, guard);
       stale.push(...loaded.stale.filter((s) => !s.fixed).map((s) => ({ boardId: board.node.id, ...s, fixedTo: { ...s.fixedTo } })));
-      const fit = await refitGroups(board, loaded.screens, full ? {} : { dirty });
+      const fit = await refitGroups(board, loaded.screens, { ...full ? {} : { dirty }, ...guard.baseline ? { baseline: guard.baseline } : {}, ...guard.cap ? { pushCap: guard.cap } : {} });
       await resizeBoard(board, loaded.screens, false, fit.extent);
       first.set(board.node.id, { fit, dirty, before, tally: newTally() });
     }
@@ -4356,7 +4401,7 @@ ${logs.join(`
       if (!start)
         continue;
       const { screens } = await loadScreens(board, full ? { full: true } : { dirty: start.dirty });
-      const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally);
+      const settled = await settleBoard(board, screens, start.fit, {}, full ? null : start.dirty, start.tally, guards.get(board.node.id));
       await resizeBoard(board, screens, false, settled.fit.extent);
       touched.push(buildTouched({ board, before: start.before, dirty: start.dirty, fit: settled.fit, tally: start.tally }));
       fits.push({ boardId: board.node.id, spacing: spacingOf(board.meta), pitch: { colWidth: board.meta.colWidth, rowHeight: board.meta.rowHeight }, settlePasses: settled.passes, ...settled.fit.summary });
@@ -4367,7 +4412,9 @@ ${logs.join(`
     const own = typeof base.touched === "object" && base.touched !== null && !Array.isArray(base.touched) ? base.touched : {};
     const ownIds = (k) => Array.isArray(own[k]) ? own[k].filter((x) => typeof x === "string") : [];
     const merged = mergeTouched({ screens: [], arrows: ownIds("arrows"), groups: [], pushed: [], boardResized: false, rippled: ownIds("rippled") }, ...touched);
-    return ok({ ...base, ...fits.length ? { groups: fits } : {}, ...conversions.length ? { conversions } : {}, ...stale.length ? { stale } : {}, touched: touchedJson(merged) });
+    const refused = [...guards.values()].flatMap((g) => [...g.cap?.refused.values() ?? []]);
+    const refusedJson = refused.length ? { pushRefused: refused.map((g) => ({ id: g.id, name: g.name, screens: g.screens, dx: g.dx, dy: g.dy })), pushRefusedNote: `These groups overlap another and were left where they are: moving them would push them more than ${PUSH_CAP} px. Move them by hand (move_group) or pass allowPush: true with the user's OK.` } : {};
+    return ok({ ...base, ...fits.length ? { groups: fits } : {}, ...preexisting.length ? { preexisting } : {}, ...refusedJson, ...conversions.length ? { conversions } : {}, ...stale.length ? { stale } : {}, touched: touchedJson(merged) });
   };
   var connectWithGroups = async (args) => {
     const reply = await connect(args);
@@ -4882,8 +4929,27 @@ ${logs.join(`
   }
   function screensCrossed(points, screens, except = []) {
     const runs = runsOf(points);
-    const same = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
-    return screens.filter((r) => !except.some((e) => same(e, r)) && runs.some((s) => s.axis === "v" ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1)).length;
+    let n = 0;
+    for (const r of screens) {
+      let hit = false;
+      for (const s of runs) {
+        if (s.axis === "v" ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit)
+        continue;
+      let skip = false;
+      for (const e of except)
+        if (e.x === r.x && e.y === r.y && e.width === r.width && e.height === r.height) {
+          skip = true;
+          break;
+        }
+      if (!skip)
+        n++;
+    }
+    return n;
   }
   function groupRectOf(g) {
     const x = Math.min(g.box.x, g.title.x);
@@ -4900,14 +4966,27 @@ ${logs.join(`
     });
     return own;
   }
+  var groupRectCache = new WeakMap;
   function groupsCrossed(points, groups, own) {
     const runs = runsOf(points);
-    return groups.filter((g, i) => {
+    let rects = groupRectCache.get(groups);
+    if (!rects) {
+      rects = groups.map(groupRectOf);
+      groupRectCache.set(groups, rects);
+    }
+    let n = 0;
+    for (let i = 0;i < rects.length; i++) {
       if (own.has(i))
-        return false;
-      const r = groupRectOf(g);
-      return runs.some((s) => s.axis === "v" ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1);
-    }).length;
+        continue;
+      const r = rects[i];
+      for (const s of runs) {
+        if (s.axis === "v" ? s.at > r.x + 1 && s.at < r.x + r.width - 1 && s.hi > r.y + 1 && s.lo < r.y + r.height - 1 : s.at > r.y + 1 && s.at < r.y + r.height - 1 && s.hi > r.x + 1 && s.lo < r.x + r.width - 1) {
+          n++;
+          break;
+        }
+      }
+    }
+    return n;
   }
 
   // plugin-src/layout-lint.ts
@@ -5556,6 +5635,17 @@ ${logs.join(`
       return false;
     return planned.points.every((p, i) => near(drawn.points[i], p, tol));
   }
+  function sameNetwork(drawn, planned, tol = SAME_TOLERANCE) {
+    if (drawn.regions?.length || planned.regions?.length)
+      return false;
+    if (drawn.vertices.length !== planned.vertices.length || drawn.segments.length !== planned.segments.length)
+      return false;
+    const vertices = planned.vertices.every((p, i) => {
+      const d = drawn.vertices[i];
+      return !!d && near(d, p, tol) && d.strokeCap === p.strokeCap && d.strokeJoin === p.strokeJoin && d.cornerRadius === p.cornerRadius;
+    });
+    return vertices && planned.segments.every((p, i) => drawn.segments[i]?.start === p.start && drawn.segments[i]?.end === p.end);
+  }
 
   // plugin-src/route-plan.ts
   var TITLE_MARGIN = 8;
@@ -5908,12 +5998,33 @@ ${logs.join(`
   var GROUP_COST = SCREEN_COST;
   var NO_GROUPS = { groups: [], owns: [] };
   var groupTerms = (grp, i) => ({ groups: grp.groups, own: grp.owns[i] ?? new Set });
+  var boundsCache = new WeakMap;
+  function boundsOf2(points) {
+    const hit = boundsCache.get(points);
+    if (hit)
+      return hit;
+    const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const p of points) {
+      if (p.x < b.x0)
+        b.x0 = p.x;
+      if (p.x > b.x1)
+        b.x1 = p.x;
+      if (p.y < b.y0)
+        b.y0 = p.y;
+      if (p.y > b.y1)
+        b.y1 = p.y;
+    }
+    boundsCache.set(points, b);
+    return b;
+  }
+  var near2 = (a, b, gap) => !(b.x1 + gap < a.x0 || a.x1 + gap < b.x0 || b.y1 + gap < a.y0 || a.y1 + gap < b.y0);
   function lineCost(pts, terms, others) {
     let c = SCREEN_COST * screensCrossed(pts, terms.screens, terms.except) + 100 * titleHitCount(pts, terms.titles) + (terms.edges.length && laneConflicts(pts, terms.edges) ? 50 : 0);
     if (terms.groups?.length)
       c += GROUP_COST * groupsCrossed(pts, terms.groups, terms.own ?? new Set);
+    const mine = boundsOf2(pts);
     for (const { route: o, ignore } of others) {
-      if (!o.ok)
+      if (!o.ok || !near2(mine, boundsOf2(o.points), LANE_STEP))
         continue;
       if (sharedRunLength(pts, o.points, ignore ?? {}) > 1)
         c += 1000;
@@ -6301,122 +6412,79 @@ ${logs.join(`
   var ENDPOINT_SLACK = 5 * LANE_STEP;
   var atEnd = (drawn, planned, slackY) => Math.abs(drawn.x - planned.x) <= SAME_TOLERANCE && Math.abs(drawn.y - planned.y) <= slackY;
   var runsLeft = (pts) => pts.some((p, i) => i > 0 && p.x < pts[i - 1].x - SAME_TOLERANCE);
-  var CLASH_RUN = 1;
-  function planRoutesSticky(cfg, items, hints) {
-    const fresh = planRoutes(cfg, items);
+  function planRoutesSticky(cfg, items, hints, changed = new Set) {
     if (!hints.size)
-      return { plans: fresh, rippled: [], kept: [] };
+      return { plans: planRoutes(cfg, items), rippled: [], kept: [] };
     const screens = cfg.screens ?? [];
     const groupList = cfg.groups ?? [];
     const titles = cfg.titles ?? [];
     const edges = (cfg.boxes ?? []).flatMap(boxEdges);
     const grp = groupList.length ? { groups: groupList, owns: items.map((it) => ownGroups(it.ends.source, it.ends.target, groupList)) } : NO_GROUPS;
     const at = (xs, i) => xs[i];
-    const terms = (i) => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
-    const crossings = (i, pts) => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set) : 0);
-    const freshRoute = (i) => at(fresh, i).route;
-    const budget = items.map((_, i) => {
-      const r = freshRoute(i);
-      return r ? crossings(i, r.points) : 0;
-    });
     const drawn = items.map((it) => {
       const h = hints.get(it.id);
       return h ? { points: h.points.map((p) => ({ x: round2(p.x), y: round2(p.y) })), dot: h.dot } : null;
     });
-    const stillValid = (i) => {
+    const plain = items.map((it, i) => {
+      const limit = cfg.limits[i];
+      return routeArrow({ ...it.ends, gutter: cfg.gutter, lane: 0, ...limit === undefined ? {} : { labelLimitX: limit } });
+    });
+    const fixed = items.map((it, i) => {
       const h = drawn[i];
-      const f = freshRoute(i);
-      if (!h || !f || h.points.length < 2)
+      const p = plain[i];
+      if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2)
         return false;
-      const startSlack = at(items, i).ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
-      if (!atEnd(h.points[0], f.points[0], startSlack) || !atEnd(h.points[h.points.length - 1], f.points[f.points.length - 1], ENDPOINT_SLACK) || !atEnd(h.dot, f.dot, startSlack))
+      const startSlack = it.ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
+      if (!atEnd(h.points[0], p.points[0], startSlack) || !atEnd(h.points[h.points.length - 1], p.points[p.points.length - 1], ENDPOINT_SLACK) || !atEnd(h.dot, p.dot, startSlack))
         return false;
-      if (crossings(i, h.points) > at(budget, i))
+      if (runsLeft(h.points) && !runsLeft(p.points))
         return false;
-      if (titleHitCount(h.points, titles) > titleHitCount(f.points, titles))
+      if (screensCrossed(h.points, screens, [it.ends.source, it.ends.target]) > 0 || titleHitCount(h.points, titles) > 0)
         return false;
-      return !(runsLeft(h.points) && !runsLeft(f.points));
-    };
-    const candidate = items.map((_, i) => stillValid(i));
-    const keptClash = (i, j) => {
-      const a = at(drawn, i);
-      const b = at(drawn, j);
-      const fa = freshRoute(i);
-      const fb = freshRoute(j);
-      if (!a || !b || !fa || !fb)
-        return false;
-      return sharedRunLength(a.points, b.points) > Math.max(CLASH_RUN, sharedRunLength(fa.points, fb.points));
-    };
-    const rippled = new Set;
-    const forced = new Set;
-    let chosen = [];
-    let kept = [];
-    for (let round = 0;round <= items.length + 1; round++) {
-      kept = items.map(() => false);
-      chosen = items.map(() => null);
-      items.forEach((_, i) => {
-        if (!at(candidate, i) || rippled.has(i))
-          return;
-        for (let j = 0;j < i; j++)
-          if (at(kept, j) && keptClash(i, j))
-            return;
-        const f = freshRoute(i);
-        const h = at(drawn, i);
-        kept[i] = true;
-        chosen[i] = { ...f, points: h.points, dot: h.dot };
-      });
-      const placedOthers = (i) => chosen.flatMap((r, j) => r && j !== i ? [{ route: r }] : []);
-      const sharesWith = (i, pts) => chosen.flatMap((r, j) => r && j !== i && sharedRunLength(pts, r.points) > CLASH_RUN ? [j] : []);
-      let clashing = false;
-      for (let i = 0;i < items.length && !clashing; i++) {
-        const f = freshRoute(i);
-        if (kept[i] || !f)
-          continue;
-        const alternatives = [];
-        if (!forced.has(i)) {
-          const { source, target, trigger } = at(items, i).ends;
-          const limit = at(cfg.limits, i);
-          const withEdges = (r) => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
-          for (let lane = 1;lane <= MAX_NUDGE; lane++) {
-            const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...limit === undefined ? {} : { labelLimitX: limit } });
-            if (cand.ok)
-              alternatives.push(withEdges(cand));
-          }
-          if (target.x >= source.x + source.width) {
-            for (let lane = 0;lane <= 4; lane++)
-              for (const y of detourBands(target, cfg.rowGap ?? 260))
-                alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
-          }
-        }
-        const options = [f, ...alternatives];
-        const scored = options.map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * at(budget, i) }));
-        const plain = scored[0];
-        const pick = plain.c < 1000 ? plain : scored.reduce((best, s) => !best || s.c < best.c ? s : best, null);
-        if (pick && pick.c < 1000) {
-          chosen[i] = pick.o;
-          continue;
-        }
-        chosen[i] = f;
-        const hit = sharesWith(i, f.points);
-        if (!hit.length)
-          continue;
-        for (const j of hit) {
-          if (kept[j])
-            rippled.add(j);
-          else if (chosen[j] !== freshRoute(j))
-            forced.add(j);
-        }
-        if (hit.some((j) => kept[j] || chosen[j] !== freshRoute(j)))
-          clashing = true;
+      return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set) === 0;
+    });
+    const loose = items.flatMap((_, i) => fixed[i] ? [] : [i]);
+    const planned = planRoutes({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
+    const fresh = items.map((it, i) => {
+      const h = drawn[i];
+      const p = plain[i];
+      if (fixed[i] && h && p && p.ok)
+        return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null };
+      return at(planned, loose.indexOf(i));
+    });
+    const terms = (i) => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
+    const crossings = (i, pts) => screensCrossed(pts, screens, [at(items, i).ends.source, at(items, i).ends.target]) + (groupList.length ? groupsCrossed(pts, groupList, grp.owns[i] ?? new Set) : 0);
+    const chosen = items.map((_, i) => fixed[i] ? at(fresh, i).route : null);
+    const placedOthers = (i) => chosen.flatMap((r, j) => r && j !== i ? [{ route: r }] : []);
+    for (const i of loose) {
+      const f = at(fresh, i).route;
+      if (!f)
+        continue;
+      const { source, target, trigger } = at(items, i).ends;
+      const limit = at(cfg.limits, i);
+      const withEdges = (r) => ({ ...r, edge: source.x + source.width, bottomEdge: source.y + source.height });
+      const alternatives = [];
+      for (let lane = 1;lane <= MAX_NUDGE; lane++) {
+        const cand = routeArrow({ ...at(items, i).ends, gutter: cfg.gutter, lane, ...limit === undefined ? {} : { labelLimitX: limit } });
+        if (cand.ok)
+          alternatives.push(withEdges(cand));
       }
-      if (!clashing)
-        break;
+      if (target.x >= source.x + source.width) {
+        for (let lane = 0;lane <= 4; lane++)
+          for (const y of detourBands(target, cfg.rowGap ?? 260))
+            alternatives.push(withEdges(routeViaBand(source, target, trigger, y, lane)));
+      }
+      const budget = crossings(i, f.points);
+      const scored = [f, ...alternatives].map((o) => ({ o, c: lineCost(o.points, terms(i), placedOthers(i)) - SCREEN_COST * budget }));
+      const first = scored[0];
+      const pick = first.c < 1000 ? first : scored.reduce((best, s) => s.c < best.c ? s : best, first);
+      chosen[i] = pick.o;
     }
     const plans = fresh.map((p, i) => {
       const r = chosen[i];
       return r ? { ...p, route: r } : p;
     });
-    return { plans, rippled: items.flatMap((it, i) => rippled.has(i) && !kept[i] ? [it.id] : []), kept: items.flatMap((it, i) => kept[i] ? [it.id] : []) };
+    return { plans, rippled: [], kept: items.flatMap((it, i) => fixed[i] ? [it.id] : []) };
   }
 
   // plugin-src/flow.ts
@@ -6572,8 +6640,8 @@ ${logs.join(`
     const trig = meta.trigger ? await sceneById(meta.trigger) : null;
     return { source: rectOf(from), target: rectOf(to), trigger: trig ? rectOf(trig) : null, triggerMissing: !!meta.trigger && !trig, exit: meta.exit ?? "side" };
   }
-  function planRoutes2(meta, items, groups = [], screens = [], hints = new Map) {
-    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints);
+  function planRoutes2(meta, items, groups = [], screens = [], hints = new Map, changed = new Set) {
+    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints, changed);
   }
   async function drawnHints(entries) {
     const out = new Map;
@@ -6617,7 +6685,9 @@ ${logs.join(`
         vertices.push({ x: p.x - minX, y: p.y - minY, strokeCap: "ROUND", strokeJoin: "ROUND", cornerRadius: 0 });
       segments.push({ start: at, end: at + 1 }, { start: at + 1, end: at + 2 });
     }
-    await v.setVectorNetworkAsync({ vertices, segments, regions: [] });
+    const network = { vertices, segments, regions: [] };
+    if (!sameNetwork(v.vectorNetwork, network))
+      await v.setVectorNetworkAsync(network);
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
     if (v.x !== at.x)
       v.x = at.x;
@@ -6747,10 +6817,14 @@ ${logs.join(`
     }
     return res.blocked;
   }
+  var YIELD_EVERY = 20;
   async function drawChevrons(lines, labels, style) {
     const avoid = labels.map(rectOf);
-    for (const l of lines)
+    const breathe = yielder(YIELD_EVERY);
+    for (const l of lines) {
       await writeVector(l.vector, l.route.points, style, avoid);
+      await breathe();
+    }
   }
   function collectScreens(children, depth = 0) {
     const out = [];
@@ -6803,8 +6877,10 @@ ${logs.join(`
     if (!parent || !("children" in parent))
       return;
     const labels = board.labels && !board.labels.removed && board.labels.parent === parent ? board.labels : null;
-    const need = stackingNeeds(parent.children.map((k) => k.id), (id) => {
-      const k = parent.children.find((c) => c.id === id);
+    const kids = parent.children;
+    const byId = new Map(kids.map((k) => [k.id, k]));
+    const need = stackingNeeds(kids.map((k) => k.id), (id) => {
+      const k = byId.get(id);
       return !!k && k.id !== labels?.id && holdsScreen(k, board.node.id);
     }, board.arrows.id, labels?.id ?? null);
     if (need.raiseArrows)
@@ -6968,11 +7044,13 @@ ${logs.join(`
       const groups = await obstaclesOf(board);
       obstacleCount += groups.length;
       const hints = options.force ? new Map : await drawnHints(live.map((l) => l.entry));
-      const { plans, rippled: rippledHere } = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints);
+      const { plans, rippled: rippledHere } = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set);
       rippled.push(...rippledHere);
       const drawn = [];
       const kept = [];
+      const breathe = yielder(YIELD_EVERY);
       for (const [i, l] of live.entries()) {
+        await breathe();
         const plan = plans[i];
         if (only && !only.has(l.entry.group.id)) {
           const keptParts = await partsOf(l.entry.meta);
@@ -10548,9 +10626,10 @@ ${v.grid}`).join(`
   }
   figma.on("selectionchange", activity);
   figma.on("currentpagechange", activity);
+  var queue = createQueue();
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "b4b03f0e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "bdc4390e", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type !== "command")
@@ -10558,7 +10637,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await handler(msg.cmd.args ?? {}) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"b4b03f0e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => handler(msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"bdc4390e"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(errorText(error));
     }
