@@ -972,8 +972,26 @@ function staleWarningsDropped(warning: string, points: readonly Pt[], ends: Endp
     return keep.length ? keep.join('; ') : undefined;
 }
 
+/** Ids of the planned (not `skip`ped) arrows whose route runs through a screen other than its ends or a group box that holds neither end. */
+function crossingIds(cfg: PlanConfig, items: readonly { id: string; ends: Endpoints }[], plans: readonly Plan[], skip: readonly boolean[] = []): string[] {
+    const screens = cfg.screens ?? [];
+    const groups = cfg.groups ?? [];
+    return items.flatMap((it, i) => {
+        const route = plans[i]?.route;
+        if (!route || skip[i]) return [];
+        const own = ownGroups(it.ends.source, it.ends.target, groups);
+        return screensCrossed(route.points, screens, [it.ends.source, it.ends.target]) > 0 || (groups.length > 0 && groupsCrossed(route.points, groups, own) > 0) ? [it.id] : [];
+    });
+}
+
 /** Result of `planRoutesSticky`: the plans plus which arrows kept their drawn route and which valid arrows were re-planned to make room. */
-export type StickyPlan = { plans: Plan[]; rippled: string[]; kept: string[] };
+export type StickyPlan = {
+    plans: Plan[];
+    rippled: string[];
+    kept: string[];
+    /** Arrows planned this time whose final line still runs through a screen or a foreign group box: nothing avoided it. They are what a stamp (`plan-stamp.ts`) is for. */
+    crossing: string[];
+};
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 /**
@@ -991,15 +1009,20 @@ const runsLeft = (pts: readonly Pt[]): boolean => pts.some((p, i) => i > 0 && p.
  * the others are planned alone (`planRoutes` on that subset) and placed around them, each taking the plain plan's route if it
  * is clean against everything already placed (`lineCost`), else the nearest free lane of `routeArrow`, else the cheapest option
  * even when it shares a line with a fixed arrow (`lint_flow_layout` reports that). Without hints it returns the plain plan of
- * every arrow.
+ * every arrow. `settled` lists arrows whose drawn line is already the best the planner found for exactly these ends and obstacles
+ * (a stamp that still holds, `plan-stamp.ts`), with the warning to repeat: they are kept as drawn even though they cross something,
+ * unless named in `changed`.
  */
-export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set()): StickyPlan {
-    return drain(planRoutesStickyTask(cfg, items, hints, changed));
+export function planRoutesSticky(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set(), settled: ReadonlyMap<string, string | undefined> = new Map()): StickyPlan {
+    return drain(planRoutesStickyTask(cfg, items, hints, changed, settled));
 }
 
 /** `planRoutesSticky` as a cooperative task (`chunked.ts`): the same plans, but it yields between arrows and inside the searches. */
-export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set()): Task<StickyPlan> {
-    if (!hints.size) return { plans: yield* planRoutesTask(cfg, items), rippled: [], kept: [] };
+export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends: Endpoints }[], hints: ReadonlyMap<string, DrawnRoute>, changed: ReadonlySet<string> = new Set(), settled: ReadonlyMap<string, string | undefined> = new Map()): Task<StickyPlan> {
+    if (!hints.size) {
+        const plans = yield* planRoutesTask(cfg, items);
+        return { plans, rippled: [], kept: [], crossing: crossingIds(cfg, items, plans) };
+    }
     const screens = cfg.screens ?? [];
     const groupList = cfg.groups ?? [];
     const titles = cfg.titles ?? [];
@@ -1018,6 +1041,7 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         const h = drawn[i];
         const p = plain[i];
         if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2) return false;
+        if (settled.has(it.id)) return true;
         const startSlack = it.ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
         if (!atEnd(h.points[0] as Pt, p.points[0] as Pt, startSlack) || !atEnd(h.points[h.points.length - 1] as Pt, p.points[p.points.length - 1] as Pt, ENDPOINT_SLACK) || !atEnd(h.dot, p.dot, startSlack)) return false;
         if (runsLeft(h.points) && !runsLeft(p.points)) return false;
@@ -1029,7 +1053,10 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
     const fresh: Plan[] = items.map((it, i) => {
         const h = drawn[i];
         const p = plain[i];
-        if (fixed[i] && h && p && p.ok) return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null };
+        if (fixed[i] && h && p && p.ok) {
+            const warning = settled.get(it.id);
+            return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...(warning ? { warning } : {}) };
+        }
         return at(planned, loose.indexOf(i));
     });
 
@@ -1072,5 +1099,5 @@ export function* planRoutesStickyTask(cfg: PlanConfig, items: { id: string; ends
         const { warning: _old, ...rest } = p;
         return { ...rest, route: r, ...(warning ? { warning } : {}) };
     });
-    return { plans, rippled: [], kept: items.flatMap((it, i) => (fixed[i] ? [it.id] : [])) };
+    return { plans, rippled: [], kept: items.flatMap((it, i) => (fixed[i] ? [it.id] : [])), crossing: crossingIds(cfg, items, plans, fixed) };
 }

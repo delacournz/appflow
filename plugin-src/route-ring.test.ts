@@ -55,3 +55,37 @@ describe('a long link to the left across foreign groups', () => {
         expect(groupsCrossed(points, groups, ownGroups(source, target, groups))).toBe(0);
     });
 });
+
+describe('an arrow nothing can route clear', () => {
+    const walls = [group(rect(560, -400, 80, 2100)), group(rect(1160, -400, 80, 2100)), group(rect(560, -400, 680, 80)), group(rect(560, 1620, 680, 80))];
+    const screens = [screenAt(0, 200), screenAt(700, 200)];
+    const [source, target] = screens as [Rect, Rect];
+    const item = { id: 'stuck', ends: ends(source, target) };
+    const cfg = { ...configOf(screens, walls, 1) };
+    const drawn = { points: [{ x: 393, y: 626 }, { x: 700, y: 626 }], dot: { x: 393, y: 626 } };
+    const hints = new Map([['stuck', drawn]]);
+    const warning = 'line crosses a flow group box and no corridor avoids it';
+
+    test('is reported as crossing so a stamp can be written', () => {
+        const plan = planRoutesSticky(cfg, [item], hints, new Set(['stuck']));
+        expect(plan.crossing).toEqual(['stuck']);
+    });
+
+    test('a settled arrow keeps its drawn line without being planned, and repeats its warning', () => {
+        const plan = planRoutesSticky(cfg, [item], hints, new Set(), new Map([['stuck', warning]]));
+        expect(plan.kept).toEqual(['stuck']);
+        expect(plan.crossing).toEqual([]);
+        expect(plan.plans[0]?.route?.points).toEqual(drawn.points);
+        expect(plan.plans[0]?.warning).toBe(warning);
+    });
+
+    test('naming it as changed plans it again even when settled', () => {
+        const plan = planRoutesSticky(cfg, [item], hints, new Set(['stuck']), new Map([['stuck', warning]]));
+        expect(plan.kept).toEqual([]);
+    });
+
+    test('without a stamp a crossing arrow is planned again every pass', () => {
+        const plan = planRoutesSticky(cfg, [item], hints);
+        expect(plan.kept).toEqual([]);
+    });
+});
