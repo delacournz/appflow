@@ -3,11 +3,11 @@
  *
  * Nothing is refitted or settled. Screens keep their local `col` / `row` / `layoutId` (they are relative to the group's grid),
  * so only the pixels move: member frames with their route text, label and badge, every subtree box and title, and every subtree
- * `layout` origin by the same delta. No group outside the subtree is touched or pushed. Only the arrows with an end in the subtree
- * are redrawn, and the board background grows to hold the new box.
+ * `layout` origin by the same delta. No group outside the subtree is touched or pushed. Only the arrows with an end in the subtree,
+ * and those whose line now runs through the group's new box, are redrawn, and the board background grows to hold the new box.
  */
 import { arrowScope, isGrouped, newDirty, resizeBoard, shiftScreen } from './board-ops';
-import { rectOf, rerouteBoards } from './flow';
+import { arrowsCrossing, rectOf, rerouteBoards } from './flow';
 import { groupContext, setGroupLayout, type LoadedGroup } from './flow-groups';
 import { ancestorsOf, familyIdsOf } from './group-tree';
 import { findOverlaps, resolveDelta, type Footprint } from './move-group-plan';
@@ -82,7 +82,8 @@ export const moveGroup: Handler = async (args) => {
     }
     await resizeBoard(board, screens, false, unionRect(subtree.flatMap((g) => footprintOf(g) ?? [])));
     const tally = newTally();
-    const reroute = tallyReroute(tally, await rerouteBoards([board], new Set(arrowIds)));
+    const passers = await arrowsCrossing(board, landing, new Set(arrowIds));
+    const reroute = tallyReroute(tally, await rerouteBoards([board], new Set([...arrowIds, ...passers])));
     const touched = buildTouched({ board, before, dirty, tally });
     return ok({ ...summary, reroute: { rerouted: reroute.rerouted ?? 0, errors: reroute.errors ?? [], warnings: reroute.warnings ?? [] }, touched: touchedJson(touched) });
 };

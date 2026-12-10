@@ -32,7 +32,7 @@ import { liftOutOfGroups } from './lift';
 import { isScreenGroupName } from './screen-group';
 import { fail, ok, str, bool, type Handler } from './types';
 import { leadRoute, startLabelAnchor, type Exit, type Pt, type Rect, type Route } from './route';
-import { clearLabel, labelObstacles, LABEL_PAD, separateLabels, titleTextRect, type GroupObstacle } from './route-avoid';
+import { clearLabel, labelObstacles, LABEL_PAD, screensCrossed, separateLabels, titleTextRect, type GroupObstacle } from './route-avoid';
 import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
 import { yielder } from './command-queue';
@@ -251,6 +251,18 @@ async function drawnHints(entries: readonly ArrowEntry[]): Promise<Map<string, D
         const parts = await partsOf(e.meta);
         const drawn = parts ? drawnRouteOf(parts) : null;
         if (drawn) out.set(e.group.id, drawn);
+    }
+    return out;
+}
+
+/** Arrow group ids (outside `skip`) whose drawn line now runs through one of `rects`: arrows a moved group landed on. */
+export async function arrowsCrossing(board: Board, rects: readonly Rect[], skip: ReadonlySet<string>): Promise<string[]> {
+    const out: string[] = [];
+    for (const e of listArrows(board)) {
+        if (skip.has(e.group.id)) continue;
+        const parts = await partsOf(e.meta);
+        const drawn = parts ? drawnRouteOf(parts) : null;
+        if (drawn && screensCrossed(drawn.points, rects) > 0) out.push(e.group.id);
     }
     return out;
 }
