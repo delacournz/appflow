@@ -134,7 +134,7 @@ async function finish(board: Board, screens: Screen[], stale: StaleFix[], moves:
     const tally = newTally();
     if (extras) applyExtras(board, extras);
     const moved = await applyMoves(board, screens, moves, grids, dirty.screens);
-    const first = await refitGroups(board, screens, { dirty });
+    const first = await refitGroups(board, screens, { dirty, staleArrowsOf: new Set(moved.map((m) => String(m.id))) });
     let size = await resizeBoard(board, screens, shrink, first.extent);
     let reroute = tallyReroute(tally, await rerouteBoards([board]));
     let fit = first;

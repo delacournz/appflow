@@ -442,7 +442,7 @@ const json = (v: unknown): JsonValue => v as JsonValue;
  * `dirty.screens`. Screens it shifts and groups it repaints are added to `dirty`. Without `dirty` every box is redrawn.
  * Existing `Flow group ·` wrappers are kept while they still hold the right boxes.
  */
-type RefitOpts = { releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty; baseline?: GroupPushPlan | null; pushCap?: PushCap };
+type RefitOpts = { /** Screens that moved since their arrows were drawn: those arrows still run from the old place, so no box wraps them yet (the settle refit after the reroute does). */ staleArrowsOf?: ReadonlySet<string>; releaseExtras?: boolean; bonus?: Bonus; pitchExtra?: { col: number; row: number }; dirty?: Dirty; baseline?: GroupPushPlan | null; pushCap?: PushCap };
 export const refitGroups = (board: Board, screens: Screen[], opts: RefitOpts = {}): Promise<RefitResult> => phase('refit', () => refitGroupsNow(board, screens, opts));
 async function refitGroupsNow(board: Board, screens: Screen[], opts: RefitOpts): Promise<RefitResult> {
     const groups = await loadGroups(board);
@@ -477,7 +477,7 @@ async function refitGroupsNow(board: Board, screens: Screen[], opts: RefitOpts):
         if (groups.length) {
             snapped = await regridBoard(board, groups, screens);
             for (const m of snapped) movedIds.add(m.id);
-            const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap);
+            const placed = await placeGroups(board, groups, screens, opts.baseline ?? dirty?.baseline, opts.pushCap, opts.staleArrowsOf);
             for (const id of placed.screenIds) movedIds.add(id);
             for (const r of placed.refused) opts.pushCap?.refused.set(r.id, r);
             for (const id of placed.groupIds) if (untouchedBefore.has(id)) pushed.add(id);
@@ -519,7 +519,7 @@ async function refitGroupsNow(board: Board, screens: Screen[], opts: RefitOpts):
     setPluginDataIfChanged(layer, BOARD_BACKUP_KEY, JSON.stringify({ meta: board.meta, name: board.node.name, rect: rectOf(board.node) }));
     for (const id of movedIds) dirty?.screens.add(id);
     await snapBadges(screens, dirty ? dirty.screens : null);
-    const { prints, fitted } = await measureBoxes(board, groups, screens);
+    const { prints, fitted } = await measureBoxes(board, groups, screens, opts.staleArrowsOf);
     const parentsFirst = orderParentsFirst(groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), g }))).map((x) => x.g);
 
     const emptyGroups: string[] = [];
@@ -609,14 +609,14 @@ async function refitGroupsNow(board: Board, screens: Screen[], opts: RefitOpts):
 type Measured = { prints: Map<string, Footprint>; fitted: Map<string, FittedBox> };
 
 /** Every screen's footprint, and every group's box fitted around its members, its internal arrows and its children. */
-async function measureBoxes(board: Board, groups: LoadedGroup[], screens: Screen[]): Promise<Measured> {
+async function measureBoxes(board: Board, groups: LoadedGroup[], screens: Screen[], staleArrowsOf: ReadonlySet<string> = new Set()): Promise<Measured> {
     const prints = new Map<string, Footprint>();
     const breathe = yielder(40);
     for (const s of screens) {
         prints.set(s.node.id, await footprintOf(s));
         await breathe();
     }
-    const arrowRects = await internalArrowsOf(board);
+    const arrowRects = await internalArrowsOf(board, staleArrowsOf);
     const inside = internalArrowRects(groups.map(recOf), arrowRects);
     const membersOf = (g: LoadedGroup): Rect[] => [
         ...g.meta.screenIds.flatMap((id) => {
@@ -684,7 +684,7 @@ function minus(a: { dx: number; dy: number }, base: { dx: number; dy: number } |
  * origin; a child group goes with its parent. With a `baseline` (the push the board needed before the change) only the part
  * beyond it is applied: an overlap that was already there is reported, not repaired. Returns the screens and groups that moved.
  */
-async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[], baseline?: GroupPushPlan | null, cap?: PushCap): Promise<{ screenIds: Set<string>; groupIds: Set<string>; refused: PushedGroup[] }> {
+async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[], baseline?: GroupPushPlan | null, cap?: PushCap, staleArrowsOf: ReadonlySet<string> = new Set()): Promise<{ screenIds: Set<string>; groupIds: Set<string>; refused: PushedGroup[] }> {
     const screenIds = new Set<string>();
     const groupIds = new Set<string>();
     const refused = new Map<string, PushedGroup>();
@@ -698,7 +698,7 @@ async function placeGroups(board: Board, groups: LoadedGroup[], screens: Screen[
     };
     const contents = new Map<string, Rect>();
     for (const s of screens) contents.set(s.node.id, (await footprintOf(s)).content);
-    const arrows = await internalArrowsOf(board);
+    const arrows = await internalArrowsOf(board, staleArrowsOf);
     const plan = planGroupPush(
         groups.map((g) => ({ id: g.id, ...(g.meta.parentId ? { parentId: g.meta.parentId } : {}), screenIds: g.meta.screenIds, ...(g.meta.layout ? { layout: g.meta.layout } : {}), metrics: metricsOf(g.meta.style) })),
         contents,
@@ -857,9 +857,10 @@ export function addPreviewTo(dirty: Dirty, preview: PushPreview, seedGroups: Rea
 }
 
 /** Each arrow's ends and the rects of its label and line, for boxes that must wrap arrows running inside them. */
-export async function internalArrowsOf(board: Board): Promise<{ from: string; to: string; rects: Rect[] }[]> {
+export async function internalArrowsOf(board: Board, staleFor: ReadonlySet<string> = new Set()): Promise<{ from: string; to: string; rects: Rect[] }[]> {
     const out: { from: string; to: string; rects: Rect[] }[] = [];
     for (const a of listArrows(board)) {
+        if (staleFor.has(a.meta.from) || staleFor.has(a.meta.to)) continue;
         const nodes = await Promise.all([sceneById(a.meta.labelId), sceneById(a.meta.vectorId)]);
         out.push({ from: a.meta.from, to: a.meta.to, rects: nodes.flatMap((n) => (n ? [rectOf(n)] : [])) });
     }
