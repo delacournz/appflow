@@ -1255,6 +1255,7 @@ ${logs.join(`
   var BOARD_KEY = "board";
   var SCREEN_KEY = "screen";
   var ARROW_KEY = "arrow";
+  var PLAN_KEY = "plan";
   var GROUP_KEY = "group";
   var GROUP_LAYER_KEY = "groups-layer";
   var STYLE_DEFAULTS = { strokeWeight: 12, padding: 160, titleFill: "#2C2C2C", titleColor: "#FFFFFF" };
@@ -2601,6 +2602,29 @@ ${logs.join(`
     });
   }
 
+  // plugin-src/chunked.ts
+  async function runTask(task, pacing) {
+    const now = pacing.now ?? Date.now;
+    let from = now();
+    for (;; ) {
+      const step = task.next();
+      if (step.done) {
+        pacing.chunk?.(now() - from);
+        return step.value;
+      }
+      if (!pacing.due())
+        continue;
+      pacing.chunk?.(now() - from);
+      try {
+        await pacing.pause();
+      } catch (error) {
+        task.return(undefined);
+        throw error;
+      }
+      from = now();
+    }
+  }
+
   // plugin-src/perf.ts
   var YIELD_AFTER_MS = 16;
 
@@ -2655,6 +2679,18 @@ ${logs.join(`
       cancelRequests.delete(ctx.id);
       throw new Cancelled(ctx.id);
     }
+  }
+  function noteMax(name, n) {
+    if (!active)
+      return;
+    active.counts.set(name, Math.max(active.counts.get(name) ?? 0, Math.round(n)));
+  }
+  function runPlanning(task) {
+    return runTask(task, {
+      due: () => !!active && now() - active.lastYield >= YIELD_AFTER_MS,
+      pause: checkpoint,
+      chunk: (ms) => noteMax("planMaxBlockMs", ms)
+    });
   }
   function nodeMemo(id) {
     return active?.nodes.get(id);
@@ -5784,20 +5820,25 @@ ${logs.join(`
   var CLEAR = 24;
   var RING = 120;
   var BEND = 60;
-  var FOREIGN_GROUP = 12;
+  var FOREIGN_GROUP = 40;
   var LEFT = 1.5;
+  var LEFT_IN_BOX = 6;
+  var CHUNK = 2048;
   var MAX_STATES = 1500000;
   var DX = [1, 0, -1, 0];
   var DY = [0, 1, 0, -1];
   var dirOf = (a, b) => b.x > a.x ? 0 : b.y > a.y ? 1 : b.x < a.x ? 2 : 3;
   var inside = (r, x, y) => x > r.x + 1 && x < r.x + r.width - 1 && y > r.y + 1 && y < r.y + r.height - 1;
   function uniqueSorted(values, required) {
-    const out = [...required];
-    for (const v of [...values].sort((a, b) => a - b)) {
-      if (!out.some((o) => Math.abs(o - v) < 4))
-        out.push(v);
+    const out = new Set(required);
+    let last = -Infinity;
+    for (const v of [...values].sort((x, y) => x - y)) {
+      if (v - last < 4 || required.some((o) => Math.abs(o - v) < 4))
+        continue;
+      out.add(v);
+      last = v;
     }
-    return [...new Set(out)].sort((a, b) => a - b);
+    return [...out].sort((x, y) => x - y);
   }
 
   class Heap {
@@ -5872,13 +5913,88 @@ ${logs.join(`
       left: leftRunsInBoxes(points, input.groups.map(groupRectOf))
     };
   }
-  function routeClearOfScreens(input) {
+  var badness = (v) => v.screens * 1e6 + v.groups * 1000 + v.left;
+  var MODES = [
+    { leftInBoxes: false, anyArrival: false },
+    { leftInBoxes: true, anyArrival: false },
+    { leftInBoxes: true, anyArrival: true }
+  ];
+  function firstFrom(sorted, v, strict) {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      const x = sorted[mid];
+      if (strict ? x > v : x >= v)
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    return lo;
+  }
+  function tabulate(xs, ys, obstacles, groupRects, own) {
+    const nx = xs.length;
+    const ny = ys.length;
+    const hBlocked = new Uint8Array((nx - 1) * ny);
+    const vBlocked = new Uint8Array(nx * (ny - 1));
+    const hBox = new Uint8Array((nx - 1) * ny);
+    const hCost = new Float32Array((nx - 1) * ny).fill(1);
+    const vCost = new Float32Array(nx * (ny - 1)).fill(1);
+    for (const r of obstacles) {
+      const cy0 = firstFrom(ys, r.y + 1, true);
+      const cy1 = firstFrom(ys, r.y + r.height - 1, false);
+      const cx0 = Math.max(0, firstFrom(xs, r.x + 1, true) - 1);
+      const cx1 = Math.min(nx - 2, firstFrom(xs, r.x + r.width - 1, false) - 1);
+      for (let cy = cy0;cy < cy1; cy++)
+        for (let cx = cx0;cx <= cx1; cx++)
+          hBlocked[cy * (nx - 1) + cx] = 1;
+      const vx0 = firstFrom(xs, r.x + 1, true);
+      const vx1 = firstFrom(xs, r.x + r.width - 1, false);
+      const vy0 = Math.max(0, firstFrom(ys, r.y + 1, true) - 1);
+      const vy1 = Math.min(ny - 2, firstFrom(ys, r.y + r.height - 1, false) - 1);
+      for (let cy = vy0;cy <= vy1; cy++)
+        for (let cx = vx0;cx < vx1; cx++)
+          vBlocked[cy * nx + cx] = 1;
+    }
+    groupRects.forEach((g, k) => {
+      const foreign = !own.has(k);
+      const cy0 = firstFrom(ys, g.y + 1, true);
+      const cy1 = firstFrom(ys, g.y + g.height - 1, false);
+      const cx0 = Math.max(0, firstFrom(xs, g.x + 1, true) - 1);
+      const cx1 = Math.min(nx - 2, firstFrom(xs, g.x + g.width - 1, false));
+      for (let cy = cy0;cy < cy1; cy++) {
+        for (let cx = cx0;cx <= cx1; cx++) {
+          const mid = (xs[cx] + xs[cx + 1]) / 2;
+          if (!(mid > g.x + 1 && mid < g.x + g.width - 1))
+            continue;
+          const at = cy * (nx - 1) + cx;
+          hBox[at] = 1;
+          if (foreign)
+            hCost[at] = FOREIGN_GROUP;
+        }
+      }
+      const vx0 = firstFrom(xs, g.x + 1, true);
+      const vx1 = firstFrom(xs, g.x + g.width - 1, false);
+      const vy0 = Math.max(0, firstFrom(ys, g.y + 1, true) - 1);
+      const vy1 = Math.min(ny - 2, firstFrom(ys, g.y + g.height - 1, false));
+      if (!foreign)
+        return;
+      for (let cy = vy0;cy <= vy1; cy++) {
+        const mid = (ys[cy] + ys[cy + 1]) / 2;
+        if (!(mid > g.y + 1 && mid < g.y + g.height - 1))
+          continue;
+        for (let cx = vx0;cx < vx1; cx++)
+          vCost[cy * nx + cx] = FOREIGN_GROUP;
+      }
+    });
+    return { xs, ys, hBlocked, vBlocked, hBox, hCost, vCost };
+  }
+  function* routeClearTask(input) {
     const { points, source, target, screens, groups, own } = input;
     if (points.length < 2)
       return null;
-    const except = [source, target];
     const before = routeViolations(points, input);
-    if (before.screens === 0)
+    if (before.screens === 0 && before.groups === 0)
       return null;
     const obstacles = screens.filter((s) => !same(s, source) && !same(s, target));
     const groupRects = groups.map(groupRectOf);
@@ -5897,110 +6013,146 @@ ${logs.join(`
     const ys = uniqueSorted([minY, maxY, ...[...obstacles, ...groupRects].flatMap((r) => [r.y - CLEAR, r.y + r.height + CLEAR])], [from.y, to.y]);
     const nx = xs.length;
     const ny = ys.length;
-    const xi = (x) => nearest2(xs, x);
-    const yi = (y) => nearest2(ys, y);
     if (nx * ny > MAX_STATES)
       return null;
-    const rowScreens = ys.map((y) => obstacles.filter((s) => y > s.y + 1 && y < s.y + s.height - 1));
-    const colScreens = xs.map((x) => obstacles.filter((s) => x > s.x + 1 && x < s.x + s.width - 1));
-    const startNode = yi(from.y) * nx + xi(from.x);
-    const goalNode = yi(to.y) * nx + xi(to.x);
-    const state = (node, d) => node * 4 + d;
-    const g = new Float64Array(nx * ny * 4).fill(Infinity);
-    const prev = new Int32Array(nx * ny * 4).fill(-1);
-    const heap = new Heap;
+    yield;
+    const grid = tabulate(xs, ys, obstacles, groupRects, own);
+    yield;
+    const startNode = nearest2(ys, from.y) * nx + nearest2(xs, from.x);
+    const goalNode = nearest2(ys, to.y) * nx + nearest2(xs, to.x);
+    if (!reachable(grid, nx, ny, startNode, goalNode))
+      return null;
+    yield;
+    const g = new Float64Array(nx * ny * 4);
+    const prev = new Int32Array(nx * ny * 4);
     const goalX = xs[goalNode % nx];
     const goalY = ys[Math.floor(goalNode / nx)];
     const h = (node) => Math.abs(xs[node % nx] - goalX) + Math.abs(ys[Math.floor(node / nx)] - goalY);
-    const s0 = state(startNode, lead);
-    g[s0] = 0;
-    heap.push(h(startNode), s0);
-    let opened = 0;
-    let found = -1;
-    while (heap.size) {
-      const s = heap.pop();
-      const node = s >> 2;
-      const d = s & 3;
-      const cost = g[s];
-      if (node === goalNode && d === tail) {
-        found = s;
-        break;
+    function* search(mode) {
+      g.fill(Infinity);
+      prev.fill(-1);
+      const heap = new Heap;
+      const s0 = startNode * 4 + lead;
+      g[s0] = 0;
+      heap.push(h(startNode), s0);
+      let opened = 0;
+      let found = -1;
+      while (heap.size) {
+        const s = heap.pop();
+        const node = s >> 2;
+        const d = s & 3;
+        const cost = g[s];
+        if (node === goalNode && (mode.anyArrival || d === tail)) {
+          found = s;
+          break;
+        }
+        if (++opened > MAX_STATES)
+          return null;
+        if (opened % CHUNK === 0)
+          yield;
+        const cx = node % nx;
+        const cy = (node - cx) / nx;
+        for (let nd = 0;nd < 4; nd = nd + 1) {
+          if (nd === (d + 2) % 4)
+            continue;
+          const ax = cx + DX[nd];
+          const ay = cy + DY[nd];
+          if (ax < 0 || ay < 0 || ax >= nx || ay >= ny)
+            continue;
+          let edge;
+          let weight;
+          if (nd === 0 || nd === 2) {
+            edge = cy * (nx - 1) + (nd === 0 ? cx : cx - 1);
+            if (grid.hBlocked[edge])
+              continue;
+            weight = grid.hCost[edge];
+            if (nd === 2) {
+              if (grid.hBox[edge]) {
+                if (!mode.leftInBoxes)
+                  continue;
+                weight = Math.max(weight, LEFT_IN_BOX);
+              } else
+                weight = Math.max(weight, LEFT);
+            }
+          } else {
+            edge = (nd === 1 ? cy : cy - 1) * nx + cx;
+            if (grid.vBlocked[edge])
+              continue;
+            weight = grid.vCost[edge];
+          }
+          const len = Math.abs(xs[ax] - xs[cx]) + Math.abs(ys[ay] - ys[cy]);
+          const next = cost + len * weight + (nd === d ? 0 : BEND);
+          const an = ay * nx + ax;
+          const ns = an * 4 + nd;
+          if (next < g[ns]) {
+            g[ns] = next;
+            prev[ns] = s;
+            heap.push(next + h(an), ns);
+          }
+        }
       }
-      if (++opened > MAX_STATES)
+      if (found < 0)
         return null;
-      const cx = node % nx;
-      const cy = Math.floor(node / nx);
-      for (const nd of [0, 1, 2, 3]) {
-        if (nd === (d + 2) % 4)
-          continue;
-        const ax = cx + DX[nd];
-        const ay = cy + DY[nd];
-        if (ax < 0 || ay < 0 || ax >= nx || ay >= ny)
-          continue;
-        const x0 = xs[cx];
-        const y0 = ys[cy];
-        const x1 = xs[ax];
-        const y1 = ys[ay];
-        const len = Math.abs(x1 - x0) + Math.abs(y1 - y0);
-        if (nd === 0 || nd === 2) {
-          const lo = Math.min(x0, x1);
-          const hi = Math.max(x0, x1);
-          if (rowScreens[cy].some((r) => hi > r.x + 1 && lo < r.x + r.width - 1))
-            continue;
-        } else {
-          const lo = Math.min(y0, y1);
-          const hi = Math.max(y0, y1);
-          if (colScreens[cx].some((r) => hi > r.y + 1 && lo < r.y + r.height - 1))
-            continue;
-        }
-        const midX = (x0 + x1) / 2;
-        const midY = (y0 + y1) / 2;
-        let weight = 1;
-        let inAny = false;
-        for (let k = 0;k < groupRects.length; k++) {
-          if (!inside(groupRects[k], midX, midY))
-            continue;
-          inAny = true;
-          if (!own.has(k))
-            weight = Math.max(weight, FOREIGN_GROUP);
-        }
-        if (nd === 2) {
-          if (inAny)
-            continue;
-          weight = Math.max(weight, LEFT);
-        }
-        const next = cost + len * weight + (nd === d ? 0 : BEND);
-        const ns = state(ay * nx + ax, nd);
-        if (next < g[ns]) {
-          g[ns] = next;
-          prev[ns] = s;
-          heap.push(next + h(ay * nx + ax), ns);
-        }
+      const path = [];
+      for (let s = found;s >= 0; s = prev[s]) {
+        const node = s >> 2;
+        path.push({ x: xs[node % nx], y: ys[Math.floor(node / nx)] });
       }
+      path.reverse();
+      const merged = [];
+      for (const p of [...points.slice(0, startAt), ...path]) {
+        const last = merged[merged.length - 1];
+        if (last && last.x === p.x && last.y === p.y)
+          continue;
+        merged.push(p);
+      }
+      return merged.filter((p, i) => {
+        const a = merged[i - 1];
+        const b = merged[i + 1];
+        return !(a && b && (a.x === p.x && p.x === b.x || a.y === p.y && p.y === b.y));
+      });
     }
-    if (found < 0)
-      return null;
-    const path = [];
-    for (let s = found;s >= 0; s = prev[s]) {
-      const node = s >> 2;
-      path.push({ x: xs[node % nx], y: ys[Math.floor(node / nx)] });
-    }
-    path.reverse();
-    const merged = [];
-    for (const p of [...points.slice(0, startAt), ...path]) {
-      const last = merged[merged.length - 1];
-      if (last && last.x === p.x && last.y === p.y)
+    for (const mode of MODES) {
+      const out = yield* search(mode);
+      if (!out || out.length < 2)
         continue;
-      merged.push(p);
+      const after = routeViolations(out, input);
+      const better = before.screens > 0 ? badness(after) < badness(before) : after.screens === 0 && after.groups < before.groups;
+      if (better)
+        return out;
     }
-    const out = merged.filter((p, i) => {
-      const a = merged[i - 1];
-      const b = merged[i + 1];
-      return !(a && b && (a.x === p.x && p.x === b.x || a.y === p.y && p.y === b.y));
-    });
-    const after = routeViolations(out, input);
-    const worse = after.screens > before.screens || after.screens === before.screens && after.groups + after.left >= before.groups + before.left;
-    return worse ? null : out;
+    return null;
+  }
+  function reachable(grid, nx, ny, start, goal) {
+    if (start === goal)
+      return true;
+    const seen = new Uint8Array(nx * ny);
+    const queue = new Int32Array(nx * ny);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    seen[start] = 1;
+    while (head < tail) {
+      const node = queue[head++];
+      const cx = node % nx;
+      const cy = (node - cx) / nx;
+      const visit = (to, blocked) => {
+        if (blocked || seen[to])
+          return false;
+        seen[to] = 1;
+        queue[tail++] = to;
+        return to === goal;
+      };
+      if (cx + 1 < nx && visit(node + 1, grid.hBlocked[cy * (nx - 1) + cx]))
+        return true;
+      if (cx > 0 && visit(node - 1, grid.hBlocked[cy * (nx - 1) + cx - 1]))
+        return true;
+      if (cy + 1 < ny && visit(node + nx, grid.vBlocked[cy * nx + cx]))
+        return true;
+      if (cy > 0 && visit(node - nx, grid.vBlocked[(cy - 1) * nx + cx]))
+        return true;
+    }
+    return false;
   }
   function nearest2(sorted, v) {
     let lo = 0;
@@ -6022,7 +6174,7 @@ ${logs.join(`
   var NEAR_LANE = 100;
   var NEAR_EDGE = 24;
   var MAX_NUDGE = 8;
-  function planRoutes(cfg, items) {
+  function* planRoutesTask(cfg, items) {
     const { gutter, limits } = cfg;
     const edges = (cfg.boxes ?? []).flatMap(boxEdges);
     const groupList = cfg.groups ?? [];
@@ -6139,14 +6291,24 @@ ${logs.join(`
         return routeViaGap(source, target, trigger, gutter, 0, { laneX: target.x - NEAR_EDGE - (lane - NEAR_LANE) * LANE_STEP, kind: r.kind, backwards: r.backwards });
       };
     });
-    joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter, grp);
-    detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
-    const groupWarnings = detourAroundGroups(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
-    clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter, grp);
-    const warnings = titles.length ? shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map;
-    separateLines(final, builders, titles, edges, grp);
+    yield;
+    yield* joinTargets(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, gutter, grp);
+    yield* detourAroundScreens(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    const groupWarnings = yield* detourAroundGroups(final, items, cfg.screens ?? [], cfg.rowGap ?? 260, titles, edges, builders, grp);
+    yield* clearGapRuns(final, items, cfg.screens ?? [], titles, edges, builders, gutter, grp);
+    yield;
+    const warnings = titles.length ? yield* shiftOffTitles(final, items, titles, gutter, edges, builders, grp) : new Map;
+    yield;
+    yield* separateLines(final, builders, titles, edges, grp);
+    yield;
     forkStarts(final, items, grp);
-    repairCrossings(final, items, cfg.screens ?? [], grp);
+    yield;
+    yield* repairCrossings(final, items, cfg.screens ?? [], grp);
+    for (const [i, text] of groupWarnings) {
+      const r = final[i];
+      if (r.ok && text.includes("flow group box") && groupsCrossed(r.points, grp.groups, grp.owns[i]) === 0)
+        groupWarnings.delete(i);
+    }
     const screenWarnings = crossingWarnings(final, items, cfg.screens ?? [], groupWarnings);
     return items.map((it, i) => {
       const r = final[i];
@@ -6156,17 +6318,18 @@ ${logs.join(`
       return { id: it.id, route: { ...r, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...warning ? { warning } : {} };
     });
   }
-  function repairCrossings(routes, items, screens, grp) {
+  function* repairCrossings(routes, items, screens, grp) {
     if (!screens.length)
       return;
-    routes.forEach((r, i) => {
+    for (const [i, r] of routes.entries()) {
       if (!r.ok)
-        return;
+        continue;
       const { source, target } = items[i].ends;
-      const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: grp.groups, own: grp.owns[i] ?? new Set });
+      const points = yield* routeClearTask({ points: r.points, source, target, screens, groups: grp.groups, own: grp.owns[i] ?? new Set });
       if (points)
-        routes[i] = { ...r, points };
-    });
+        routes[i] = withPoints(r, points);
+      yield;
+    }
   }
   function crossingWarnings(routes, items, screens, already) {
     const out = new Map;
@@ -6279,53 +6442,56 @@ ${logs.join(`
     const [a, b] = r.points;
     return { x: a.x, y0: Math.min(a.y, b.y), y1: Math.max(a.y, b.y) };
   }
-  function shiftOffTitles(routes, items, titles, gutter, edges, builders, grp) {
+  function* shiftOffTitles(routes, items, titles, gutter, edges, builders, grp) {
     const warnings = new Map;
     const crossings = (i, pts) => grp.groups.length ? groupsCrossed(pts, grp.groups, grp.owns[i]) : 0;
     const crosses = (x, y0, y1, t) => x > t.x - TITLE_MARGIN && x < t.x + t.width + TITLE_MARGIN && overlap1d(y0, y1, t.y, t.y + t.height);
-    routes.forEach((r, i) => {
-      const leg = verticalLeg(r);
-      if (!leg || !r.ok)
-        return;
-      if (!titles.some((t) => crosses(leg.x, leg.y0, leg.y1, t)))
-        return;
-      const { source, target, trigger } = items[i].ends;
-      const lo = Math.max(source.x, target.x) + EDGE_MARGIN;
-      const hi = Math.min(source.x + source.width, target.x + target.width) - EDGE_MARGIN;
-      const free = (x) => x >= lo && x <= hi && !titles.some((t) => crosses(x, leg.y0, leg.y1, t)) && !routes.some((o, j) => {
-        const ol = j === i ? null : verticalLeg(o);
-        return !!ol && overlap1d(leg.y0, leg.y1, ol.y0, ol.y1) && Math.abs(ol.x - x) < LANE_STEP;
-      });
-      const cands = titles.flatMap((t) => [t.x - TITLE_MARGIN, t.x + t.width + TITLE_MARGIN]).filter((x) => free(x) && crossings(i, r.points.map((p) => ({ ...p, x }))) <= crossings(i, r.points));
-      if (!cands.length) {
-        for (let k = 0;k <= MAX_NUDGE; k++) {
-          const dx = k === 0 ? 0 : (k % 2 === 1 ? 1 : -1) * Math.ceil(k / 2) * LANE_STEP;
-          const side = routeViaGap(source, target, trigger, gutter, 0, { dx });
-          if (side.ok && titleHitCount(side.points, titles) === 0 && !laneConflicts(side.points, edges) && crossings(i, side.points) <= crossings(i, r.points)) {
-            routes[i] = side;
-            builders[i] = (lane) => routeViaGap(source, target, trigger, gutter, lane, { dx });
-            return;
+    next:
+      for (const [i, r] of routes.entries()) {
+        yield;
+        const leg = verticalLeg(r);
+        if (!leg || !r.ok)
+          continue;
+        if (!titles.some((t) => crosses(leg.x, leg.y0, leg.y1, t)))
+          continue;
+        const { source, target, trigger } = items[i].ends;
+        const lo = Math.max(source.x, target.x) + EDGE_MARGIN;
+        const hi = Math.min(source.x + source.width, target.x + target.width) - EDGE_MARGIN;
+        const free = (x) => x >= lo && x <= hi && !titles.some((t) => crosses(x, leg.y0, leg.y1, t)) && !routes.some((o, j) => {
+          const ol = j === i ? null : verticalLeg(o);
+          return !!ol && overlap1d(leg.y0, leg.y1, ol.y0, ol.y1) && Math.abs(ol.x - x) < LANE_STEP;
+        });
+        const cands = titles.flatMap((t) => [t.x - TITLE_MARGIN, t.x + t.width + TITLE_MARGIN]).filter((x) => free(x) && crossings(i, r.points.map((p) => ({ ...p, x }))) <= crossings(i, r.points));
+        if (!cands.length) {
+          for (let k = 0;k <= MAX_NUDGE; k++) {
+            const dx = k === 0 ? 0 : (k % 2 === 1 ? 1 : -1) * Math.ceil(k / 2) * LANE_STEP;
+            const side = routeViaGap(source, target, trigger, gutter, 0, { dx });
+            if (side.ok && titleHitCount(side.points, titles) === 0 && !laneConflicts(side.points, edges) && crossings(i, side.points) <= crossings(i, r.points)) {
+              routes[i] = side;
+              builders[i] = (lane) => routeViaGap(source, target, trigger, gutter, lane, { dx });
+              continue next;
+            }
           }
+          warnings.set(i, `line crosses a group title's text and no lane within both screens avoids it`);
+          continue;
         }
-        warnings.set(i, `line crosses a group title's text and no lane within both screens avoids it`);
-        return;
+        const x = cands.reduce((best, c) => Math.abs(c - leg.x) < Math.abs(best - leg.x) ? c : best);
+        routes[i] = { ...r, points: r.points.map((p) => ({ ...p, x })), dot: { ...r.dot, x }, labelAnchor: { ...r.labelAnchor, x } };
       }
-      const x = cands.reduce((best, c) => Math.abs(c - leg.x) < Math.abs(best - leg.x) ? c : best);
-      routes[i] = { ...r, points: r.points.map((p) => ({ ...p, x })), dot: { ...r.dot, x }, labelAnchor: { ...r.labelAnchor, x } };
-    });
     return warnings;
   }
-  function separateLines(routes, builders, titles, edges, grp) {
+  function* separateLines(routes, builders, titles, edges, grp) {
     const cost = (i, pts) => lineCost(pts, { screens: [], except: [], titles, edges, ...groupTerms(grp, i) }, othersOf(routes, i));
     for (let pass = 0;pass < 3; pass++) {
       let moved = false;
-      routes.forEach((r, i) => {
+      for (const [i, r] of routes.entries()) {
+        yield;
         const build = builders[i];
         if (!r.ok || !build)
-          return;
+          continue;
         const current = cost(i, r.points);
         if (current < 1)
-          return;
+          continue;
         let best = null;
         for (const lane of [...Array.from({ length: MAX_NUDGE + 1 }, (_, n) => n), ...Array.from({ length: 5 }, (_, n) => NEAR_LANE + n)]) {
           const cand = build(lane);
@@ -6341,7 +6507,7 @@ ${logs.join(`
           routes[i] = best.route;
           moved = true;
         }
-      });
+      }
       if (!moved)
         break;
     }
@@ -6431,17 +6597,18 @@ ${logs.join(`
     const hi = target.y + target.height + rowGap - 8;
     return bands.filter((y) => y >= lo && y <= hi);
   }
-  function detourAroundScreens(routes, items, screens, rowGap, titles, edges, builders, grp) {
+  function* detourAroundScreens(routes, items, screens, rowGap, titles, edges, builders, grp) {
     if (!screens.length)
       return;
-    routes.forEach((r, i) => {
+    for (const [i, r] of routes.entries()) {
+      yield;
       if (!r.ok)
-        return;
+        continue;
       const { source, target, trigger } = items[i].ends;
       if (target.x < source.x + source.width)
-        return;
+        continue;
       if (screensCrossed(r.points, screens, [source, target]) === 0)
-        return;
+        continue;
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
       const cost = (pts) => lineCost(pts, terms, othersOf(routes, i));
       const bands = detourBands(target, rowGap);
@@ -6456,10 +6623,10 @@ ${logs.join(`
       }
       const chosen = best;
       if (!chosen || chosen.c >= cost(r.points))
-        return;
+        continue;
       routes[i] = chosen.route;
       builders[i] = (lane) => routeViaBand(source, target, trigger, chosen.y, lane);
-    });
+    }
   }
   var CORRIDOR_POOL = 64;
   var CORRIDOR_LANES = 5;
@@ -6475,7 +6642,7 @@ ${logs.join(`
     { x: o.dropX, y: ey },
     { x: targetX, y: ey }
   ];
-  function searchCorridors(q) {
+  function* searchCorridors(q) {
     const { source, target, trigger, groups, own } = q;
     const rects = groups.map(groupRectOf);
     const foreign = rects.filter((_, i) => !own.has(i));
@@ -6490,8 +6657,9 @@ ${logs.join(`
     const nearest = (xs, to, n) => [...xs].sort((a, b) => Math.abs(a - to) - Math.abs(b - to)).slice(0, n);
     const reach = (y, fromX) => foreign.reduce((lim, r) => y > r.y + 1 && y < r.y + r.height - 1 && r.x + r.width - 1 > fromX ? Math.min(lim, r.x + 1) : lim, Infinity);
     const found = { best: null, scored: 0 };
-    const consider = (rows) => {
+    const consider = function* (rows) {
       for (const row of [...rows].sort((a, b) => a.d - b.d).slice(0, CORRIDOR_POOL)) {
+        yield;
         const route = q.build(row.opts);
         const c = q.score(route.points);
         found.scored++;
@@ -6554,14 +6722,14 @@ ${logs.join(`
               }
             }
           }
-          consider(rows);
+          yield* consider(rows);
         }
       }
       if (found.best && found.best.c < 1)
         break;
     }
     if (found.best)
-      return refineCorridor(q, found.best);
+      return yield* refineCorridor(q, found.best);
     const x1 = source.x + source.width + FAN_EDGE;
     const counted = [];
     for (const bandY of nearest(cand.bands, midY, 8)) {
@@ -6573,11 +6741,11 @@ ${logs.join(`
     const fewest = Math.min(...counted.map((r) => r.n));
     if (!Number.isFinite(fewest))
       return null;
-    consider(counted.filter((r) => r.n === fewest));
-    return found.best ? refineCorridor(q, found.best) : null;
+    yield* consider(counted.filter((r) => r.n === fewest));
+    return found.best ? yield* refineCorridor(q, found.best) : null;
   }
   var REFINE_STEPS = 4;
-  function refineCorridor(q, pick) {
+  function* refineCorridor(q, pick) {
     if (pick.c < 1)
       return pick;
     const maxDrop = q.maxDrop ?? q.target.x;
@@ -6587,6 +6755,7 @@ ${logs.join(`
       const x1 = q.source.x + q.source.width + FAN_EDGE + lane * LANE_STEP;
       for (let db = -REFINE_STEPS;db <= REFINE_STEPS && best.c >= 1; db++) {
         for (let dd = -REFINE_STEPS;dd <= REFINE_STEPS && best.c >= 1; dd++) {
+          yield;
           const opts = { ...pick.opts, lane, bandY: pick.opts.bandY + db * LANE_STEP, dropX: pick.opts.dropX + dd * LANE_STEP };
           if (opts.dropX <= x1 || opts.dropX >= maxDrop || entryX !== undefined && opts.dropX >= entryX)
             continue;
@@ -6610,47 +6779,49 @@ ${logs.join(`
     });
     return n;
   }
-  function detourAroundGroups(routes, items, screens, rowGap, titles, edges, builders, grp) {
+  function* detourAroundGroups(routes, items, screens, rowGap, titles, edges, builders, grp) {
     const warnings = new Map;
     if (!grp.groups.length)
       return warnings;
-    routes.forEach((r, i) => {
+    for (const [i, r] of routes.entries()) {
+      yield;
       if (!r.ok)
-        return;
+        continue;
       const { source, target, trigger } = items[i].ends;
       const own = grp.owns[i];
       if (groupsCrossed(r.points, grp.groups, own) === 0)
-        return;
+        continue;
       if (target.x < right4(source))
-        return;
+        continue;
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
       const cost = (pts) => lineCost(pts, terms, othersOf(routes, i)) + CROWD_BLOCK * crowdedPartners(pts, routes, i);
-      const found = searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, edges: grp.groups.flatMap((g) => boxEdges(g.box)), score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
+      const found = yield* searchCorridors({ source, target, trigger, groups: grp.groups, own, screens, rowGap, edges: grp.groups.flatMap((g) => boxEdges(g.box)), score: cost, build: (o) => routeViaCorridor(source, target, trigger, o) });
       if (found && found.c < cost(r.points)) {
         routes[i] = found.route;
         builders[i] = (lane) => lane < NEAR_LANE ? routeViaCorridor(source, target, trigger, { ...found.opts, lane }) : { ok: false, error: "no near-column lane" };
       }
       const kept = routes[i];
       if (!kept.ok)
-        return;
+        continue;
       if (groupsCrossed(kept.points, grp.groups, own) > 0)
         warnings.set(i, "line crosses a flow group box and no corridor avoids it");
       else if (screensCrossed(kept.points, screens, [source, target]) > 0)
         warnings.set(i, "line crosses a screen and no corridor avoids it");
-    });
+    }
     return warnings;
   }
   var GAP_RUN_STEPS = 48;
   var GAP_KINDS = new Set(["around", "backwards", "below"]);
-  function clearGapRuns(routes, items, screens, titles, edges, builders, gutter, grp) {
+  function* clearGapRuns(routes, items, screens, titles, edges, builders, gutter, grp) {
     if (!screens.length)
       return;
-    routes.forEach((r, i) => {
+    for (const [i, r] of routes.entries()) {
+      yield;
       if (!r.ok || !GAP_KINDS.has(r.kind))
-        return;
+        continue;
       const { source, target, trigger } = items[i].ends;
       if (screensCrossed(r.points, screens, [source, target]) === 0)
-        return;
+        continue;
       const kind = r.kind === "backwards" ? "backwards" : "around";
       const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
       const cost = (pts) => lineCost(pts, terms, othersOf(routes, i));
@@ -6665,12 +6836,12 @@ ${logs.join(`
       }
       const chosen = best;
       if (!chosen || chosen.c >= cost(r.points))
-        return;
+        continue;
       routes[i] = chosen.route;
       builders[i] = (lane) => lane < NEAR_LANE ? routeViaGap(source, target, trigger, gutter, lane, { gapY: chosen.gapY, kind, backwards: r.backwards }) : { ok: false, error: "no near-column lane" };
-    });
+    }
   }
-  function joinPass(order, routes, items, screens, rowGap, titles, edges, builders, gutter, grp, repair = false) {
+  function* joinPass(order, routes, items, screens, rowGap, titles, edges, builders, gutter, grp, repair = false) {
     const groups = new Map;
     items.forEach((it, i) => {
       const r = routes[i];
@@ -6703,6 +6874,7 @@ ${logs.join(`
         const trial = new Map;
         let total = 0;
         for (const i of ordered) {
+          yield;
           const { source, trigger } = items[i].ends;
           const terms = { screens, except: [source, target], titles, edges, ...groupTerms(grp, i) };
           const cost = (pts) => {
@@ -6721,6 +6893,7 @@ ${logs.join(`
           let pick = { route: plain, c: cost(plain.points) };
           if (pick.c >= 1 && around) {
             for (let lane = 1;lane <= 4 && pick.c >= 1; lane++) {
+              yield;
               const cand = routeViaGap(source, target, trigger, gutter, lane, { laneX: trunkX, shared: true, ...relation(source, target) === "left" ? { kind: "backwards", backwards: true } : {} });
               const c = cost(cand.points);
               if (c < pick.c)
@@ -6730,6 +6903,7 @@ ${logs.join(`
           if (pick.c >= SCREEN_COST && !around) {
             for (let lane = 0;lane <= 4; lane++) {
               for (const y of bandsFor(target, rowGap)) {
+                yield;
                 const cand = routeJoin(source, target, trigger, trunkX, y, lane);
                 const c = cost(cand.points);
                 if (c < pick.c)
@@ -6740,7 +6914,7 @@ ${logs.join(`
             }
           }
           if (grp.groups.length && pick.c >= GROUP_COST && relation(source, target) === "right") {
-            const found = searchCorridors({
+            const found = yield* searchCorridors({
               source,
               target,
               trigger,
@@ -6774,11 +6948,11 @@ ${logs.join(`
     }
     return { total: grand, members: done };
   }
-  function joinTargets(routes, items, screens, rowGap, titles, edges, builders, gutter, grp) {
+  function* joinTargets(routes, items, screens, rowGap, titles, edges, builders, gutter, grp) {
     const lower = routes.slice();
     const upper = routes.slice();
-    const a = joinPass("lower", lower, items, screens, rowGap, titles, edges, builders, gutter, grp);
-    const b = joinPass("upper", upper, items, screens, rowGap, titles, edges, builders, gutter, grp);
+    const a = yield* joinPass("lower", lower, items, screens, rowGap, titles, edges, builders, gutter, grp);
+    const b = yield* joinPass("upper", upper, items, screens, rowGap, titles, edges, builders, gutter, grp);
     const best = b.total < a.total ? { routes: upper, ...b } : { routes: lower, ...a };
     for (const i of best.members) {
       routes[i] = best.routes[i];
@@ -6786,18 +6960,47 @@ ${logs.join(`
     }
     for (let pass = 0;pass < 2; pass++) {
       const before = routes.slice();
-      const r = joinPass("lower", routes, items, screens, rowGap, titles, edges, builders, gutter, grp, true);
+      const r = yield* joinPass("lower", routes, items, screens, rowGap, titles, edges, builders, gutter, grp, true);
       if (r.total === 0 || routes.every((x, i) => x === before[i]))
         break;
     }
+  }
+  function withPoints(route, points) {
+    const { lead: _lead, trunkFrom: _trunk, ...rest } = route;
+    const a = points[0];
+    const b = points[1] ?? a;
+    return { ...rest, points, labelAnchor: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+  }
+  function staleWarningsDropped(warning, points, ends, screens, groups, own) {
+    const keep = warning.split("; ").filter((part) => {
+      if (part.includes("flow group box"))
+        return groups.length > 0 && groupsCrossed(points, groups, own) > 0;
+      if (part.includes("crosses a screen"))
+        return screensCrossed(points, screens, [ends.source, ends.target]) > 0;
+      return true;
+    });
+    return keep.length ? keep.join("; ") : undefined;
+  }
+  function crossingIds(cfg, items, plans, skip = []) {
+    const screens = cfg.screens ?? [];
+    const groups = cfg.groups ?? [];
+    return items.flatMap((it, i) => {
+      const route = plans[i]?.route;
+      if (!route || skip[i])
+        return [];
+      const own = ownGroups(it.ends.source, it.ends.target, groups);
+      return screensCrossed(route.points, screens, [it.ends.source, it.ends.target]) > 0 || groups.length > 0 && groupsCrossed(route.points, groups, own) > 0 ? [it.id] : [];
+    });
   }
   var round2 = (n) => Math.round(n * 100) / 100;
   var ENDPOINT_SLACK = 5 * LANE_STEP;
   var atEnd = (drawn, planned, slackY) => Math.abs(drawn.x - planned.x) <= SAME_TOLERANCE && Math.abs(drawn.y - planned.y) <= slackY;
   var runsLeft = (pts) => pts.some((p, i) => i > 0 && p.x < pts[i - 1].x - SAME_TOLERANCE);
-  function planRoutesSticky(cfg, items, hints, changed = new Set) {
-    if (!hints.size)
-      return { plans: planRoutes(cfg, items), rippled: [], kept: [] };
+  function* planRoutesStickyTask(cfg, items, hints, changed = new Set, settled = new Map) {
+    if (!hints.size) {
+      const plans = yield* planRoutesTask(cfg, items);
+      return { plans, rippled: [], kept: [], crossing: crossingIds(cfg, items, plans) };
+    }
     const screens = cfg.screens ?? [];
     const groupList = cfg.groups ?? [];
     const titles = cfg.titles ?? [];
@@ -6817,6 +7020,8 @@ ${logs.join(`
       const p = plain[i];
       if (!h || !p || !p.ok || changed.has(it.id) || h.points.length < 2)
         return false;
+      if (settled.has(it.id))
+        return true;
       const startSlack = it.ends.trigger ? SAME_TOLERANCE : ENDPOINT_SLACK;
       if (!atEnd(h.points[0], p.points[0], startSlack) || !atEnd(h.points[h.points.length - 1], p.points[p.points.length - 1], ENDPOINT_SLACK) || !atEnd(h.dot, p.dot, startSlack))
         return false;
@@ -6827,12 +7032,14 @@ ${logs.join(`
       return !groupList.length || groupsCrossed(h.points, groupList, grp.owns[i] ?? new Set) === 0;
     });
     const loose = items.flatMap((_, i) => fixed[i] ? [] : [i]);
-    const planned = planRoutes({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
+    const planned = yield* planRoutesTask({ ...cfg, limits: loose.map((i) => cfg.limits[i]) }, loose.map((i) => at(items, i)));
     const fresh = items.map((it, i) => {
       const h = drawn[i];
       const p = plain[i];
-      if (fixed[i] && h && p && p.ok)
-        return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null };
+      if (fixed[i] && h && p && p.ok) {
+        const warning = settled.get(it.id);
+        return { id: it.id, route: { ...p, points: h.points, dot: h.dot, edge: it.ends.source.x + it.ends.source.width, bottomEdge: it.ends.source.y + it.ends.source.height }, error: null, ...warning ? { warning } : {} };
+      }
       return at(planned, loose.indexOf(i));
     });
     const terms = (i) => ({ screens, except: [at(items, i).ends.source, at(items, i).ends.target], titles, edges, ...groupTerms(grp, i) });
@@ -6840,6 +7047,7 @@ ${logs.join(`
     const chosen = items.map((_, i) => fixed[i] ? at(fresh, i).route : null);
     const placedOthers = (i) => chosen.flatMap((r, j) => r && j !== i ? [{ route: r }] : []);
     for (const i of loose) {
+      yield;
       const f = at(fresh, i).route;
       if (!f)
         continue;
@@ -6868,15 +7076,70 @@ ${logs.join(`
       if (!r)
         continue;
       const { source, target } = at(items, i).ends;
-      const points = routeClearOfScreens({ points: r.points, source, target, screens, groups: groupList, own: grp.owns[i] ?? new Set });
+      if (r === at(fresh, i).route)
+        continue;
+      const points = yield* routeClearTask({ points: r.points, source, target, screens, groups: groupList, own: grp.owns[i] ?? new Set });
       if (points)
-        chosen[i] = { ...r, points };
+        chosen[i] = withPoints(r, points);
     }
     const plans = fresh.map((p, i) => {
       const r = chosen[i];
-      return r ? { ...p, route: r } : p;
+      if (!r)
+        return p;
+      const warning = p.warning === undefined || fixed[i] ? p.warning : staleWarningsDropped(p.warning, r.points, at(items, i).ends, screens, groupList, grp.owns[i] ?? new Set);
+      const { warning: _old, ...rest } = p;
+      return { ...rest, route: r, ...warning ? { warning } : {} };
     });
-    return { plans, rippled: [], kept: items.flatMap((it, i) => fixed[i] ? [it.id] : []) };
+    return { plans, rippled: [], kept: items.flatMap((it, i) => fixed[i] ? [it.id] : []), crossing: crossingIds(cfg, items, plans, fixed) };
+  }
+
+  // plugin-src/plan-stamp.ts
+  function hash(text) {
+    let a = 2166136261;
+    let b = 16777619 ^ text.length;
+    for (let i = 0;i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      a = Math.imul(a ^ c, 16777619) >>> 0;
+      b = Math.imul(b + c + (b >>> 13), 2246822507) >>> 0;
+    }
+    return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+  }
+  var n1 = (n) => Math.round(n * 10) / 10;
+  var rectText = (r) => `${n1(r.x)},${n1(r.y)},${n1(r.width)},${n1(r.height)}`;
+  var ptText = (p) => `${n1(p.x)},${n1(p.y)}`;
+  function boardFingerprint(inputs) {
+    const parts = [
+      `g${n1(inputs.gutter)}r${n1(inputs.rowGap)}`,
+      ...inputs.screens.map(rectText),
+      "|",
+      ...inputs.groups.map((g) => `${rectText(g.box)}/${rectText(g.title)}`),
+      "|",
+      ...(inputs.boxes ?? []).map((b) => `${rectText(b)}w${b.strokeWeight ?? ""}`),
+      "|",
+      ...(inputs.titles ?? []).map(rectText)
+    ];
+    return hash(parts.join(";"));
+  }
+  function stampKey(board, ends, limit, points, dot) {
+    const trigger = ends.trigger ? rectText(ends.trigger) : ends.triggerMissing ? "gone" : "-";
+    const text = [board, rectText(ends.source), rectText(ends.target), trigger, ends.exit, limit === undefined ? "-" : n1(limit), points.map(ptText).join(" "), ptText(dot)].join("#");
+    return hash(text);
+  }
+  var stampJson = (stamp) => JSON.stringify(stamp);
+  function parseStamp(raw) {
+    if (!raw)
+      return null;
+    try {
+      const v = JSON.parse(raw);
+      if (typeof v !== "object" || v === null)
+        return null;
+      const o = v;
+      if (o.v !== 1 || typeof o.key !== "string")
+        return null;
+      return { v: 1, key: o.key, ...typeof o.warning === "string" && o.warning ? { warning: o.warning } : {} };
+    } catch {
+      return null;
+    }
   }
 
   // plugin-src/flow.ts
@@ -7045,8 +7308,38 @@ ${logs.join(`
     const trig = meta.trigger ? await sceneById(meta.trigger) : null;
     return { source: rectOf(from), target: rectOf(to), trigger: trig ? rectOf(trig) : null, triggerMissing: !!meta.trigger && !trig, exit: meta.exit ?? "side" };
   }
-  function planRoutes2(meta, items, groups = [], screens = [], hints = new Map, changed = new Set) {
-    return planRoutesSticky({ gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) }, items, hints, changed);
+  function planConfigOf(meta, items, groups, screens) {
+    return { gutter: gutterOf(meta), screens, rowGap: meta.rowHeight - meta.screenH, limits: items.map((it) => labelLimitOf(meta, it.ends)), boxes: groups.map((g) => ({ ...g.box, ...g.strokeWeight ? { strokeWeight: g.strokeWeight } : {} })), titles: groups.flatMap((g) => titleTextRect(g) ?? []), groups: groups.map((g) => ({ box: g.box, title: g.title })) };
+  }
+  function planRoutes(meta, items, groups = [], screens = [], hints = new Map, changed = new Set, settled = new Map) {
+    return runPlanning(planRoutesStickyTask(planConfigOf(meta, items, groups, screens), items, hints, changed, settled));
+  }
+  var BOARD_LINE_PAD = 24;
+  async function growBoardToHold(board, points) {
+    const bg = board.node;
+    if (!("resize" in bg) || !points.length)
+      return false;
+    const have = rectOf(bg);
+    const minX = Math.min(...points.map((p) => p.x));
+    const minY = Math.min(...points.map((p) => p.y));
+    const maxX = Math.max(...points.map((p) => p.x));
+    const maxY = Math.max(...points.map((p) => p.y));
+    if (minX >= have.x && minY >= have.y && maxX <= have.x + have.width && maxY <= have.y + have.height)
+      return false;
+    const grown = growBounds(have, [{ x: minX, y: minY, width: maxX - minX, height: maxY - minY }], BOARD_LINE_PAD);
+    const [dx, dy] = [grown.x - have.x, grown.y - have.y];
+    noteWrite();
+    if (dx !== 0 || dy !== 0) {
+      bg.x += dx;
+      bg.y += dy;
+      const heading = board.meta.headingId ? await sceneById(board.meta.headingId) : null;
+      if (heading) {
+        heading.x += dx;
+        heading.y += dy;
+      }
+    }
+    bg.resize(grown.width, grown.height);
+    return true;
   }
   async function drawnHints(entries) {
     const out = new Map;
@@ -7355,7 +7648,7 @@ ${logs.join(`
     const others = (await orderedEntries(existing.filter((a) => a !== match))).flatMap((o) => o.ends ? [{ id: o.entry.group.id, ends: o.ends }] : []);
     const groups = await obstaclesOf(board);
     const hints = await drawnHints(existing.filter((a) => a !== match));
-    const { plans, rippled } = planRoutes2(board.meta, [...others, { id: "new", ends }], groups, boardScreenRects(board), hints);
+    const { plans, rippled } = await planRoutes(board.meta, [...others, { id: "new", ends }], groups, boardScreenRects(board), hints);
     const mine = plans[plans.length - 1];
     if (!mine.route)
       return fail(mine.error ?? "Could not route the arrow.");
@@ -7457,6 +7750,7 @@ ${logs.join(`
     const errors = [];
     const warnings = [];
     let obstacleCount = 0;
+    const grown = [];
     for (const board of boards) {
       if (!board.node.locked)
         board.node.locked = true;
@@ -7476,8 +7770,22 @@ ${logs.join(`
       obstacleCount += groups.length;
       const hints = options.force ? new Map : await phase("hints", () => drawnHints(live.map((l) => l.entry)));
       const planStart = Date.now();
-      const { plans, rippled: rippledHere } = planRoutes2(board.meta, live.map((l) => ({ id: l.entry.group.id, ends: l.ends })), groups, boardScreenRects(board), hints, only ?? new Set);
+      const items = live.map((l) => ({ id: l.entry.group.id, ends: l.ends }));
+      const cfg = planConfigOf(board.meta, items, groups, boardScreenRects(board));
+      const fingerprint = boardFingerprint({ gutter: cfg.gutter, rowGap: cfg.rowGap ?? 0, screens: cfg.screens ?? [], groups: cfg.groups ?? [], ...cfg.boxes ? { boxes: cfg.boxes } : {}, ...cfg.titles ? { titles: cfg.titles } : {} });
+      const keyOf = (i, points, dot) => stampKey(fingerprint, items[i].ends, cfg.limits[i], points, dot);
+      const settled = new Map;
+      if (!options.force) {
+        for (const [i, l] of live.entries()) {
+          const hint = hints.get(l.entry.group.id);
+          const stamp = hint ? parseStamp(getShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY)) : null;
+          if (hint && stamp && stamp.key === keyOf(i, hint.points, hint.dot))
+            settled.set(l.entry.group.id, stamp.warning);
+        }
+      }
+      const { plans, rippled: rippledHere, crossing } = await runPlanning(planRoutesStickyTask(cfg, items, hints, only ?? new Set, settled));
       addTiming("plan", Date.now() - planStart);
+      count("settledArrows", settled.size);
       rippled.push(...rippledHere);
       const drawn = [];
       const kept = [];
@@ -7517,14 +7825,26 @@ ${logs.join(`
         if (plan.route.backwards)
           backwards.push({ arrowGroupId: l.entry.group.id, from: l.entry.meta.from, to: l.entry.meta.to, label: l.entry.meta.label });
       }
+      for (const id of crossing) {
+        const i = live.findIndex((l) => l.entry.group.id === id);
+        const plan = plans[i];
+        const l = live[i];
+        if (!l || !plan?.route || only && !only.has(id))
+          continue;
+        const text = stampJson({ v: 1, key: keyOf(i, plan.route.points, plan.route.dot), ...plan.warning ? { warning: plan.warning } : {} });
+        if (getShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY) !== text)
+          setShared(l.entry.group, FLOW_NAMESPACE, PLAN_KEY, text);
+      }
       for (const id of await phase("labels", () => separateBoardLabels(drawn, kept, groups))) {
         const meta = live.find((l) => l.entry.group.id === id)?.entry.meta;
         warnings.push({ arrowGroupId: id, label: meta?.label ?? "", warning: "label overlaps another arrow label and no spot on its path is clear" });
       }
       await phase("write", () => drawChevrons(drawn, [...drawn.map((d) => d.label), ...kept], board.meta.arrowStyle));
+      if (await growBoardToHold(board, plans.flatMap((p) => p.route?.points ?? [])))
+        grown.push(board.node.id);
       raiseArrows(board);
     }
-    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings };
+    return { boards: boards.map((b) => b.node.id), rerouted: rerouted.length, changed: rerouted, unchanged, rippled, groupObstacles: obstacleCount, reroutedIds: rerouted, backwards, deleted, errors, warnings, boardsGrown: grown };
   }
   var rerouteFlow = async (args) => {
     const only = Array.isArray(args.arrowIds) ? new Set(args.arrowIds.filter((x) => typeof x === "string").map(norm2)) : null;
@@ -7532,7 +7852,7 @@ ${logs.join(`
     if (!boards.length)
       return fail("No adopted boards on this page. Run adopt_board first, or pass boardId.");
     const reply = await rerouteBoards(boards, only, { force: args.full === true });
-    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...reply.changed].sort(), rippled: [...reply.rippled].sort() }) });
+    return ok({ ...reply, touched: touchedJson({ ...emptyTouched(), arrows: [...reply.changed].sort(), rippled: [...reply.rippled].sort(), boardResized: reply.boardsGrown.length > 0 }) });
   };
   var inside2 = (p, r, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad;
   function hasNavigate(n) {
@@ -11071,7 +11391,7 @@ ${v.grid}`).join(`
   }
   figma.ui.onmessage = async (msg) => {
     if (msg.type === "hello") {
-      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "60234767", fileKey: figma.fileKey ?? null, docId: DOC_ID });
+      figma.ui.postMessage({ type: "hello", fileName: figma.root.name, editorType: figma.editorType, build: "433621a6", fileKey: figma.fileKey ?? null, docId: DOC_ID });
       return;
     }
     if (msg.type === "cancel") {
@@ -11083,7 +11403,7 @@ ${v.grid}`).join(`
     const handler = handlers[msg.cmd.tool];
     let reply;
     try {
-      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"60234767"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
+      reply = handler ? await queue(() => runHandler(msg.id, handler, msg.cmd.args ?? {})) : fail(`The plugin has no tool "${msg.cmd.tool}": the running plugin build (${"433621a6"}) is stale. Re-run Plugins → Development → AppFlow to load the latest build.`);
     } catch (error) {
       reply = fail(error instanceof Cancelled ? error.message : errorText(error));
     }
