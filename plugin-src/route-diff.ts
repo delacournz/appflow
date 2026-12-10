@@ -16,3 +16,24 @@ export function sameRoute(drawn: DrawnRoute | null, planned: Pick<Route, 'points
     if (!near(drawn.dot, planned.dot, tol)) return false;
     return planned.points.every((p, i) => near(drawn.points[i] as Pt, p, tol));
 }
+
+/** The part of a vector network the router writes: lines and chevron sub-paths, never regions. */
+export type NetworkLike = {
+    vertices: readonly { x: number; y: number; strokeCap?: string; strokeJoin?: string; cornerRadius?: number }[];
+    segments: readonly { start: number; end: number }[];
+    regions?: readonly unknown[];
+};
+
+/**
+ * True when a vector already holds the network about to be written (same vertices within `tol`, same caps, joins and corner
+ * radii, same segments), so setting it again would only rebuild the path and add a version entry.
+ */
+export function sameNetwork(drawn: NetworkLike, planned: NetworkLike, tol: number = SAME_TOLERANCE): boolean {
+    if (drawn.regions?.length || planned.regions?.length) return false;
+    if (drawn.vertices.length !== planned.vertices.length || drawn.segments.length !== planned.segments.length) return false;
+    const vertices = planned.vertices.every((p, i) => {
+        const d = drawn.vertices[i];
+        return !!d && near(d, p, tol) && d.strokeCap === p.strokeCap && d.strokeJoin === p.strokeJoin && d.cornerRadius === p.cornerRadius;
+    });
+    return vertices && planned.segments.every((p, i) => drawn.segments[i]?.start === p.start && drawn.segments[i]?.end === p.end);
+}

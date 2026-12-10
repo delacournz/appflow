@@ -60,14 +60,12 @@ describe.each(['uniform', 'grouped'] as const)('%s fixture', (variant) => {
         expect(f.world.writes()).toEqual([]);
     });
 
-    test('the real rerouteBoards with force redraws every arrow', async () => {
+    test('the real rerouteBoards with force replans every arrow and writes none that already match', async () => {
         const f = await build(variant);
         const reply = await rerouteBoards([await loadBoard(f.boardId)], null, { force: true });
         expect(reply.rerouted).toBe(7);
         expect(reply.unchanged).toBe(0);
-        const owners = [...f.world.writtenIds()].map((id) => f.ownerOf(id)?.kind);
-        expect(new Set(owners)).toEqual(new Set(['arrow']));
-        expect(f.world.writes({ effective: true })).toEqual([]);
+        expect(f.world.writes()).toEqual([]);
     });
 
     test('the real moveScreen runs on the fake: the screen moves and its arrows are redrawn', async () => {

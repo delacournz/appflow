@@ -140,12 +140,21 @@ describe('P3 sticky lanes', () => {
         for (const a of keep) expect(JSON.stringify(f.world.node(a.vectorId).vectorNetwork)).toBe(before.get(a.key) as string);
     });
 
-    accept('P3', 'reroute_flow with full true still replans and writes every arrow', async () => {
+    accept('P3', 'reroute_flow with full true still replans every arrow but rewrites a line only when it differs', async () => {
         const f = await fixture('uniform');
         const reply = resultOf(await rerouteFlow({ boardId: f.boardId, full: true }));
         expect(idsAt(reply, 'reroutedIds')).toEqual(sorted(f.arrows.map((a) => a.groupId)));
         f.world.expectUntouched(f.allScreenIds());
-        for (const a of f.arrows) expect(f.world.writesTo(a.vectorId).length).toBeGreaterThan(0);
+        expect(f.world.writes()).toEqual([]);
+    });
+
+    accept('P3', 'reroute_flow with full true repairs a line that was dragged off its route', async () => {
+        const f = await fixture('uniform');
+        const a = f.arrows[0] as (typeof f.arrows)[number];
+        const before = JSON.stringify(f.world.node(a.vectorId).vectorNetwork);
+        await f.world.node(a.vectorId).setVectorNetworkAsync({ vertices: [{ x: 0, y: 0 }, { x: 5, y: 5 }], segments: [{ start: 0, end: 1 }], regions: [] });
+        await rerouteFlow({ boardId: f.boardId, full: true });
+        expect(JSON.stringify(f.world.node(a.vectorId).vectorNetwork)).toBe(before);
     });
 });
 
@@ -261,10 +270,11 @@ describe('P5 touched report and scope flags', () => {
         expect(sorted(f.touched().arrows)).toEqual(sorted(arrowsTouching(f, 'E').map((a) => a.groupId)));
     });
 
-    accept('P5', 'reroute_flow full true redraws every arrow even on an unchanged board', async () => {
+    accept('P5', 'reroute_flow full true reports every arrow as replanned on an unchanged board, and writes none', async () => {
         const f = await fixture('uniform');
-        await rerouteFlow({ boardId: f.boardId, full: true });
-        expect(sorted(f.touched().arrows)).toEqual(sorted(f.arrows.map((a) => a.groupId)));
+        const reply = resultOf(await rerouteFlow({ boardId: f.boardId, full: true }));
+        expect(sorted(touchedOf(reply).arrows)).toEqual(sorted(f.arrows.map((a) => a.groupId)));
+        expect(f.touched().arrows).toEqual([]);
     });
 
     accept('P5', 'dryRun on move_screen writes nothing and predicts what the real call touches', async () => {

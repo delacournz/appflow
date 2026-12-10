@@ -35,7 +35,7 @@ import { leadRoute, startLabelAnchor, type Exit, type Pt, type Rect, type Route 
 import { clearLabel, labelObstacles, LABEL_PAD, separateLabels, titleTextRect, type GroupObstacle } from './route-avoid';
 import { widenedBetween } from './grid';
 import { labelLimitBetween } from './grid-plan';
-import { sameRoute, type DrawnRoute } from './route-diff';
+import { sameNetwork, sameRoute, type DrawnRoute } from './route-diff';
 import { planRoutesSticky, type Endpoints, type Plan, type StickyPlan } from './route-plan';
 
 const norm = (id: string) => id.replace('-', ':');
@@ -278,7 +278,8 @@ async function writeVector(v: VectorNode, points: readonly Pt[], style: Style, a
         for (const p of mark) vertices.push({ x: p.x - minX, y: p.y - minY, strokeCap: 'ROUND', strokeJoin: 'ROUND', cornerRadius: 0 });
         segments.push({ start: at, end: at + 1 }, { start: at + 1, end: at + 2 });
     }
-    await v.setVectorNetworkAsync({ vertices, segments, regions: [] });
+    const network = { vertices, segments, regions: [] };
+    if (!sameNetwork(v.vectorNetwork, network)) await v.setVectorNetworkAsync(network);
     const at = toLocal(v.parent ?? figma.currentPage, { x: minX, y: minY });
     if (v.x !== at.x) v.x = at.x;
     if (v.y !== at.y) v.y = at.y;
